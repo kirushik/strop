@@ -1593,7 +1593,13 @@ impl Store {
         let frontiers = Frontiers::decode(frontiers).ok()?;
         self.doc.checkout(&frontiers).ok()?;
         let state = self.read_state();
-        self.doc.checkout_to_latest();
+        // Returning can only fail on an op log the state rejects (a
+        // forged import) or an open manual transaction — neither is
+        // ours. Left detached, every later edit would be refused, so
+        // this keeps the panic of loro's deprecated `checkout_to_latest`.
+        self.doc
+            .try_checkout_to_latest()
+            .expect("return to the present after a checkpoint read");
         Some(state)
     }
 
