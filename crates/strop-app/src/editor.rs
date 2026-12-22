@@ -1645,6 +1645,77 @@ impl Editor {
             self.reconcile_dead_anchors(cx);
         }
     }
+
+    /// The preedit of an input method, shown in place until it commits.
+    fn mark_text(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only(cx) {
+            return;
+        }
+        // §4's typing law holds for IME composition too: the preedit lands
+        // as text at the deselected caret, never over the furniture.
+        if !new_text.is_empty()
+            && let Some(sel) = self.resolve_image_sel()
+        {
+            let caret = sel
+                .door_caret
+                .unwrap_or_else(|| self.image_block_bounds(sel.block).1);
+            self.decay_image_sel();
+            self.selected_range = caret..caret;
+            self.selection_reversed = false;
+        }
+        let range = range_utf16
+            .as_ref()
+            .map(|r| self.range_from_utf16(r))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+
+        // Composing over a selection removes it like any other stroke does:
+        // big enough, and it is filed; across the seam, the seam stands. Only
+        // the preedit's own text is exempt, and it is replaced from here on.
+        let range = if self.marked_range.is_none()
+            && !new_text.is_empty()
+            && (self.selection_spans_seam(&range)
+                || auto_cut_qualifies(self.doc.slice_bytes(range.clone()).chars().count()))
+        {
+            self.selected_range = range;
+            self.apply_replace(None, "", false, false, cx);
+            self.selected_range.clone()
+        } else {
+            range
+        };
+
+        self.doc.edit_bytes(range.clone(), new_text);
+        self.marked_range = if new_text.is_empty() {
+            None
+        } else {
+            Some(range.start..range.start + new_text.len())
+        };
+        // The caret comes counted from the start of the new text, not of the
+        // document.
+        let within = |utf16: usize| {
+            let text = ropey::Rope::from_str(new_text);
+            let char = text.utf16_cu_to_char(utf16.min(text.len_utf16_cu()));
+            range.start + text.char_to_byte(char)
+        };
+        self.selected_range = new_selected_range_utf16
+            .map(|r| within(r.start)..within(r.end))
+            .unwrap_or_else(|| {
+                let cursor = range.start + new_text.len();
+                cursor..cursor
+            });
+        self.selection_reversed = false;
+        self.cursor_affinity_down = false;
+        self.goal_x = None;
+        self.sync_mutations();
+        self.bump_activity();
+        cx.notify();
+    }
 }
 
 impl EntityInputHandler for Editor {
@@ -1701,47 +1772,7 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only(cx) {
-            return;
-        }
-        // §4's typing law holds for IME composition too: the preedit lands
-        // as text at the deselected caret, never over the furniture.
-        if !new_text.is_empty()
-            && let Some(sel) = self.resolve_image_sel()
-        {
-            let caret = sel
-                .door_caret
-                .unwrap_or_else(|| self.image_block_bounds(sel.block).1);
-            self.decay_image_sel();
-            self.selected_range = caret..caret;
-            self.selection_reversed = false;
-        }
-        let range = range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-
-        self.doc.edit_bytes(range.clone(), new_text);
-        self.marked_range = if new_text.is_empty() {
-            None
-        } else {
-            Some(range.start..range.start + new_text.len())
-        };
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|r| range.start + r.start..range.start + r.end)
-            .unwrap_or_else(|| {
-                let cursor = range.start + new_text.len();
-                cursor..cursor
-            });
-        self.selection_reversed = false;
-        self.cursor_affinity_down = false;
-        self.goal_x = None;
-        self.sync_mutations();
-        self.bump_activity();
-        cx.notify();
+        self.mark_text(range_utf16, new_text, new_selected_range_utf16, cx);
     }
 
     fn bounds_for_range(

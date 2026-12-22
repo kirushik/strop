@@ -203,6 +203,39 @@ fn replace_all_means_all_and_undoes_as_one(cx: &mut gpui::TestAppContext) {
     });
 }
 
+// ---- Composed input (IME, dead keys) ----
+
+#[gpui::test]
+fn composing_puts_the_caret_where_the_input_method_says(cx: &mut gpui::TestAppContext) {
+    let editor = editor(cx, "Я 🙂 пишу ");
+    cx.update_entity(&editor, |editor, cx| {
+        let end = editor.doc.len_bytes();
+        editor.selected_range = end..end;
+        // Three characters, nine bytes; the caret after the second.
+        editor.mark_text(None, "にほん", Some(2..2), cx);
+        assert_eq!(editor.selected_range, end + 6..end + 6);
+        assert_eq!(editor.marked_range, Some(end..end + 9));
+        // And past the end is the end.
+        editor.mark_text(None, "日", Some(9..9), cx);
+        assert_eq!(editor.selected_range, end + 3..end + 3);
+    });
+}
+
+#[gpui::test]
+fn composing_over_a_long_selection_keeps_it_in_the_graveyard(cx: &mut gpui::TestAppContext) {
+    let long = "a passage nobody meant to lose ".repeat(5);
+    let editor = editor(cx, &format!("before {long}after"));
+    cx.update_entity(&editor, |editor, cx| {
+        editor.selected_range = 7..7 + long.len();
+        editor.mark_text(None, "に", None, cx);
+        editor.mark_text(None, "日本", None, cx);
+        assert_eq!(editor.doc.text(), "before 日本after");
+        let filed: Vec<_> =
+            editor.doc.graveyard().entries().iter().map(|e| e.text.clone()).collect();
+        assert_eq!(filed, [long], "the passage once, the preedit never");
+    });
+}
+
 // ---- Hard line breaks -------------------------------------------------------
 
 /// Markdown's two trailing spaces import as U+2028: three bytes, not one.

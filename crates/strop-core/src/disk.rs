@@ -216,7 +216,7 @@ pub(crate) fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
 /// cannot open a directory as a file and NTFS exposes no equivalent — the
 /// file's own sync_all is the strongest guarantee available there, and a
 /// hard error here would block saving for every Windows user.
-pub(crate) fn fsync_dir(dir: &Path) -> io::Result<()> {
+pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         // A bare relative file name has the empty path for a parent.

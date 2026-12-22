@@ -39,6 +39,12 @@ versions may still break things).
   below into one.
 - Sending the words just above an uncaptioned picture to the graveyard no
   longer deletes the picture with them.
+- **Windows: updates install again.** Versions 0.3.0 to 0.3.2 fail while
+  staging every update. The copy you have can't fix itself: download this
+  version by hand once.
+- Typing with an input method or a dead key over a long selection sends the
+  selected words to the graveyard, as plain typing does. The caret inside
+  the text being composed lands where the input method puts it.
 - Moving the caret across a hard line break from imported Markdown no longer
   crashes, nor does setting that line aside.
 - A copy can be saved even when the document itself cannot be.
