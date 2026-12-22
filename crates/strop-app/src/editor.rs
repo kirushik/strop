@@ -7669,10 +7669,9 @@ impl Editor {
                 self.doc.blocks(),
                 // 50, not 200: each persisted undo entry snapshots the FULL
                 // (SpanSet, BlockMap, Annotations) — measured 1.58 MB of JSON
-                // at 200 on a card-heavy document, rewritten into the
-                // append-only oplog on every editing save. Fifty cross-session
-                // undo steps is still deep (in-session undo is unaffected);
-                // the persisted tail is what must stay proportionate.
+                // at 200 on a card-heavy document, written with every editing
+                // save. Fifty cross-session undo steps is still deep, and
+                // in-session undo is unaffected.
                 &self.doc.export_history(50),
                 self.doc.notes(),
                 self.doc.journal(),

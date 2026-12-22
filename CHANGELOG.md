@@ -29,6 +29,10 @@ versions may still break things).
   every heading, list and picture below it by a paragraph on the page, in
   History and in Compare. A hard break now also looks like one: a new line
   with no paragraph gap.
+- **Documents no longer balloon as you write.** The undo history was written
+  into the file whole on every autosave: a few hours on a short essay could
+  make megabytes. It now waits in Strop's own state folder, so undo after a
+  reopen works as before on this computer, and does not travel with the file.
 - Moving the caret across a hard line break from imported Markdown no longer
   crashes, nor does setting that line aside.
 - A copy can be saved even when the document itself cannot be.

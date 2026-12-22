@@ -507,12 +507,16 @@ fn main() {
                         );
                         return;
                     }
-                    Ok(opened) => {
+                    Ok((mut store, mut existing)) => {
                         if !smoke {
-                            files::push_recent(opened.0.path());
-                            files::add_platform_recent(opened.0.path(), cx);
+                            files::push_recent(store.path());
+                            files::add_platform_recent(store.path(), cx);
                         }
-                        Some(opened)
+                        let undo = store.keep_undo_in(paths::undo_dir());
+                        if let Some(loaded) = &mut existing {
+                            loaded.history = loaded.history.take().or(undo);
+                        }
+                        Some((store, existing))
                     }
                     Err(e) => {
                         eprintln!("strop: cannot open {}: {e}", p.display());

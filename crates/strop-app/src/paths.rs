@@ -57,6 +57,11 @@ pub fn state_dir() -> PathBuf {
     }
 }
 
+/// Undo stacks waiting for their documents (strop-core's store/undo.rs).
+pub fn undo_dir() -> PathBuf {
+    state_dir().join("undo")
+}
+
 /// Per-user data directory. The legacy hidden scratch lived here.
 /// Lin `~/.local/share/strop`.
 pub fn data_dir() -> PathBuf {

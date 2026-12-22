@@ -24,6 +24,7 @@ use crate::document::{
 use crate::journal::{EditRun, Journal, JournalEvent};
 
 mod merge;
+mod undo;
 pub use merge::{Joined, MERGED, MERGED_ELSEWHERE, MERGED_HERE, Merged};
 
 const TEXT_CONTAINER: &str = "content";
@@ -202,6 +203,8 @@ pub struct Loaded {
     pub text: String,
     pub spans: SpanSet,
     pub blocks: BlockMap,
+    /// Undo as Strop up to 0.3.2 kept it, inside the document. `None` in a
+    /// file this version saved: ask `Store::keep_undo_in`.
     pub history: Option<History>,
     pub annotations: Annotations,
     pub journal: Journal,
@@ -796,6 +799,8 @@ pub struct Store {
     /// ledger entry are both durable. Open still succeeds so the writer can
     /// read and recover their work; every save reports this exact failure.
     save_blocked: Option<String>,
+    /// Where undo waits between sessions (store/undo.rs).
+    undo: Option<Arc<undo::UndoShelf>>,
 }
 
 /// See `Store::saved`. Zeroes mean "unknown" — the next save writes.
@@ -803,7 +808,6 @@ pub struct Store {
 struct SavedHashes {
     annotations: u64,
     blocks: u64,
-    history: u64,
     spans: u64,
     /// The graveyard's own fingerprint channel (review B12). The `blocks`
     /// channel also covers the out-of-band boundary indexes, since they move
@@ -851,14 +855,19 @@ pub struct PreparedSave {
     /// while it still holds what we last saw. `None` for a copy the writer
     /// just named in a save dialog, which already asked about replacing.
     disk: Option<Arc<Mutex<DiskCopy>>>,
+    undo: Option<undo::UndoSave>,
 }
 
 impl PreparedSave {
     pub fn write(self) -> io::Result<()> {
         match &self.disk {
-            Some(disk) => lock(disk).write(&self.path, &self.bytes),
-            None => atomic_write(&self.path, &self.bytes),
+            Some(disk) => lock(disk).write(&self.path, &self.bytes)?,
+            None => atomic_write(&self.path, &self.bytes)?,
         }
+        if let Some(undo) = self.undo {
+            undo.write();
+        }
+        Ok(())
     }
 }
 
@@ -1107,6 +1116,7 @@ impl Store {
                     journal_saved: Default::default(),
                     saved_frontiers: Default::default(),
                     save_blocked,
+                    undo: None,
                 };
                 // The aside boundary persists as its OWN key beside "kinds"
                 // (review B13/H42): an older build reads only "kinds" and so
@@ -1187,12 +1197,6 @@ impl Store {
                     provenance: fingerprint(
                         &serde_json::to_string(&provenance).unwrap_or_default(),
                     ),
-                    history: history
-                        .as_ref()
-                        .map(|h: &History| {
-                            fingerprint(&serde_json::to_string(h).unwrap_or_default())
-                        })
-                        .unwrap_or_default(),
                     // Seed from the file's spans JSON when it has one. A
                     // legacy MARKS file seeds 0 ("unknown") instead — its
                     // loaded spans would re-serialize to the very hash we'd
@@ -1247,6 +1251,7 @@ impl Store {
                     // frontiers already say "nothing to flush".
                     saved_frontiers: Default::default(),
                     save_blocked: None,
+                    undo: None,
                 },
                 None,
             )),
@@ -1708,23 +1713,20 @@ impl Store {
             }
             Err(e) => eprintln!("strop: encode provenance: {e}"),
         }
-        match serde_json::to_string(history) {
-            Ok(json) => {
-                let h = fingerprint(&json);
-                if h != saved.history {
-                    if let Err(e) = self.doc.get_map(SESSION_CONTAINER).insert("history", json) {
-                        eprintln!("strop: persist history: {e}");
-                    } else {
-                        saved.history = h;
-                    }
-                }
-            }
-            Err(e) => eprintln!("strop: encode history: {e}"),
+        // Undo no longer lives here (store/undo.rs); an older Strop's stack
+        // leaves with the first save. The key stays read at open for them.
+        let session = self.doc.get_map(SESSION_CONTAINER);
+        if session.get("history").is_some()
+            && let Err(e) = session.delete("history")
+        {
+            eprintln!("strop: drop the embedded undo: {e}");
         }
         drop(saved);
         self.collect_unreachable_assets(blocks, history, graveyard);
         self.doc.commit();
-        self.prepare_save()
+        let mut save = self.prepare_save()?;
+        save.undo = self.prepare_undo(history);
+        Ok(save)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1856,6 +1858,7 @@ impl Store {
             path: self.path.clone(),
             bytes,
             disk: Some(self.disk.clone()),
+            undo: None,
         })
     }
 
@@ -1899,7 +1902,7 @@ impl Store {
         let bytes = self.doc.export(ExportMode::Snapshot).map_err(io::Error::other)?;
         // "Copying" onto the open document is an ordinary save of it.
         let disk = (path == self.path).then(|| self.disk.clone());
-        Ok(PreparedSave { path: path.to_owned(), bytes, disk })
+        Ok(PreparedSave { path: path.to_owned(), bytes, disk, undo: None })
     }
 }
 
@@ -2111,11 +2114,13 @@ mod tests {
             path: path.clone(),
             bytes: b"older".to_vec(),
             disk: None,
+            undo: None,
         });
         let latest = worker.request(PreparedSave {
             path: path.clone(),
             bytes: b"newer".to_vec(),
             disk: None,
+            undo: None,
         });
         assert!(first < latest);
         worker.wait_for(latest).result.unwrap();
@@ -2149,6 +2154,7 @@ mod tests {
             path: path.clone(),
             bytes: b"landed".to_vec(),
             disk: None,
+            undo: None,
         });
         worker_started.recv().expect("the worker reached its notify hook");
 
@@ -2193,11 +2199,13 @@ mod tests {
             path: blocker.join("document.strop"),
             bytes: b"cannot land".to_vec(),
             disk: None,
+            undo: None,
         });
         let good_generation = worker.request(PreparedSave {
             path: good.clone(),
             bytes: b"survived".to_vec(),
             disk: None,
+            undo: None,
         });
         let bad = worker.completions.recv().unwrap();
         assert_eq!(bad.generation, bad_generation);
@@ -3512,7 +3520,9 @@ manuscript opens here");
         use crate::document::Document;
         let path = temp_path("undo-roundtrip");
         let _ = fs::remove_file(&path);
-        let (store, _) = Store::open(&path).unwrap();
+        let shelf = temp_path("undo-shelf");
+        let (mut store, _) = Store::open(&path).unwrap();
+        assert!(store.keep_undo_in(&shelf).is_none());
 
         // Session 1: type, format, checkpoint, note, type more, save.
         let mut doc = Document::new("", SpanSet::default(), BlockMap::default());
@@ -3536,14 +3546,15 @@ manuscript opens here");
             .unwrap();
 
         // Session 2: undo works across the restart, typing AND formatting.
-        let (store2, loaded) = Store::open(&path).unwrap();
+        let (mut store2, loaded) = Store::open(&path).unwrap();
+        let history = store2.keep_undo_in(&shelf);
         let loaded = loaded.unwrap();
         assert_eq!(loaded.text, "v1 v2");
         assert_eq!(loaded.annotations.notes().len(), 1);
         assert_eq!(loaded.annotations.notes()[0].body, "заметка");
         let mut doc2 = Document::new(&loaded.text, loaded.spans, loaded.blocks);
         doc2.set_notes(loaded.annotations.clone());
-        doc2.import_history(loaded.history.unwrap());
+        doc2.import_history(history.unwrap());
         assert_eq!(doc2.undo(), Some(None)); // the format toggle
         assert!(doc2.spans().spans().is_empty());
         doc2.undo().unwrap(); // " v2"
@@ -3561,6 +3572,7 @@ manuscript opens here");
         assert_eq!(store2.text(), "v1 v2");
 
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&shelf);
     }
 
     #[test]
@@ -3805,6 +3817,7 @@ manuscript opens here");
             path: path.clone(),
             bytes: b"woken".to_vec(),
             disk: None,
+            undo: None,
         });
         worker.wait_for(generation).result.unwrap();
         // The completion send happens-before the notify on the worker
