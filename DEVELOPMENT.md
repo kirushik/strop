@@ -57,18 +57,24 @@ commented `~/.config/strop/config.toml`, then add your endpoint, model, and key.
 - **`crates/strop-core`** — the engine: text buffer, document model, typography,
   Markdown, images, storage, and the LLM diagnosis. Never imports the UI.
 - **`crates/strop-app`** — the GPUI / Wayland shell.
-- **`docs/`** — the reasoning: [`DECISIONS.md`](docs/DECISIONS.md),
-  [`editorial-foundations.md`](docs/editorial-foundations.md),
-  [`DESIGN.md`](docs/DESIGN.md), [`document-model.md`](docs/document-model.md),
-  [`ROADMAP.md`](docs/ROADMAP.md). Keyboard reference:
+- **`docs/`** — the reasoning. [`docs/README.md`](docs/README.md) says which
+  documents bind and which are history; start with
+  [`design-principles.md`](docs/design-principles.md) and
+  [`DECISIONS.md`](docs/DECISIONS.md). Keyboard reference:
   [`docs/keymap-baseline.md`](docs/keymap-baseline.md) (or `ctrl-?` in-app).
 
 ## Tests and conventions
 
 ```sh
-cargo test  -p strop-core          # engine, incl. the property suite
-cargo clippy -p strop-core -p strop-app --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace             # engine, incl. the property suite, and the app
+cargo build -p strop-app && bash scripts/rig-check.sh   # the visual rig (Linux)
 ```
+
+The rig drives the real app in a headless compositor
+([`docs/VISUAL-RIG.md`](docs/VISUAL-RIG.md)). CI doesn't run it, so run it
+before a pull request that touches the app. Coding agents have further rules
+in [`AGENTS.md`](AGENTS.md).
 
 This repo is **hand-formatted on purpose** — do **not** run `cargo fmt`; it would
 reflow large stretches of untouched code, and there is no format gate in CI. CI
