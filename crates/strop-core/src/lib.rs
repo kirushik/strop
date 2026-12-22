@@ -12,6 +12,7 @@ pub mod document;
 pub mod images;
 pub mod journal;
 pub mod language;
+pub mod lines;
 pub mod llm;
 pub mod markdown;
 pub mod store;

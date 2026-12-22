@@ -3467,12 +3467,10 @@ impl Editor {
         };
         let new_blocks_boundary = new_blocks.boundary();
 
-        // Byte offsets of each '\n'-separated paragraph, plus char->byte
+        // Byte offsets of each paragraph, plus char->byte
         // span conversion for each source (live spans are char-indexed).
         let par_offsets = |text: &str| {
-            let mut offs = vec![0usize];
-            offs.extend(text.match_indices('\n').map(|(b, _)| b + 1));
-            offs
+            strop_core::lines::ranges(text).map(|r| r.start).collect::<Vec<_>>()
         };
         let spans_to_bytes = |text: &str, spans: &SpanSet| {
             let mut idx: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
@@ -9433,29 +9431,22 @@ impl Editor {
                 && sel.start == self.paragraph_bounds(sel.start).0
                 && sel.end == self.paragraph_bounds(sel.end.max(sel.start)).1;
             if whole_blocks {
-                let bytes = self.doc.rope();
+                use strop_core::document::{blank_line_after, blank_line_before};
+                let rope = self.doc.rope();
                 // Widen only WITHIN the manuscript: the join above the seam
                 // belongs to the boundary, and a widened range crossing it
                 // would be refused as seam-spanning (the second-park bug the
                 // rig caught).
                 let m = self.doc.manuscript_char_range();
-                let m_end = self.doc.char_to_byte(m.end);
-                let m_start = self.doc.char_to_byte(m.start);
-                let at = |i: usize| (i < m_end).then(|| bytes.byte(i));
-                if sel.end + 2 <= m_end
-                    && at(sel.end) == Some(b'\n')
-                    && at(sel.end + 1) == Some(b'\n')
-                {
-                    sel.start..sel.end + 2 // the trailing blank-line separator
-                } else if sel.end < m_end && at(sel.end) == Some(b'\n') {
-                    sel.start..sel.end + 1 // a plain block join
-                } else if sel.start >= m_start + 2
-                    && at(sel.start - 1) == Some(b'\n')
-                    && at(sel.start - 2) == Some(b'\n')
-                {
-                    sel.start - 2..sel.end // the leading separator (tail case)
-                } else if sel.start > m_start {
-                    sel.start - 1..sel.end
+                let (s, e) = (rope.byte_to_char(sel.start), rope.byte_to_char(sel.end));
+                if let Some(after) = blank_line_after(rope, e).filter(|a| *a <= m.end) {
+                    sel.start..rope.char_to_byte(after) // the blank-line separator
+                } else if e < m.end {
+                    sel.start..next_line_start_in(&self.doc, sel.end) // a plain block join
+                } else if let Some(before) = blank_line_before(rope, s).filter(|b| *b >= m.start) {
+                    rope.char_to_byte(before)..sel.end // the leading separator (tail case)
+                } else if s > m.start {
+                    previous_line_end_in(&self.doc, sel.start)..sel.end
                 } else {
                     sel
                 }
@@ -9726,8 +9717,8 @@ impl Editor {
             text: self
                 .doc
                 .slice_bytes(range.clone())
-                .trim_matches('\n')
-                .replace('\n', " "),
+                .trim_matches(strop_core::lines::is_break)
+                .replace(strop_core::lines::is_break, " "),
             left: f32::from(frame.bounds.origin.x + par.indent),
             top: f32::from(frame.bounds.origin.y) + f32::from(par.top)
                 - f32::from(frame.scroll_top),
@@ -9833,14 +9824,16 @@ impl Editor {
             }
             _ => self.doc.manuscript_char_range().start,
         };
-        if at > floor && rope.char(at - 1) == '\n' {
-            at -= 1; // the cut sits at a line start: name the paragraph above it
+        // At a line start the cut names the paragraph above it.
+        let text_end = line_text_end_bytes(rope, rope.char_to_line(at).saturating_sub(1));
+        if at > floor && at == rope.line_to_char(rope.char_to_line(at)) {
+            at = rope.byte_to_char(text_end);
         }
         let end = at.max(floor);
         let mut from = end;
         let mut taken = 0;
         while from > floor && taken < 48 {
-            if rope.char(from - 1) == '\n' {
+            if strop_core::lines::is_break(rope.char(from - 1)) {
                 break;
             }
             from -= 1;
@@ -11160,7 +11153,8 @@ impl Editor {
                         // fragment clones its source's kind (flowing law) —
                         // demote non-paragraph residue in the same tx, the
                         // Enter-at-heading-end convention.
-                        self.doc.edit_bytes(par_start - 1..par_start - 1, "\n");
+                        let above = previous_line_end_in(&self.doc, par_start);
+                        self.doc.edit_bytes(above..above, "\n");
                         if *self.doc.blocks().kind(block) != BlockKind::Paragraph {
                             self.doc
                                 .set_block_kind_in_current_tx(block, BlockKind::Paragraph);
@@ -11695,9 +11689,9 @@ impl Editor {
         }
         let rope = self.doc.rope();
         let at_line_start = range.start == 0
-            || rope.char(rope.byte_to_char(range.start) - 1) == '\n';
+            || strop_core::lines::is_break(rope.char(rope.byte_to_char(range.start) - 1));
         let at_line_end = range.end < self.doc.len_bytes()
-            && rope.char(rope.byte_to_char(range.end)) == '\n';
+            && strop_core::lines::is_break(rope.char(rope.byte_to_char(range.end)));
         let (final_text, stamps) =
             plan_image_line_rebuild(text, images, at_line_start, at_line_end);
         self.doc.edit_bytes_verbatim(range.clone(), &final_text);
@@ -13037,7 +13031,7 @@ impl Editor {
                     .map_or(0, |(_, _, marks)| marks.iter()
                         .filter(|m| m.new_par.is_some()).count()),
                 "gutter_b_paras": self.history_preview.as_ref()
-                    .map(|p| p.text.split('\n').count()),
+                    .map(|p| strop_core::lines::split(&p.text).count()),
                 "past_stamps": self.past_stamps.get(),
                 "words_at": self.strip.words_at,
                 "bakes": self.strip.bakes,
@@ -15542,7 +15536,7 @@ fn shape_grave_section(
             } else {
                 std::borrow::Cow::Borrowed(e.text.as_str())
             };
-            for para in body_text.split('\n') {
+            for para in strop_core::lines::split(&body_text) {
                 let run = TextRun { len: para.len(), ..body_run.clone() };
                 let wrapped = window
                     .text_system()
@@ -15921,7 +15915,9 @@ impl Element for EditorElement {
         } else {
             editor.doc.blocks().kinds().to_vec()
         };
-        let paragraph_texts: Vec<&str> = text.split('\n').collect();
+        let line_ranges: Vec<Range<usize>> = strop_core::lines::ranges(&text).collect();
+        let paragraph_texts: Vec<&str> =
+            line_ranges.iter().map(|r| &text[r.clone()]).collect();
         let shaped_lists = shaped_list_paragraphs(&paragraph_texts, &kinds, true);
         // Painted footnote numbers, derived from ref order in this frame's
         // text (preview or live) — stored ids stay internal labels.
@@ -16030,7 +16026,7 @@ impl Element for EditorElement {
         // is tail-era; a history/strip preview draws a past state's own
         // boundary read-only). `pile` is the inclusive block range of the
         // writer's pile; the seam row draws on the boundary block itself.
-        let last_block = text.bytes().filter(|b| *b == b'\n').count();
+        let last_block = line_ranges.len() - 1;
         let (pile, seam_block, newest_block) = match boundary {
             Some((strop_core::document::BoundaryEra::Top, b)) => {
                 (Some((0, b.saturating_sub(1))), Some(b), b.saturating_sub(1))
@@ -16047,11 +16043,11 @@ impl Element for EditorElement {
             // Count per line and sum — feeding the split lines as one chunk
             // stream would glue the last word of each line to the first of
             // the next (the newline separator was consumed by the split).
-            let words: usize = text
-                .split('\n')
+            let words: usize = paragraph_texts
+                .iter()
                 .enumerate()
                 .filter(|(ix, _)| *ix >= first && *ix <= last)
-                .map(|(_, l)| count_words([l].into_iter()))
+                .map(|(_, l)| count_words([*l].into_iter()))
                 .sum();
             // P11: the seam is the tail's ONE anchor — label + count at 12px
             // full ink, a step above the graveyard header's 11px muted, so
@@ -16071,10 +16067,9 @@ impl Element for EditorElement {
         });
         let mut paragraphs = Vec::new();
         let mut top = px(0.);
-        let mut offset = 0;
         let mut ordered_no = 0usize;
         let mut seam_row = seam_row; // moved into the boundary block below
-        for (block_ix, par_text) in text.split('\n').enumerate() {
+        for (block_ix, &par_text) in paragraph_texts.iter().enumerate() {
             let kind = kinds.get(block_ix).cloned().unwrap_or_default();
             let mut bstyle = block_style_scaled(&kind, font_scale);
             // The pile face (08 §2; token audit A1): FULL ink at 0.8 size —
@@ -16153,7 +16148,7 @@ impl Element for EditorElement {
                 ..base_run.clone()
             };
 
-            let range = offset..offset + par_text.len();
+            let range = line_ranges[block_ix].clone();
             let par_spans: Vec<(Range<usize>, InlineAttr)> = spans_bytes
                 .iter()
                 .filter(|(r, _)| r.start < range.end && range.start < r.end)
@@ -16393,6 +16388,9 @@ impl Element for EditorElement {
                             px((f32::from(paragraph_gap) * 0.5 / 2.).round() * 2.)
                         }
                     }
+                } else if !is_image && strop_core::lines::is_hard_break(&text, range.end) {
+                    // A new line of the same paragraph: no paragraph gap.
+                    px(0.)
                 } else if is_image && par_text.is_empty() {
                     // The empty caption slot's borrowed margin (§3): must
                     // hold one caption caret — a no-op at the default
@@ -16404,7 +16402,6 @@ impl Element for EditorElement {
                 } else {
                     paragraph_gap
                 };
-            offset = range.end + 1; // step over '\n'
         }
 
         // `top` has accumulated one trailing gap past the last paragraph.
@@ -22840,7 +22837,7 @@ impl Editor {
         let kinds: &[BlockKind] = self.history_preview.as_ref()
             .map_or(self.doc.blocks().kinds(), |p| p.kinds.as_slice());
         let source = self.history_preview.as_ref().map_or_else(|| self.doc.text(), |p| p.text.clone());
-        let lines: Vec<&str> = source.split('\n').collect();
+        let lines: Vec<&str> = strop_core::lines::split(&source).collect();
         let mut marks = Vec::new();
         let mut governing = None;
         for (ix, par) in frame.paragraphs.iter().enumerate() {
@@ -23904,13 +23901,13 @@ fn splice_image_markdown(
 /// §9's range-paste classification, pure: the lines of a normalized paste
 /// that parse as Strop image lines AND whose src resolves through the
 /// caller's oracle — only those rebuild; a non-resolving image line stays
-/// literal visible text (the boundary rule). Indices are `split('\n')`
-/// positions, matching `plan_image_line_rebuild`'s.
+/// literal visible text (the boundary rule). Indices are line numbers
+/// (`strop_core::lines`), matching `plan_image_line_rebuild`'s.
 fn image_lines_in(
     text: &str,
     resolves: &dyn Fn(&str) -> bool,
 ) -> Vec<(usize, strop_core::markdown::ImageLine)> {
-    text.split('\n')
+    strop_core::lines::split(text)
         .enumerate()
         .filter(|(_, l)| l.contains("!["))
         .filter_map(|(ix, l)| strop_core::markdown::parse_image_line(l).map(|il| (ix, il)))
@@ -23937,7 +23934,7 @@ fn plan_image_line_rebuild(
     String,
     Vec<(usize, strop_core::markdown::ImageLine, SpanSet)>,
 ) {
-    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    let mut lines: Vec<String> = strop_core::lines::split(text).map(str::to_owned).collect();
     let last_line = lines.len() - 1;
     let first_is_img = images.iter().any(|(ix, _)| *ix == 0);
     let last_is_img = images.iter().any(|(ix, _)| *ix == last_line);
@@ -23948,7 +23945,14 @@ fn plan_image_line_rebuild(
         lines[ix] = caption;
         stamps.push((ix + shift, line, spans));
     }
-    let mut final_text = lines.join("\n");
+    // The breaks between lines are the writer's own: a hard break stays one.
+    let mut final_text = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, line) in strop_core::lines::ranges(text).zip(&lines) {
+        final_text.push_str(&text[at..range.start]);
+        final_text.push_str(line);
+        at = range.end;
+    }
     if shift == 1 {
         final_text.insert(0, '\n');
     }
@@ -24708,7 +24712,7 @@ impl ColdRead {
 fn cr_quote(text: &str) -> String {
     let flat: String = text
         .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| if strop_core::lines::is_break(c) { ' ' } else { c })
         .collect();
     let mut cut = flat.len();
     for (n, (i, _)) in flat.grapheme_indices(true).enumerate() {
@@ -24759,10 +24763,12 @@ impl Editor {
         };
         let side_cards = |text: &str, at_ms: i64| {
             let mut starts = Vec::new();
-            let mut char_at = 0;
-            for line in text.split('\n') {
-                starts.push((char_at, char_at + line.chars().count()));
-                char_at += line.chars().count() + 1;
+            let (mut char_at, mut byte_at) = (0, 0);
+            for line in strop_core::lines::ranges(text) {
+                let start = char_at + text[byte_at..line.start].chars().count();
+                char_at = start + text[line.clone()].chars().count();
+                byte_at = line.end;
+                starts.push((start, char_at));
             }
             let mut by_par = vec![Vec::new(); starts.len().max(1)];
             let mut foot = Vec::new();
@@ -24812,7 +24818,7 @@ impl Editor {
                     editor.compare_active_b = is_b;
                     cx.notify();
                 }))
-                .children(text.split('\n').enumerate().map(|(par_ix, line)| {
+                .children(strop_core::lines::split(&text).enumerate().map(|(par_ix, line)| {
                     let relevant: Vec<(usize, strop_core::diff::ParagraphMark)> = side_marks
                         .iter().copied().enumerate().filter(|(_, mark)| {
                             if is_b {

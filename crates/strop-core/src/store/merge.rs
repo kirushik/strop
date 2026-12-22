@@ -27,6 +27,7 @@ use crate::document::{
     Annotation, BoundaryEra, Document, GraveEntry, NoteStatus, ProvenanceRecord, Span,
 };
 use crate::journal::now_ms;
+use crate::lines::is_break;
 
 /// How History names the version whose timeline did not become the merged
 /// document's own. It stands there whole.
@@ -344,10 +345,6 @@ fn line_of(blocks: &BlockMap, line: usize) -> (BlockKind, Region) {
         _ => Region::Piece,
     };
     (blocks.kind(line).clone(), region)
-}
-
-fn is_break(c: char) -> bool {
-    matches!(c, '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 
 /// Every merged line keeps the kind and region it has where it was written.

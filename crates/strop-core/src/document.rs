@@ -11,6 +11,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::{Buffer, TextOp, Transaction};
+use crate::lines;
 
 /// An immutable side-state version shared by the live document and its undo
 /// frames. Mutation is copy-on-write, while serde deliberately delegates to
@@ -43,32 +44,6 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
     }
 }
 
-/// Count line breaks in `text` using ropey's Unicode line-break set, so a
-/// block-map split count always agrees with `Rope::len_lines()`: CRLF counts
-/// as one break, and CR / VT / FF / NEL / U+2028 / U+2029 all count — unlike a
-/// plain '\n' scan, which a paste of classic-Mac or PDF-copied text defeats.
-pub(crate) fn count_line_breaks(text: &str) -> usize {
-    // Fast path for the hot edit case (typing non-break chars): only build a
-    // throwaway Rope — the price of ropey's exact CRLF-as-one / CR / VT / FF /
-    // NEL / U+2028 / U+2029 counting — when a line-break char is actually
-    // present. The common keystroke inserts none and returns 0 immediately.
-    if !text.contains(|c: char| {
-        matches!(
-            c,
-            '\u{000A}'
-                | '\u{000B}'
-                | '\u{000C}'
-                | '\u{000D}'
-                | '\u{0085}'
-                | '\u{2028}'
-                | '\u{2029}'
-        )
-    }) {
-        return 0;
-    }
-    ropey::Rope::from_str(text).len_lines() - 1
-}
-
 /// The substring of `text` spanning char positions `start..end` (clamped by
 /// the caller). Used to capture the passage a note covers before a wholesale
 /// restore so it can be re-located by content.
@@ -87,8 +62,7 @@ fn break_len_before(rope: &ropey::Rope, pos: usize) -> usize {
     }
     match rope.char(pos - 1) {
         '\n' if pos >= 2 && rope.char(pos - 2) == '\r' => 2,
-        '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}' | '\u{2028}'
-        | '\u{2029}' => 1,
+        c if lines::is_break(c) => 1,
         _ => 0,
     }
 }
@@ -121,10 +95,24 @@ fn break_len_at(rope: &ropey::Rope, pos: usize) -> usize {
     }
     match rope.char(pos) {
         '\r' if pos + 1 < rope.len_chars() && rope.char(pos + 1) == '\n' => 2,
-        '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}' | '\u{2028}'
-        | '\u{2029}' => 1,
+        c if lines::is_break(c) => 1,
         _ => 0,
     }
+}
+
+/// Past the blank line that starts exactly at `pos` (the break ending the
+/// line above it, and its own), or `None` when no blank line stands there.
+pub fn blank_line_after(rope: &ropey::Rope, pos: usize) -> Option<usize> {
+    let own = break_len_at(rope, pos);
+    let blank = break_len_at(rope, pos + own);
+    (own > 0 && blank > 0).then_some(pos + own + blank)
+}
+
+/// `blank_line_after`, looking up the page instead of down.
+pub fn blank_line_before(rope: &ropey::Rope, pos: usize) -> Option<usize> {
+    let own = break_len_before(rope, pos);
+    let blank = break_len_before(rope, pos - own);
+    (own > 0 && blank > 0).then_some(pos - own - blank)
 }
 
 /// The char position where the line break PRECEDING `line_start` begins —
@@ -681,6 +669,37 @@ impl BlockMap {
         self.adjust_boundary(block, removed, splits);
     }
 
+    /// `on_edit`, with the splits read off the rope's own line count before
+    /// and after (`lines.start..lines.end`) rather than off the text that
+    /// came in: a CR and an LF are one break when an edit brings them
+    /// together and two when it parts them, and the inserted words show
+    /// neither. `only_deletes`: the edit put nothing in.
+    pub fn follow(
+        &mut self,
+        mut block: usize,
+        mut merged: usize,
+        lines: Range<usize>,
+        only_deletes: bool,
+    ) {
+        let mut after = lines.end + merged;
+        if after < lines.start {
+            // The edit closed a break it did not itself delete (a CR met its
+            // LF): the line it stood on joins the one above.
+            block = block.saturating_sub(1);
+            merged += 1;
+            after += 1;
+        }
+        let mut splits = after.saturating_sub(lines.start);
+        if only_deletes {
+            // Half a CRLF deleted: the break still stands, and so does the
+            // kind of the line under it.
+            let standing = splits.min(merged);
+            merged -= standing;
+            splits -= standing;
+        }
+        self.on_edit(block, merged, splits);
+    }
+
     /// Shift the out-of-band boundary (either era's) across the block splice
     /// `on_edit` just performed, so it keeps pointing at the same separator
     /// line. This is the ONLY thing that keeps the index aligned (it is not a
@@ -1101,7 +1120,7 @@ impl SpanSet {
         let ins = op.insert.chars().count();
         // The paragraph seam kills momentum (papercuts-2026-07 §1 A2): an
         // expanding span at its right edge absorbs a typed insertion only up to
-        // the FIRST newline in it — a bold run grows by the pre-seam text and
+        // the FIRST line break in it — a bold run grows by the pre-seam text and
         // stops at the seam, never streaming onto the next paragraph. An
         // insertion that OPENS with a newline expands nothing (pre-seam is
         // empty); one with no newline expands fully. A newline typed strictly
@@ -1109,7 +1128,7 @@ impl SpanSet {
         // only the right-edge append is clamped. Checking `starts_with('\n')`
         // alone missed an embedded seam ("text\nmore" typed at an edge swallowed
         // the whole insertion); the pre-seam char count is the belt.
-        let edge_grow = match op.insert.find('\n') {
+        let edge_grow = match op.insert.find(lines::is_break) {
             Some(nl) => op.insert[..nl].chars().count(),
             None => ins,
         };
@@ -1812,6 +1831,26 @@ type SideState = (
     Shared<Graveyard>, Shared<Provenance>,
 );
 
+/// Which undoable step an edit belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// A step of its own.
+    New,
+    /// The run being typed, when it carries it on; else its own.
+    Typing,
+    /// The step the caller has begun.
+    Current,
+}
+
+/// Whose words these are. Spans grow at their right edge for the writer's
+/// typing and never for text a machine sets down (the A3 law): a passage
+/// put back or pasted wears its own marks, not the neighbour's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hand {
+    Writer,
+    Machine,
+}
+
 /// What a park did — enough for the editor to journal card closures and
 /// aim the receipt, without re-deriving any of it.
 #[derive(Debug)]
@@ -1941,19 +1980,48 @@ impl Document {
         std::mem::take(&mut self.pending_ops)
     }
 
-    fn absorb_buffer_ops(&mut self) {
-        self.absorb_buffer_ops_inner(true);
+    /// Open an undoable step. Everything until the next one opens undoes
+    /// with it; the snapshot is the state undo returns to.
+    fn begin(&mut self) {
+        self.revision += 1;
+        self.undo_states.push(self.snapshot());
+        self.redo_states.clear();
+        self.buffer.push_empty_transaction();
     }
 
-    /// Absorb a MACHINE insertion (put back, paste): spans re-anchor without
-    /// right-edge expansion (the A3 machine-insertion law), so the inserted
-    /// text is never dressed in a neighbour's mark. Every other side structure
-    /// shifts identically to the typing path.
-    fn absorb_buffer_ops_verbatim(&mut self) {
-        self.absorb_buffer_ops_inner(false);
+    /// The one way words change. Text, block kinds, spans, notes, graveyard,
+    /// provenance and journal all move here, together, so no edit can leave
+    /// one of them behind the others.
+    fn splice(&mut self, byte_range: Range<usize>, text: &str, step: Step, hand: Hand) {
+        if byte_range.is_empty() && text.is_empty() {
+            return;
+        }
+        let (block, merged) = self.pre_edit_info(&byte_range);
+        let lines_before = self.buffer.rope().len_lines();
+        self.revision += 1;
+        let opened = match step {
+            Step::New => self.buffer.edit_bytes(byte_range, text),
+            Step::Typing => self.buffer.edit_bytes_coalescing(byte_range, text),
+            Step::Current => {
+                self.buffer.edit_bytes_grouped(byte_range, text);
+                false
+            }
+        };
+        if opened {
+            // Only the rope has moved yet, so this is still the pre-edit
+            // state — taken late because most keystrokes open no step.
+            self.undo_states.push(self.snapshot());
+            self.redo_states.clear();
+        }
+        let lines = lines_before..self.buffer.rope().len_lines();
+        if merged != 0 || lines.start != lines.end {
+            self.blocks.follow(block, merged, lines, text.is_empty());
+        }
+        self.absorb_buffer_ops(hand);
     }
 
-    fn absorb_buffer_ops_inner(&mut self, by_typing: bool) {
+    /// Carry everything anchored to the text across the buffer's new edits.
+    fn absorb_buffer_ops(&mut self, hand: Hand) {
         let ops = self.buffer.take_ops();
         let now = crate::journal::now_ms();
         for (op, deleted) in &ops {
@@ -1962,7 +2030,7 @@ impl Document {
             // the predicate carries the typing law (right-edge expansion), so
             // it is a superset of what the verbatim path can move.
             if self.spans.affected_by(op) {
-                if by_typing {
+                if hand == Hand::Writer {
                     self.spans.apply_op(op);
                 } else {
                     self.spans.apply_op_verbatim(op);
@@ -2098,11 +2166,7 @@ impl Document {
     /// Set the LEGACY top boundary as its own undoable transaction. Kept for
     /// fixtures and migration tests; live parks go through `set_aside`.
     pub fn set_aside_boundary(&mut self, boundary: Option<usize>) {
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         self.blocks.set_aside_boundary(boundary);
     }
 
@@ -2110,12 +2174,8 @@ impl Document {
     /// gesture's mechanism; the seam birth/evaporation otherwise ride the
     /// park/edit transactions). Journals the seam.
     pub fn set_scrap_line(&mut self, boundary: Option<usize>) {
-        self.revision += 1;
         let before = self.blocks.scrap_line();
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         self.blocks.set_scrap_line(boundary);
         self.journal_seam(before);
     }
@@ -2193,10 +2253,7 @@ impl Document {
         if start < end {
             let sb = self.buffer.char_to_byte(start);
             let eb = self.buffer.char_to_byte(end);
-            let (block, merged) = self.pre_edit_info(&(sb..eb));
-            self.buffer.edit_bytes_grouped(sb..eb, "");
-            self.blocks.on_edit(block, merged, 0);
-            self.absorb_buffer_ops();
+            self.splice(sb..eb, "", Step::Current, Hand::Machine);
         }
         self.blocks.set_scrap_line(None);
         self.journal_seam(before);
@@ -2211,11 +2268,7 @@ impl Document {
         if !self.scraps_textless() {
             return false;
         }
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         self.evaporate_scraps_in_tx();
         true
     }
@@ -2422,10 +2475,10 @@ impl Document {
             Region::Seam | Region::Scraps => GraveRegion::Scraps,
         };
         // One block kind per line the text will re-create
-        // (`count_line_breaks + 1`), so put_back can re-stamp them onto
+        // (`lines::breaks + 1`), so put_back can re-stamp them onto
         // exactly the re-inserted blocks.
         let spans = self.spans.slice(start_char..entry_end);
-        let n_blocks = count_line_breaks(&text) + 1;
+        let n_blocks = lines::breaks(&text) + 1;
         let kinds: Vec<BlockKind> = self
             .blocks
             .kinds()
@@ -2624,7 +2677,7 @@ impl Document {
         let side = |s: usize, text: &str| {
             let spans = self.spans.slice(s..s + text.chars().count());
             let first_line = self.buffer.rope().char_to_line(s);
-            let n = count_line_breaks(text) + 1;
+            let n = lines::breaks(text) + 1;
             let kinds: Vec<BlockKind> = self
                 .blocks
                 .kinds()
@@ -2638,20 +2691,11 @@ impl Document {
         let (above_spans, above_kinds) = side(a_s, &above_text);
         let (below_spans, below_kinds) = side(b_s, &below_text);
 
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         // Below first, so the above offsets stay valid; then above, carrying
         // the replacement (manuscript-side by law).
-        let (block, merged) = self.pre_edit_info(&(below.start..below.end));
-        self.buffer.edit_bytes_grouped(below.start..below.end, "");
-        self.blocks.on_edit(block, merged, 0);
-        let (block, merged) = self.pre_edit_info(&(above.start..above.end));
-        self.buffer.edit_bytes_grouped(above.start..above.end, replacement);
-        self.blocks.on_edit(block, merged, count_line_breaks(replacement));
-        self.absorb_buffer_ops();
+        self.splice(below, "", Step::Current, Hand::Writer);
+        self.splice(above, replacement, Step::Current, Hand::Writer);
 
         // Region-honest filings, threshold per side (graveyard-interplay 6).
         let repl_chars = replacement.chars().count();
@@ -2854,11 +2898,7 @@ impl Document {
         if self.graveyard.get(id).is_none() {
             return;
         }
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         self.graveyard.remove(id);
     }
 
@@ -2873,7 +2913,7 @@ impl Document {
     /// re-stamps captured kinds after; the seam line is NEVER kind-stamped.
     /// Returns the char offset where `moved`'s first char landed.
     fn insert_into_scraps(&mut self, moved: &str, quote_first_line: bool) -> usize {
-        let moved_breaks = count_line_breaks(moved);
+        let moved_breaks = lines::breaks(moved);
         let (at_char, payload, text_at, seam, first_block, last_reset) =
             match self.blocks.scrap_line() {
                 None => {
@@ -2910,9 +2950,7 @@ impl Document {
                 }
             };
         let at_byte = self.buffer.char_to_byte(at_char);
-        let (block, merged) = self.pre_edit_info(&(at_byte..at_byte));
-        self.buffer.edit_bytes_grouped(at_byte..at_byte, &payload);
-        self.blocks.on_edit(block, merged, count_line_breaks(&payload));
+        self.splice(at_byte..at_byte, &payload, Step::Current, Hand::Machine);
         // The inserted span (item + separator) is writer prose: reset it to
         // Paragraph, overriding on_edit's kind inheritance. The seam line
         // itself stays Paragraph too — no kind may ever stamp it.
@@ -2983,15 +3021,8 @@ impl Document {
         // Trim edge line breaks off the moved payload: the jot's adjoining
         // newline (and a paragraph selection's trailing one) belongs to the
         // JOIN being deleted, not to the pile item.
-        let is_break = |c: char| {
-            matches!(
-                c,
-                '\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}' | '\u{2028}'
-                    | '\u{2029}'
-            )
-        };
-        let lead = raw.chars().take_while(|c| is_break(*c)).count();
-        let trail = raw.chars().rev().take_while(|c| is_break(*c)).count();
+        let lead = raw.chars().take_while(|c| lines::is_break(*c)).count();
+        let trail = raw.chars().rev().take_while(|c| lines::is_break(*c)).count();
         let (s2, e2) = (s + lead, e - trail);
         if s2 >= e2 {
             return None; // nothing but line breaks
@@ -2999,7 +3030,7 @@ impl Document {
         let moved: String = rope.slice(s2..e2).to_string();
         let spans = self.spans.slice(s2..e2);
         let first_line = rope.char_to_line(s2);
-        let n_blocks = count_line_breaks(&moved) + 1;
+        let n_blocks = lines::breaks(&moved) + 1;
         let kinds: Vec<BlockKind> = self
             .blocks
             .kinds()
@@ -3049,17 +3080,10 @@ impl Document {
             .collect();
 
         let before_seam = self.blocks.scrap_line();
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         // Delete the prose (grouped so the following insert shares the step).
-        let (block, merged) = self.pre_edit_info(&byte_range);
-        self.buffer.edit_bytes_grouped(byte_range, "");
-        self.blocks.on_edit(block, merged, 0);
+        self.splice(byte_range, "", Step::Current, Hand::Machine);
         let text_at = self.insert_into_scraps(&moved, false);
-        self.absorb_buffer_ops();
         // Re-stamp the captured formatting and structure (lossless departure,
         // seam-mechanics 5): kinds onto exactly the re-inserted blocks —
         // never the seam line, which insert_into_scraps keeps Paragraph —
@@ -3132,16 +3156,9 @@ impl Document {
         if s >= e || s < pile.start || e > pile.end {
             return None;
         }
-        let is_break = |c: char| {
-            matches!(
-                c,
-                '\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}' | '\u{2028}'
-                    | '\u{2029}'
-            )
-        };
         let raw: String = rope.slice(s..e).to_string();
-        let lead = raw.chars().take_while(|c| is_break(*c)).count();
-        let trail = raw.chars().rev().take_while(|c| is_break(*c)).count();
+        let lead = raw.chars().take_while(|c| lines::is_break(*c)).count();
+        let trail = raw.chars().rev().take_while(|c| lines::is_break(*c)).count();
         let (s2, e2) = (s + lead, e - trail);
         if s2 >= e2 {
             return None;
@@ -3149,7 +3166,7 @@ impl Document {
         let moved: String = rope.slice(s2..e2).to_string();
         let spans = self.spans.slice(s2..e2);
         let first_line = rope.char_to_line(s2);
-        let n_blocks = count_line_breaks(&moved) + 1;
+        let n_blocks = lines::breaks(&moved) + 1;
         let kinds: Vec<BlockKind> = self
             .blocks
             .kinds()
@@ -3162,13 +3179,10 @@ impl Document {
         // one when a successor exists, else the leading one — so no empty
         // slot strands between neighbours (asides §1's item grammar).
         let (mut del_s, mut del_e) = (s.min(s2), e.max(e2));
-        if del_e + 2 <= pile.end && rope.char(del_e) == '\n' && rope.char(del_e + 1) == '\n' {
-            del_e += 2;
-        } else if del_s >= pile.start + 2
-            && rope.char(del_s - 1) == '\n'
-            && rope.char(del_s - 2) == '\n'
-        {
-            del_s -= 2;
+        if let Some(after) = blank_line_after(rope, del_e).filter(|a| *a <= pile.end) {
+            del_e = after;
+        } else if let Some(before) = blank_line_before(rope, del_s).filter(|b| *b >= pile.start) {
+            del_s = before;
         }
         let travelling: Vec<(u64, usize, usize)> = self
             .notes
@@ -3186,24 +3200,14 @@ impl Document {
         let dest = dest_char.min(self.manuscript_char_range().end);
 
         let before_seam = self.blocks.scrap_line();
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         // Delete from the pile first (it sits AFTER the manuscript, so the
         // destination's position is untouched), then insert at the home spot.
         let del_sb = self.buffer.char_to_byte(del_s);
         let del_eb = self.buffer.char_to_byte(del_e);
-        let (block, merged) = self.pre_edit_info(&(del_sb..del_eb));
-        self.buffer.edit_bytes_grouped(del_sb..del_eb, "");
-        self.blocks.on_edit(block, merged, 0);
+        self.splice(del_sb..del_eb, "", Step::Current, Hand::Machine);
         let dest_b = self.buffer.char_to_byte(dest);
-        let (block, merged) = self.pre_edit_info(&(dest_b..dest_b));
-        self.buffer.edit_bytes_grouped(dest_b..dest_b, &moved);
-        self.blocks
-            .on_edit(block, merged, count_line_breaks(&moved));
-        self.absorb_buffer_ops();
+        self.splice(dest_b..dest_b, &moved, Step::Current, Hand::Machine);
         // Re-stamp the captured structure at the landing.
         let insert_block = self.buffer.rope().char_to_line(dest);
         for (i, kind) in kinds.iter().enumerate() {
@@ -3248,11 +3252,7 @@ impl Document {
             return None; // no divider: an ordinary park
         }
         let before_seam = self.blocks.scrap_line();
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         self.blocks.set_scrap_line(Some(above));
         // The clamp can refuse a degenerate shape: the empty transaction
         // then stands as a no-op step, and no adoption is reported.
@@ -3305,17 +3305,12 @@ impl Document {
         // Anchor fragment on its own line, then the body — flattened so a
         // multi-line body stays one item (the pile's item grammar is
         // blank-line separated; internal newlines would split it).
-        let anchor = anchor_fragment.replace('\n', " ");
-        let body = body.replace('\n', " ");
+        let anchor = anchor_fragment.replace(lines::is_break, " ");
+        let body = body.replace(lines::is_break, " ");
         let moved = format!("{anchor}\n{body}");
         let before_seam = self.blocks.scrap_line();
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         self.insert_into_scraps(&moved, true);
-        self.absorb_buffer_ops();
         self.notes.remove(note_id);
         self.journal_seam(before_seam);
         true
@@ -3323,31 +3318,19 @@ impl Document {
 
     /// Add an author note as its own undoable transaction.
     pub fn add_note(&mut self, range: Range<usize>, body: String, created_unix: i64) -> u64 {
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         let id = self.notes.add(range, body, created_unix);
         self.record_card_raised(id);
         id
     }
 
     pub fn set_note_status(&mut self, id: u64, status: NoteStatus) {
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         self.notes.set_status(id, status);
     }
 
     pub fn set_note_body(&mut self, id: u64, body: String) {
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         self.notes.set_body(id, body);
         self.record_card_edited(id);
     }
@@ -3405,11 +3388,7 @@ impl Document {
         if diagnoses.is_empty() {
             return;
         }
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         for d in diagnoses {
             let id = self.notes.push(d);
             self.record_card_raised(id);
@@ -3483,18 +3462,10 @@ impl Document {
             && self.blocks.kind(block).is_furniture()
             && byte_range.start == self.buffer.rope().line_to_byte(block))
             .then(|| self.blocks.kind(block + merged).clone());
-        self.revision += 1;
-        if self.buffer.edit_bytes(byte_range, "") {
-            // Snapshot AFTER the buffer edit, BEFORE on_edit: spans/blocks/
-            // notes are still pre-edit here (edit_bytes' own pattern).
-            self.undo_states.push(self.snapshot());
-            self.redo_states.clear();
-        }
-        self.blocks.on_edit(block, merged, 0);
+        self.splice(byte_range, "", Step::New, Hand::Writer);
         if let Some(kind) = restamp {
             self.blocks.set_kind(block, kind);
         }
-        self.absorb_buffer_ops();
     }
 
     /// The §2 wall gate, priced for the hot path: an edit clamps only when
@@ -3521,62 +3492,46 @@ impl Document {
     /// restamped to the first surviving block's kind, captured before the
     /// drain. A fully refused range (separators only) mutates nothing and
     /// leaves no undo step behind.
-    fn edit_bytes_clamped(&mut self, byte_range: &Range<usize>, text: &str, by_typing: bool) {
+    fn edit_bytes_clamped(&mut self, byte_range: &Range<usize>, text: &str, hand: Hand) {
         let plan = clamp_plan(self.buffer.rope(), &self.blocks, byte_range);
         if plan.cuts.is_empty() && text.is_empty() {
             return;
         }
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         for cut in plan.cuts.iter().rev() {
             let (block, merged) = self.pre_edit_info(cut);
             let restamp = (merged > 0
                 && self.blocks.kind(block).is_furniture()
                 && cut.start == self.buffer.rope().line_to_byte(block))
                 .then(|| self.blocks.kind(block + merged).clone());
-            self.buffer.edit_bytes_grouped(cut.clone(), "");
-            self.blocks.on_edit(block, merged, 0);
+            self.splice(cut.clone(), "", Step::Current, hand);
             if let Some(kind) = restamp {
                 self.blocks.set_kind(block, kind);
             }
         }
         if !text.is_empty() {
             let at = plan.insert_at..plan.insert_at;
-            let (block, _) = self.pre_edit_info(&at);
-            self.buffer.edit_bytes_grouped(at, text);
-            self.blocks.on_edit(block, 0, count_line_breaks(text));
-        }
-        if by_typing {
-            self.absorb_buffer_ops();
-        } else {
-            self.absorb_buffer_ops_verbatim();
+            self.splice(at, text, Step::Current, hand);
         }
     }
 
-    pub fn edit_bytes(&mut self, byte_range: Range<usize>, text: &str) {
+    /// The front door for an edit of any range: the wall law first, then
+    /// the splice.
+    fn edit(&mut self, byte_range: Range<usize>, text: &str, step: Step, hand: Hand) {
         if byte_range.is_empty() && text.is_empty() {
             return;
         }
         let (block, merged) = self.pre_edit_info(&byte_range);
         if self.crosses_furniture_wall(block, merged) {
-            self.edit_bytes_clamped(&byte_range, text, true);
-            return;
+            // A wall IS a run boundary: the clamped edit never coalesces.
+            self.edit_bytes_clamped(&byte_range, text, hand);
+        } else {
+            self.splice(byte_range, text, step, hand);
         }
-        self.revision += 1;
-        if self.buffer.edit_bytes(byte_range, text) {
-            // The buffer edit mutates only the rope + its own undo stack;
-            // spans/blocks/notes stay pre-edit until on_edit/absorb_buffer_ops
-            // run below, so snapshotting here captures the same pre-edit
-            // side-state as before — but only when a transaction opens.
-            self.undo_states.push(self.snapshot());
-            self.redo_states.clear();
-        }
-        let splits = count_line_breaks(text);
-        if merged != 0 || splits != 0 { self.blocks.on_edit(block, merged, splits); }
-        self.absorb_buffer_ops();
+    }
+
+    pub fn edit_bytes(&mut self, byte_range: Range<usize>, text: &str) {
+        self.edit(byte_range, text, Step::New, Hand::Writer);
     }
 
     /// Like `edit_bytes`, but the insertion is MACHINE-performed (put back,
@@ -3584,22 +3539,7 @@ impl Document {
     /// machine-insertion law). Used so a resurrected passage lands wearing its
     /// OWN marks, never the neighbour's.
     pub fn edit_bytes_verbatim(&mut self, byte_range: Range<usize>, text: &str) {
-        if byte_range.is_empty() && text.is_empty() {
-            return;
-        }
-        let (block, merged) = self.pre_edit_info(&byte_range);
-        if self.crosses_furniture_wall(block, merged) {
-            self.edit_bytes_clamped(&byte_range, text, false);
-            return;
-        }
-        self.revision += 1;
-        if self.buffer.edit_bytes(byte_range, text) {
-            self.undo_states.push(self.snapshot());
-            self.redo_states.clear();
-        }
-        let splits = count_line_breaks(text);
-        if merged != 0 || splits != 0 { self.blocks.on_edit(block, merged, splits); }
-        self.absorb_buffer_ops_verbatim();
+        self.edit(byte_range, text, Step::New, Hand::Machine);
     }
 
     /// Apply an internal clipboard slice as one machine insertion. Complete
@@ -3625,7 +3565,7 @@ impl Document {
         let mut insertion = String::with_capacity(prefix + text.len() + suffix);
         if prefix != 0 { insertion.push('\n'); }
         insertion.push_str(text);
-        if suffix != 0 && !text.ends_with('\n') { insertion.push('\n'); }
+        if suffix != 0 && !text.ends_with(lines::is_break) { insertion.push('\n'); }
 
         self.edit_bytes_verbatim(byte_range, &insertion);
         let char_base = self.rope().byte_to_char(at + prefix);
@@ -3655,12 +3595,12 @@ impl Document {
             let starts_own_line = if source.range.start == 0 {
                 prefix != 0 || at == destination_start
             } else {
-                text.as_bytes()[source.range.start - 1] == b'\n'
+                text[..source.range.start].ends_with(lines::is_break)
             };
             let shares_right = i + 1 == rich.blocks.len()
                 && tail_merges
                 && suffix == 0
-                && !text[source.range.clone()].ends_with('\n');
+                && !text[source.range.clone()].ends_with(lines::is_break);
             if starts_own_line && !shares_right {
                 let block = self.rope().byte_to_line(at + prefix + source.range.start);
                 self.blocks.set_kind(block, source.kind.clone());
@@ -3669,37 +3609,12 @@ impl Document {
     }
 
     pub fn edit_bytes_coalescing(&mut self, byte_range: Range<usize>, text: &str) {
-        if byte_range.is_empty() && text.is_empty() {
-            return;
-        }
-        let (block, merged) = self.pre_edit_info(&byte_range);
-        if self.crosses_furniture_wall(block, merged) {
-            // A wall IS a run boundary: the clamped edit never coalesces.
-            self.edit_bytes_clamped(&byte_range, text, true);
-            return;
-        }
-        self.revision += 1;
-        if self.buffer.edit_bytes_coalescing(byte_range, text) {
-            // Snapshot only when a new transaction actually opens. While
-            // typing inside a word the buffer coalesces and returns false, so
-            // the full SpanSet+BlockMap+Annotations clone is skipped on the
-            // ~5-of-6 mid-word keystrokes it used to be allocated and dropped
-            // on. Pre-edit side-state is intact here (see edit_bytes).
-            self.undo_states.push(self.snapshot());
-            self.redo_states.clear();
-        }
-        let splits = count_line_breaks(text);
-        if merged != 0 || splits != 0 { self.blocks.on_edit(block, merged, splits); }
-        self.absorb_buffer_ops();
+        self.edit(byte_range, text, Step::Typing, Hand::Writer);
     }
 
     /// Toggle `attr` over a char range as its own undoable transaction.
     pub fn toggle_format(&mut self, range: Range<usize>, attr: InlineAttr) {
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         if self.spans.covers(range.clone(), &attr) {
             self.spans.remove(range, &attr);
         } else {
@@ -3717,11 +3632,7 @@ impl Document {
         if range.start >= range.end {
             return;
         }
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         let mut olds: Vec<String> = self
             .spans
             .spans()
@@ -3756,11 +3667,7 @@ impl Document {
 
     /// Set a block's kind as its own undoable transaction.
     pub fn set_block_kind(&mut self, block: usize, kind: BlockKind) {
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         self.blocks.set_kind(block, kind);
     }
 
@@ -3797,17 +3704,12 @@ impl Document {
         caption: &str,
         caption_spans: &SpanSet,
     ) -> usize {
-        debug_assert!(!caption.contains('\n'), "a caption is one line by grammar");
+        debug_assert!(!caption.contains(lines::is_break), "a caption is one line by grammar");
         let rope = self.buffer.rope();
         let cursor_char = rope.byte_to_char(cursor_byte.min(self.len_bytes()));
         let line = rope.char_to_line(cursor_char);
-        let par_end_char = if line + 1 < rope.len_lines() {
-            rope.line_to_char(line + 1) - 1
-        } else {
-            rope.len_chars()
-        };
-        let has_following = par_end_char < rope.len_chars();
-        let par_end_byte = rope.char_to_byte(par_end_char);
+        let par_end_byte = line_text_end_bytes(rope, line);
+        let has_following = par_end_byte < rope.len_bytes();
         // "\n" opens the image's own block (its line text = the caption)
         // between this paragraph and the next; when nothing follows, the
         // trailing "\n" ALSO opens the empty paragraph the caret needs to
@@ -3955,7 +3857,7 @@ impl Document {
     /// PREVIEW shows; restore materializes tail-era.
     pub fn restore_state(&mut self, text: &str, spans: SpanSet, blocks: BlockMap) {
         let (text, spans, blocks) = match blocks.boundary() {
-            Some((BoundaryEra::Top, _)) if blocks.len() == count_line_breaks(text) + 1 => {
+            Some((BoundaryEra::Top, _)) if blocks.len() == lines::breaks(text) + 1 => {
                 flip_state(text, &spans, &blocks)
             }
             _ => (text.to_owned(), spans, blocks),
@@ -3991,7 +3893,7 @@ impl Document {
             self.undo_states.push(snapshot);
             self.redo_states.clear();
         }
-        self.absorb_buffer_ops();
+        self.absorb_buffer_ops(Hand::Writer);
         self.journal.resume();
         // The wholesale text op mangled span/block/note adjustment; the
         // restored state and the content-based re-anchoring are authoritative.
@@ -4023,11 +3925,7 @@ impl Document {
     /// the undo stack beneath it stays true to its positions. The store
     /// already holds the merged text: these edits are not mirrored to it.
     pub fn adopt(&mut self, merged: crate::store::Merged) {
-        self.revision += 1;
-        let snapshot = self.snapshot();
-        self.buffer.push_empty_transaction();
-        self.undo_states.push(snapshot);
-        self.redo_states.clear();
+        self.begin();
         for op in &merged.ops {
             let start = self.char_to_byte(op.pos);
             let end = self.char_to_byte(op.pos + op.delete);
@@ -4119,7 +4017,7 @@ impl Document {
         self.buffer.edit_bytes(tail_byte..tail_byte, &format!("\n\n{pile}"));
         // Ops still mirror to the durable store (pending_ops); the journal is
         // paused, and the side-state mangling below is overwritten wholesale.
-        self.absorb_buffer_ops();
+        self.absorb_buffer_ops(Hand::Writer);
         self.journal.resume();
 
         self.spans = new_spans.into();
@@ -4917,6 +4815,57 @@ mod tests {
     }
 
     // ---- asides: the boundary index, the graveyard, the manuscript slice ----
+
+    /// CR and LF are one break when they touch and two when they do not, so
+    /// an edit BETWEEN them, or one that brings them together, changes the
+    /// line count by more than the text it carries.
+    #[test]
+    fn an_edit_inside_a_crlf_keeps_blocks_and_lines_in_step() {
+        let in_step = |doc: &Document, what: &str| {
+            assert_eq!(doc.blocks().len(), doc.rope().len_lines(), "{what}");
+        };
+        let mut blocks = BlockMap::new(2);
+        blocks.set_kind(1, BlockKind::Heading(1));
+        let mut doc = Document::new("a\r\nb", SpanSet::default(), blocks);
+        doc.edit_bytes(2..2, "x");
+        in_step(&doc, "split");
+        assert_eq!(doc.blocks().kind(2), &BlockKind::Heading(1));
+        doc.edit_bytes(2..3, "");
+        in_step(&doc, "joined again");
+        assert_eq!(doc.blocks().kind(1), &BlockKind::Heading(1));
+        doc.undo();
+        doc.undo();
+        in_step(&doc, "undone");
+        let mut doc = Document::new("a\rb", SpanSet::default(), BlockMap::new(2));
+        doc.edit_bytes(2..2, "\n");
+        in_step(&doc, "a CR given its LF");
+        let mut doc = Document::new("a\nb", SpanSet::default(), BlockMap::new(2));
+        doc.edit_bytes_coalescing(1..1, "\r");
+        in_step(&doc, "an LF given its CR");
+    }
+
+    #[test]
+    fn a_picture_after_a_paragraph_stands_clear_of_any_break() {
+        for sep in ["\n", "\r\n", "\u{85}", "\u{2028}"] {
+            let text = format!("one{sep}two");
+            let mut doc = Document::new(&text, SpanSet::default(), BlockMap::new(2));
+            let caret = doc.insert_image_block(1, "asset:a".into());
+            assert_eq!(doc.blocks().len(), doc.rope().len_lines(), "{sep:?}");
+            assert!(doc.blocks().kind(1).is_furniture(), "{sep:?}");
+            assert_eq!(doc.slice_bytes(caret..doc.len_bytes()), "two", "{sep:?}");
+        }
+    }
+
+    #[test]
+    fn a_bold_run_stops_at_every_kind_of_break() {
+        for sep in ["\n", "\r\n", "\u{85}", "\u{2028}"] {
+            let mut spans = SpanSet::default();
+            spans.add(0..4, InlineAttr::Strong);
+            let mut doc = Document::new("bold", spans, BlockMap::new(1));
+            doc.edit_bytes(4..4, &format!("er{sep}plain"));
+            assert_eq!(doc.spans().spans()[0].range, 0..6, "{sep:?}");
+        }
+    }
 
     #[test]
     fn aside_boundary_shifts_across_block_splices() {

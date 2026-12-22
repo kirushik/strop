@@ -143,7 +143,7 @@ pub fn to_markdown(text: &str, spans: &SpanSet, blocks: &BlockMap) -> String {
     let mut line_start = 0usize;
     let mut chars = text.char_indices().peekable();
     while let Some((byte, c)) = chars.next() {
-        if !matches!(c, '\n' | '\x0B' | '\x0C' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
+        if !crate::lines::is_break(c) {
             continue;
         }
         let mut separator_chars = 1usize;
@@ -615,7 +615,7 @@ pub fn caption_from_title(title: &str) -> (String, SpanSet) {
         let mut out = String::new();
         let mut chars = s.chars().peekable();
         while let Some(c) = chars.next() {
-            if matches!(c, '\n' | '\x0B' | '\x0C' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
+            if crate::lines::is_break(c) {
                 if c == '\r' && chars.peek() == Some(&'\n') {
                     chars.next();
                 }

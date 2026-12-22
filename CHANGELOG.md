@@ -24,6 +24,11 @@ versions may still break things).
 - **Insert Footnote** no longer deletes the selected words; the number lands
   after them. With Scraps in the document, the definition stays with the
   piece, so it is exported too.
+- **Styles stay on their own paragraphs after a hard line break.** One break
+  from imported Markdown (or text pasted from a PDF or an old Mac) shifted
+  every heading, list and picture below it by a paragraph on the page, in
+  History and in Compare. A hard break now also looks like one: a new line
+  with no paragraph gap.
 - Moving the caret across a hard line break from imported Markdown no longer
   crashes, nor does setting that line aside.
 - A copy can be saved even when the document itself cannot be.

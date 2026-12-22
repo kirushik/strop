@@ -645,13 +645,6 @@ fn migrate_image_captions(
     };
     // Any of the rope's break set ends an empty line (the line's own
     // terminator is its first char exactly when it holds no words).
-    let is_break = |c: char| {
-        matches!(
-            c,
-            '\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}' | '\u{2028}'
-                | '\u{2029}'
-        )
-    };
     let ltext = doc.get_text(TEXT_CONTAINER);
     let mut migrated = false;
     for (block, caption) in legacy {
@@ -660,17 +653,13 @@ fn migrate_image_captions(
         };
         match text[byte..].chars().next() {
             None => {}
-            Some(c) if is_break(c) => {}
+            Some(c) if crate::lines::is_break(c) => {}
             _ => continue, // the line already has words — spec: empty lines only
         }
         let flat: String = caption
             .replace("\r\n", "\n")
             .chars()
-            .map(|c| match c {
-                '\u{000A}' | '\u{000B}' | '\u{000C}' | '\u{000D}' | '\u{0085}'
-                | '\u{2028}' | '\u{2029}' => ' ',
-                c => c,
-            })
+            .map(|c| if crate::lines::is_break(c) { ' ' } else { c })
             .collect();
         if ltext.insert(chars, &flat).is_err() {
             continue;

@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::TextOp;
-use crate::document::{count_line_breaks, Annotations, BlockMap, NoteKind, NoteStatus, SpanSet};
+use crate::document::{Annotations, BlockMap, NoteKind, NoteStatus, SpanSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -475,10 +475,11 @@ impl ReplayDoc {
         let del = run.del_chars.min(len - pos);
         let block = self.rope.char_to_line(pos);
         let merged = self.rope.char_to_line(pos + del) - block;
+        let lines_before = self.rope.len_lines();
         self.rope.remove(pos..pos + del);
         self.rope.insert(pos, &run.ins);
         self.blocks
-            .on_edit(block, merged, count_line_breaks(&run.ins));
+            .follow(block, merged, lines_before..self.rope.len_lines(), run.ins.is_empty());
         self.spans.apply_op(&TextOp {
             pos,
             delete: del,

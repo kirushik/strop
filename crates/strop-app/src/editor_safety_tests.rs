@@ -243,6 +243,33 @@ fn deleting_and_setting_aside_across_a_hard_break(cx: &mut gpui::TestAppContext)
     }
 }
 
+/// The page draws one paragraph per block, in the block's own kind.
+#[gpui::test]
+fn styles_stay_on_their_own_paragraphs_after_a_hard_break(cx: &mut gpui::TestAppContext) {
+    for sep in ["\u{2028}", "\r\n", "\u{85}", "\n"] {
+        let text = format!("roses{sep}violets\nA Heading\nplain");
+        let mut blocks = BlockMap::new(4);
+        blocks.set_kind(2, BlockKind::Heading(1));
+        let (editor, window) = cx.add_window_view(|_, cx| {
+            Editor::new(cx, &text, SpanSet::default(), blocks)
+        });
+        window.run_until_parked();
+        editor.update_checked(window, |editor, _| {
+            let frame = editor.last_frame.as_ref().expect("the window drew");
+            let drawn: Vec<(&str, bool)> = frame
+                .paragraphs
+                .iter()
+                .map(|p| (&text[p.range.clone()], p.font_size > frame.paragraphs[0].font_size))
+                .collect();
+            assert_eq!(
+                drawn,
+                [("roses", false), ("violets", false), ("A Heading", true), ("plain", false)],
+                "{sep:?}"
+            );
+        });
+    }
+}
+
 // ---- Export -----------------------------------------------------------------
 
 fn home(tag: &str) -> std::path::PathBuf {
