@@ -151,7 +151,7 @@ pub fn resolve_portal_path(path: impl Into<PathBuf>) -> PathBuf {
     not(any(target_os = "linux", target_os = "freebsd")),
     allow(unused_variables)
 )]
-fn is_portal_path(path: &Path) -> bool {
+pub(crate) fn is_portal_path(path: &Path) -> bool {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         return is_portal_path_at(path, Path::new(&runtime_dir));

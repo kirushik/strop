@@ -7,6 +7,29 @@ versions may still break things).
 
 ## [Unreleased]
 
+### Fixed
+- **A document changed elsewhere is merged, not overwritten.** If a sync
+  service or another computer writes to a document that is open here, the
+  next save brings both sides' words together: text, formatting, notes,
+  Scraps and graveyard. The titlebar says so, and the other version stays
+  whole in History. A file that has nothing in common with this document is
+  left alone, and this one goes on as a "separate copy" beside it.
+- **One window per document holds up**: across a rename, across two launches
+  at the same instant, and before a new document's first save.
+- **Export as Markdown** asks before replacing a file it did not write — most
+  often the very `.md` the document was imported from.
+- Looking at an older version, no command changes the present text any more.
+  Footnote, Send to the Graveyard, Replace, Add Margin Note, Backspace on a
+  heading and composed input (dead keys included) all could.
+- **Insert Footnote** no longer deletes the selected words; the number lands
+  after them. With Scraps in the document, the definition stays with the
+  piece, so it is exported too.
+- Moving the caret across a hard line break from imported Markdown no longer
+  crashes, nor does setting that line aside.
+- A copy can be saved even when the document itself cannot be.
+- Saving follows a symlinked document and keeps its file permissions.
+- Escape closes the "could not be saved" dialog.
+
 ## [0.3.2] — 2026-10-28
 
 A hotfix: Strop opens on macOS again, and the dependencies step past this

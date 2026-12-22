@@ -40,7 +40,6 @@ mod update;
 mod xdg_recents;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gpui::{
     App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
@@ -724,6 +723,9 @@ fn main() {
                     if let Some((store, _)) = store {
                         editor.attach_store(store, cx);
                     }
+                    if let Some(guard) = instance_guard {
+                        editor.hold_instance(guard, cx);
+                    }
                     // A shipped compost-at-top document migrates ONCE, here —
                     // after every channel is restored, before the first edit
                     // (docs/impl/08-compost-fresh.md §2 "Adoption &
@@ -809,24 +811,6 @@ fn main() {
             async {}
         })
         .detach();
-
-        // Surface this window when a later `strop <same file>` hands off
-        // (best-effort: app activation, which the Wayland backend maps to
-        // xdg-activation where the compositor honours it). The task owns the
-        // guard, so the rendezvous socket is released when the app quits.
-        if let Some(guard) = instance_guard {
-            cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(400))
-                        .await;
-                    if guard.pull_raise() {
-                        cx.update(|cx| cx.activate(true));
-                    }
-                }
-            })
-            .detach();
-        }
 
         smoke::maybe_run(window, cx);
         if !smoke {

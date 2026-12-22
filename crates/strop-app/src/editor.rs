@@ -30,6 +30,8 @@ use strop_core::document::{
     Annotation, Annotations, BlockKind, BlockMap, ClipboardBlock, Document, InlineAttr, NoteKind,
     NoteStatus, RichPaste, Span, SpanSet, line_text_end_bytes,
 };
+use strop_core::disk::{DiskCopy, is_changed_on_disk};
+use strop_core::store::Joined;
 use strop_core::{SaveCompletion, SaveGeneration, SaveWorker, Store, typograph};
 use serde::{Deserialize, Serialize};
 
@@ -211,6 +213,27 @@ fn safe_asset_extension(id: &str) -> &str {
         .unwrap_or("bin")
 }
 
+/// What became of a file that changed under this window, for the titlebar.
+/// Told once, asked never (P2, P15).
+enum FileNews {
+    /// Their words are in the text now. `both`: each version had something
+    /// of its own, so the other one stands whole in History.
+    Merged { both: bool },
+    /// Nothing to merge on: this document goes on under a name of its own.
+    Beside,
+}
+
+/// "essay (separate copy).strop"
+const SEPARATE_COPY: &str = "separate copy";
+
+/// Why a rename did not happen.
+#[derive(Debug)]
+enum RenameRefused {
+    /// The writer can fix it by choosing another name.
+    Taken(&'static str),
+    Failed(std::io::Error),
+}
+
 #[derive(Default)]
 enum QuitGuard {
     #[default]
@@ -240,7 +263,11 @@ impl MarkdownExport {
         Self { markdown, assets }
     }
 
-    fn write_to(mut self, path: &std::path::Path) -> std::io::Result<()> {
+    /// `disk` is what we know of the target; a file we did not write there
+    /// is refused (`is_changed_on_disk`) before anything is touched.
+    fn write_to(&self, path: &std::path::Path, disk: &mut DiskCopy) -> std::io::Result<()> {
+        disk.check(path)?;
+        let mut markdown = self.markdown.clone();
         if !self.assets.is_empty() {
             let stem = path
                 .file_stem()
@@ -249,15 +276,14 @@ impl MarkdownExport {
                 .to_owned();
             let dir = path.with_file_name(format!("{stem}.assets"));
             std::fs::create_dir_all(&dir)?;
-            for asset in self.assets {
-                std::fs::write(dir.join(&asset.file_name), asset.bytes)?;
+            for asset in &self.assets {
+                std::fs::write(dir.join(&asset.file_name), &asset.bytes)?;
                 let rel = format!("{stem}.assets/{}", asset.file_name);
-                self.markdown = self
-                    .markdown
+                markdown = markdown
                     .replace(&format!("]({})", asset.source_id), &format!("]({rel})"));
             }
         }
-        std::fs::write(path, self.markdown)
+        disk.write(path, markdown.as_bytes())
     }
 }
 
@@ -1526,6 +1552,20 @@ pub struct Editor {
     /// A close request is a small state machine, not an irrevocable event:
     /// the window remains alive until the newest generation reaches disk.
     quit_guard: QuitGuard,
+    /// Someone else's bytes stand in our file (`ChangedOnDisk`): the next
+    /// quiet moment merges them (`merge_changed_file`).
+    file_changed: bool,
+    file_news: Option<FileNews>,
+    /// The document got a new name outside a gesture that holds a window.
+    retitle: bool,
+    /// This window has nothing more to say to its file: the quit that
+    /// follows must neither write it nor salvage a copy.
+    file_released: bool,
+    /// Our claim on the document (single_instance.rs) — moved along when
+    /// the document is renamed.
+    instance: Option<crate::single_instance::InstanceGuard>,
+    /// Where the last Markdown export went, and what it left there.
+    last_export: Option<(std::path::PathBuf, DiskCopy)>,
     /// The "Saving before closing" veil earns its pixels only when the
     /// final save is still pending after `QUIT_VEIL_DELAY` — most closes
     /// finish first and never flash a frame of chrome. Armed by a timer,
@@ -2521,6 +2561,12 @@ impl Editor {
             save_retry_delay: Duration::from_secs(1),
             save_error: None,
             quit_guard: QuitGuard::Idle,
+            file_changed: false,
+            file_news: None,
+            retitle: false,
+            file_released: false,
+            instance: None,
+            last_export: None,
             quit_veil: false,
             history_view: None,
             history_preview: None,
@@ -2664,11 +2710,14 @@ impl Editor {
                 wake.wait().await;
                 let alive = this.update(cx, |editor: &mut Editor, cx| {
                     let error_before = editor.save_error.clone();
+                    let before = editor.doc.revision();
                     editor.drain_save_completions();
+                    editor.merge_changed_file(false);
                     editor.finish_quit_if_ready(cx);
                     // Repaint only when the drain changed something the
                     // writer can see; routine autosaves stay invisible.
                     if editor.save_error != error_before
+                        || editor.doc.revision() != before
                         || !matches!(editor.quit_guard, QuitGuard::Idle)
                     {
                         cx.notify();
@@ -2694,6 +2743,7 @@ impl Editor {
                     .await;
                 let alive = this.update(cx, |editor: &mut Editor, cx| {
                     editor.drain_save_completions();
+                    editor.merge_changed_file(false);
                     editor.finish_quit_if_ready(cx);
                     // Keystroke-durability for the open note composer: mirror
                     // its live draft onto the note every tick so a crash never
@@ -2719,6 +2769,33 @@ impl Editor {
                     }
                 });
                 if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Hold the claim on this document and answer later launches of the same
+    /// file by surfacing this window (best-effort: app activation, which the
+    /// Wayland backend maps to xdg-activation where the compositor honours
+    /// it). The editor owns the claim because the editor is what moves the
+    /// document; it is released when the app quits.
+    pub fn hold_instance(
+        &mut self,
+        guard: crate::single_instance::InstanceGuard,
+        cx: &mut Context<Self>,
+    ) {
+        self.instance = Some(guard);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let raised = this.update(cx, |editor: &mut Editor, cx| {
+                    if editor.instance.as_ref().is_some_and(|guard| guard.pull_raise()) {
+                        cx.activate(true);
+                    }
+                });
+                if raised.is_err() {
                     break;
                 }
             }
@@ -3938,6 +4015,7 @@ impl Editor {
                     name: cp.name,
                     manual: cp.manual,
                     has_state: cp.state.is_some(),
+                    aside: cp.aside,
                     words,
                     chars,
                 }
@@ -4360,7 +4438,7 @@ impl Editor {
     /// anchor rebuilds it.
     fn strip_reconstruct(&mut self, pos_ms: i64) {
         let anchor_ms: Option<i64> = self.strip.bake.as_ref().and_then(|b| {
-            strip::anchor_index(&b.anchor_ms, pos_ms).map(|i| b.anchor_ms[i])
+            b.anchor_at(pos_ms)
         });
         let anchor_key = anchor_ms.unwrap_or(i64::MIN);
         let runs_until = self.doc.journal().runs_until(pos_ms);
@@ -4627,7 +4705,7 @@ impl Editor {
 
     fn strip_preview_at(&self, pos_ms: i64) -> Option<PreviewDoc> {
         let bake = self.strip.bake.as_ref()?;
-        let anchor_ms = strip::anchor_index(&bake.anchor_ms, pos_ms).map(|i| bake.anchor_ms[i]);
+        let anchor_ms = bake.anchor_at(pos_ms);
         let (text, spans, blocks) = match anchor_ms {
             Some(a) => self.checkpoint_state_at_ms(a)
                 .unwrap_or_else(|| (String::new(), SpanSet::default(), BlockMap::default())),
@@ -4662,7 +4740,7 @@ impl Editor {
         let Some(bake) = self.strip.bake.as_ref() else {
             return 0;
         };
-        let anchor_ms = strip::anchor_index(&bake.anchor_ms, pos_ms).map(|i| bake.anchor_ms[i]);
+        let anchor_ms = bake.anchor_at(pos_ms);
         let (text, spans, blocks) = match anchor_ms {
             Some(a) => self
                 .checkpoint_state_at_ms(a)
@@ -4734,7 +4812,10 @@ impl Editor {
         cx.notify();
     }
 
-    /// Export next to the .strop file (doc.strop -> doc.md).
+    /// Export next to the .strop file (doc.strop -> doc.md). That name is
+    /// very often the file the document was imported from, so only our own
+    /// last export is replaced in place; for anything else the writer is
+    /// asked, and the platform's dialog does the "replace?" question.
     fn export_markdown(&mut self, _: &ExportMarkdown, _: &mut Window, cx: &mut Context<Self>) {
         if self.cr_guard(cx) {
             return; // the reading room refuses with the pulse (F4 belt 2)
@@ -4744,9 +4825,58 @@ impl Editor {
             return;
         };
         let path = store.path().with_extension("md");
-        match MarkdownExport::prepare(&self.doc, store).write_to(&path) {
+        let export = MarkdownExport::prepare(&self.doc, store);
+        // A new name inside a portal mount never reaches the host (files.rs
+        // law): there the dialog is the only way out.
+        if !crate::files::is_portal_path(&path) {
+            let mut disk = match self.last_export.take() {
+                Some((last, disk)) if last == path => disk,
+                _ => DiskCopy::default(),
+            };
+            match export.write_to(&path, &mut disk) {
+                Err(e) if is_changed_on_disk(&e) => {}
+                result => {
+                    self.finish_export(path, disk, result);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let dir = crate::files::host_parent_or_documents(store.path());
+        let suggested = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+        let rx = cx.prompt_for_new_path(&dir, suggested.as_deref());
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else { return };
+            let path = crate::files::resolve_portal_path_async(path).await;
+            this.update(cx, |editor: &mut Editor, cx| {
+                // Named in a dialog that asks before replacing: what stands
+                // there now is what the writer agreed to replace.
+                let (disk, result) = match DiskCopy::current(&path) {
+                    Ok(mut disk) => {
+                        let result = export.write_to(&path, &mut disk);
+                        (disk, result)
+                    }
+                    Err(e) => (DiskCopy::default(), Err(e)),
+                };
+                editor.finish_export(path, disk, result);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_export(
+        &mut self,
+        path: std::path::PathBuf,
+        disk: DiskCopy,
+        result: std::io::Result<()>,
+    ) {
+        match result {
             Ok(()) => {
                 eprintln!("strop: exported {}", path.display());
+                self.last_export = Some((path, disk));
                 // A ship-shaped moment — the strip marks it.
                 self.doc
                     .journal_mut()
@@ -4757,7 +4887,6 @@ impl Editor {
             }
             Err(e) => eprintln!("strop: export failed: {e}"),
         }
-        cx.notify();
     }
 
     /// Insert a footnote: a ref atom at the cursor (after a selection, which
@@ -5002,7 +5131,9 @@ impl Editor {
             if let Ok(Ok(Some(path))) = rx.await {
                 let path = crate::files::resolve_portal_path_async(path).await;
                 if path.extension().is_some_and(|e| e == "md") {
-                    if let Err(e) = markdown.write_to(&path) {
+                    let written = DiskCopy::current(&path)
+                        .and_then(|mut disk| markdown.write_to(&path, &mut disk));
+                    if let Err(e) = written {
                         eprintln!("strop: save copy: {e}");
                     }
                 } else {
@@ -6723,29 +6854,29 @@ impl Editor {
             cx.notify();
             return;
         }
-        if let Some(store) = &mut self.store {
+        if let Some(store) = &self.store {
             let old = store.path().to_owned();
             // Mint the new name in the HOST directory, never inside the
             // portal mount — a foreign filename in a doc mount becomes an
             // invisible `.xdp-*` temp on the host (files.rs law).
             let new_path = crate::files::host_parent_or_documents(&old)
                 .join(format!("{stem}.strop"));
-            match store.rename_file(new_path) {
+            match self.move_document(new_path.clone()) {
                 Ok(()) => {
-                    crate::files::replace_recent(&old, store.path());
-                    crate::files::add_platform_recent(store.path(), cx);
+                    crate::files::replace_recent(&old, &new_path);
+                    crate::files::add_platform_recent(&new_path, cx);
                     window.set_window_title(&format!("{stem} — Strop"));
                     self.doc_rename_input = None;
                     window.focus(&self.focus_handle, cx);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    self.doc_rename_error = Some("another file has this name");
+                Err(RenameRefused::Taken(why)) => {
+                    self.doc_rename_error = Some(why);
                     if let Some(input) = &self.doc_rename_input {
                         let focus = input.read(cx).focus_handle.clone();
                         window.focus(&focus, cx);
                     }
                 }
-                Err(e) => {
+                Err(RenameRefused::Failed(e)) => {
                     eprintln!("strop: rename: {e}");
                     self.doc_rename_input = None;
                     window.focus(&self.focus_handle, cx);
@@ -6753,6 +6884,42 @@ impl Editor {
             }
         }
         cx.notify();
+    }
+
+    /// Rename the file, and move our claim on the document with it. The new
+    /// name is claimed BEFORE the file gets there: a claim left behind on
+    /// the old name lets the next launch open a second writer.
+    fn move_document(&mut self, new_path: std::path::PathBuf) -> Result<(), RenameRefused> {
+        use crate::single_instance::{Claim, claim, socket_path};
+        let Some(store) = &mut self.store else { return Ok(()) };
+        let moving = !new_path.exists() && socket_path(store.path()) != socket_path(&new_path);
+        let mut claimed = None;
+        if self.instance.is_some() && moving {
+            match claim(&new_path) {
+                Ok(Claim::Primary(guard)) => claimed = Some(guard),
+                Ok(Claim::AlreadyOpen) => {
+                    return Err(RenameRefused::Taken("another window has this name"));
+                }
+                // Same as at launch: a claim we cannot make is no reason to
+                // refuse the writer their own file.
+                Err(e) => eprintln!("strop: single-instance check failed: {e}"),
+            }
+        }
+        store.rename_file(new_path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                RenameRefused::Taken("another file has this name")
+            }
+            _ => RenameRefused::Failed(e),
+        })?;
+        if claimed.is_some() {
+            self.instance = claimed;
+        }
+        // The old file was already gone, so the rename moved nothing and the
+        // words exist only here: write them under the new name promptly.
+        if self.pending_birth.is_none() && store.needs_save(self.doc.journal()) {
+            self.mark_dirty();
+        }
+        Ok(())
     }
 
     /// Commands first (ranked), then recent documents that match — the
@@ -7483,6 +7650,9 @@ impl Editor {
         let perf = std::env::var_os("STROP_PERF").map(|_| std::time::Instant::now());
         let mut queued = None;
         self.sync_mutations();
+        if self.file_released {
+            return Ok(None);
+        }
         // Unborn import (lazy birth): sync_mutations above would have
         // materialized any pending ops, so a birth still pending here means
         // NO persistent mutation has ever happened — and no file may be
@@ -7559,6 +7729,7 @@ impl Editor {
                 self.save_retry_at = None;
                 self.save_retry_delay = Duration::from_secs(1);
                 self.save_error = None;
+                self.file_changed = false;
             }
             Err(e) => {
                 let path = self
@@ -7567,6 +7738,7 @@ impl Editor {
                     .map(|s| s.path().display().to_string())
                     .unwrap_or_else(|| "document".into());
                 eprintln!("strop: failed to save {path}: {e}");
+                self.file_changed = is_changed_on_disk(&e);
                 self.save_error = Some(format!("Not saved: {e}"));
                 self.save_retry_at = (self.save_revision == saved_revision)
                     .then(|| Instant::now() + self.save_retry_delay);
@@ -7616,19 +7788,31 @@ impl Editor {
         // Use the generation produced by THIS attempt. Consulting editor
         // state here could accidentally select an older queued snapshot after
         // preparation of the newest revision failed.
-        let Some(generation) = self.save_now()? else { return Ok(()) };
-        let completion = self
-            .save_worker
-            .as_ref()
-            .expect("pending save has a worker")
-            .wait_for(generation);
-        let result = completion
-            .result
-            .as_ref()
-            .map(|_| ())
-            .map_err(|e| std::io::Error::new(e.kind(), e.to_string()));
-        self.apply_save_completion(completion);
-        result
+        let Some(mut generation) = self.save_now()? else { return Ok(()) };
+        // A changed file is merged and saved again. It can change once more
+        // in between, but not forever: past a few rounds, report it.
+        for round in 0.. {
+            let completion = self
+                .save_worker
+                .as_ref()
+                .expect("pending save has a worker")
+                .wait_for(generation);
+            let result = completion
+                .result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| std::io::Error::new(e.kind(), e.to_string()));
+            self.apply_save_completion(completion);
+            if self.file_changed && round < 3 {
+                self.merge_changed_file(true);
+                if let Some(pending) = self.latest_save.as_ref() {
+                    generation = pending.generation;
+                    continue;
+                }
+            }
+            return result;
+        }
+        unreachable!("the loop only ends by returning")
     }
 
     /// Keep the window alive until the newest save generation reaches disk.
@@ -7724,6 +7908,17 @@ impl Editor {
             let _ = self.save_now();
             return;
         }
+        // The file moved on, and the writer did nothing here: all we hold
+        // is our own bookkeeping (a session seal). Their version stands; an
+        // idle window is no reason to stop anyone at the door.
+        if self.file_changed && !self.store_dirty {
+            self.file_released = true;
+            self.save_error = None;
+        }
+        self.merge_changed_file(true);
+        if self.latest_save.is_some() {
+            return; // merged: the completion of that save brings us back
+        }
         if self.store_dirty || self.save_error.is_some() {
             self.quit_guard = QuitGuard::Failed(
                 self.save_error.clone().unwrap_or_else(|| "The newest changes have not reached disk.".into()),
@@ -7734,6 +7929,104 @@ impl Editor {
         self.record_exit_state();
         self.quit_guard = QuitGuard::Bypass;
         cx.quit();
+    }
+
+    // -- The file changed outside this window --------------------------------
+
+    /// Someone else wrote to our file. Their words and ours become one
+    /// document, or, with nothing in common to merge on, two documents side
+    /// by side. Never a question, and never a choice between two people's
+    /// words (P15). A no-op until a save has found such a file; unless the
+    /// window is closing it also waits for the writer to be back at the
+    /// present, with nothing half-typed.
+    fn merge_changed_file(&mut self, closing: bool) {
+        if !self.file_changed || self.file_released || self.latest_save.is_some() {
+            return;
+        }
+        let elsewhere = self.cold_read.is_some()
+            || self.strip.is_parked()
+            || self.history_view.is_some()
+            || self.history_preview.is_some();
+        if !closing && (elsewhere || self.marked_range.is_some() || self.is_selecting) {
+            return;
+        }
+        self.sync_mutations();
+        self.doc.journal_mut().settle();
+        let Some(store) = &mut self.store else { return };
+        match store.merge_changed_file(&self.doc) {
+            Ok(Joined::Merged(merged)) => {
+                let caret = |byte| merged.follow(self.doc.rope().byte_to_char(byte));
+                let (start, end) = (caret(self.selected_range.start), caret(self.selected_range.end));
+                if !merged.ops.is_empty() {
+                    self.file_news = Some(FileNews::Merged { both: merged.both });
+                }
+                self.doc.adopt(*merged);
+                self.selected_range = self.doc.char_to_byte(start)..self.doc.char_to_byte(end);
+                self.goal_x = None;
+                self.caret_attrs.clear();
+                self.word_count = self.manuscript_word_count();
+                self.dirty_since_checkpoint = true;
+                if self.strip.open {
+                    let now = strop_core::journal::now_ms();
+                    self.strip.pin_ms = None;
+                    self.strip.scratch = None;
+                    self.strip_bake(now);
+                    self.strip.pos_ms = now;
+                }
+            }
+            Ok(Joined::Apart(why)) => {
+                eprintln!("strop: the changed file does not merge: {why}");
+                if let Err(e) = self.go_on_beside() {
+                    // Still unsaved, still said so; the retry comes back here.
+                    eprintln!("strop: could not save beside the changed file: {e}");
+                    self.save_error = Some(format!("Not saved: {e}"));
+                    return;
+                }
+                self.file_news = Some(FileNews::Beside);
+            }
+            Ok(Joined::Unchanged) => {}
+            Err(e) => {
+                eprintln!("strop: reading the changed file: {e}");
+                return;
+            }
+        }
+        self.file_changed = false;
+        self.save_error = None;
+        self.mark_dirty();
+        let _ = self.save_now();
+    }
+
+    /// The version the last merge set aside, parked in History: whole, next
+    /// to Restore, and one Esc from the present.
+    fn show_other_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cr_guard(cx) {
+            return;
+        }
+        self.open_strip(window, cx);
+        let aside = self.strip.bake.as_ref().and_then(|b| b.aside_ms.iter().max().copied());
+        if let Some(at) = aside {
+            self.strip_save_live_locus();
+            self.strip.parked = true;
+            self.strip_scrub_to(at, true, cx);
+        }
+    }
+
+    /// Leave the name to the other file; this document takes one beside it.
+    fn go_on_beside(&mut self) -> std::io::Result<()> {
+        use crate::single_instance::{Claim, claim};
+        let Some(store) = &mut self.store else { return Ok(()) };
+        let dir = dir_beside(store.path());
+        let path = store.continue_beside(&dir, SEPARATE_COPY)?;
+        if self.instance.is_some() {
+            match claim(&path) {
+                Ok(Claim::Primary(guard)) => self.instance = Some(guard),
+                // A name nobody had a moment ago; the save check still guards it.
+                _ => eprintln!("strop: could not claim {}", path.display()),
+            }
+        }
+        crate::files::push_recent(&path);
+        self.retitle = true;
+        Ok(())
     }
 
     fn cancel_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -17593,6 +17886,45 @@ impl Editor {
                             .child("Not saved · retrying"),
                     )
                 })
+                .when_some(self.file_news.as_ref(), |bar, news| {
+                    let (label, more) = match news {
+                        FileNews::Merged { both: true } => (
+                            "Merged with changes from elsewhere",
+                            "Both versions are in History",
+                        ),
+                        FileNews::Merged { both: false } => (
+                            "Updated with changes from elsewhere",
+                            "This document was changed outside this window",
+                        ),
+                        FileNews::Beside => (
+                            "Now a separate copy",
+                            "A different file took the old name; both are kept",
+                        ),
+                    };
+                    bar.child(
+                        div()
+                            .id("file-news")
+                            .occlude()
+                            .ml(px(8.))
+                            .min_w(px(0.))
+                            .truncate()
+                            .cursor(CursorStyle::PointingHand)
+                            .text_color(rgb(MUTED_COLOR))
+                            .tooltip(tip(more, None))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|editor, _: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    let news = editor.file_news.take();
+                                    if matches!(news, Some(FileNews::Merged { both: true })) {
+                                        editor.show_other_version(window, cx);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(label),
+                    )
+                })
                 // Word count + the session goal's live delta (DESIGN §4.2).
                 // Clickable: sets or changes the goal for this sitting.
                 // Hidden in the reading room — the count lives in the banner
@@ -22682,6 +23014,8 @@ impl Editor {
             .hover(|d| d.border_color(rgb(ACTIVE_BORDER))).child(label);
         Some(div().absolute().inset_0().occlude().track_focus(&self.quit_focus)
             .key_context("QuitGuard").bg(rgba(0x1A1A1842)).flex().items_center().justify_center()
+            // The Editor's own Esc handler hangs on a sibling: out of reach.
+            .on_action(cx.listener(Self::escape_mode))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(div().w(px(430.)).bg(rgb(BG_COLOR)).border_1().border_color(rgb(RULE_COLOR))
@@ -22711,6 +23045,11 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.retitle)
+            && let Some(stem) = self.store.as_ref().and_then(|s| s.path().file_stem())
+        {
+            window.set_window_title(&format!("{} — Strop", stem.to_string_lossy()));
+        }
         // Measure-and-cache margin-card heights up front (the window's text
         // system is in hand here) so margin_cards places on real extents.
         self.refresh_card_heights(window, cx);
@@ -23289,6 +23628,17 @@ fn shift_drop_caret(offset: usize, anchor: Option<usize>, delta: usize, len: usi
         (offset + delta).min(len)
     } else {
         offset
+    }
+}
+
+/// Where a document that yields its name goes: beside it. Inside a
+/// document-portal mount "beside" does not exist, and a sandbox's Documents
+/// folder can evaporate with it, so there it is our own state dir.
+fn dir_beside(path: &std::path::Path) -> std::path::PathBuf {
+    let resolved = crate::files::resolve_portal_path(path);
+    match resolved.parent() {
+        Some(dir) if !crate::files::is_portal_path(&resolved) => dir.to_owned(),
+        _ => crate::paths::state_dir().join("recovery"),
     }
 }
 
@@ -28371,7 +28721,7 @@ mod tests {
                 markdown: format!("![image]({id})\n"),
                 assets: vec![asset],
             }
-            .write_to(&path)
+            .write_to(&path, &mut DiskCopy::default())
             .unwrap();
 
             let markdown = std::fs::read_to_string(&path).unwrap();
@@ -28410,7 +28760,7 @@ mod tests {
         blocks.set_scrap_line(Some(1));
         let doc = Document::new("\n\nprivate scrap", SpanSet::default(), blocks);
         let path = root.join("copy.md");
-        MarkdownExport::prepare(&doc, &store).write_to(&path).unwrap();
+        MarkdownExport::prepare(&doc, &store).write_to(&path, &mut DiskCopy::default()).unwrap();
 
         let markdown = std::fs::read_to_string(&path).unwrap();
         assert!(!markdown.contains("private scrap"));
