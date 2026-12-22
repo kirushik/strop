@@ -870,3 +870,22 @@ fn copied_offsets_fit_the_copied_words() {
     doc.paste_rich(0..0, &text, &rich.unwrap());
     assert_eq!(*doc.blocks().kind(1), BlockKind::Heading(1));
 }
+
+/// A failed export or copy is said in the window, until one works.
+#[gpui::test]
+fn a_file_that_was_not_made_is_news(cx: &mut gpui::TestAppContext) {
+    let dir = home("not-made");
+    let editor = stored(cx, &dir.join("essay.strop"));
+    in_window(cx, &editor, |editor, window, cx| {
+        editor.doc.edit_bytes(0..0, "words");
+        editor.flush_saves().unwrap();
+        // Something that is no file stands where the export goes.
+        std::fs::create_dir(dir.join("essay.md")).unwrap();
+        editor.export_markdown(&ExportMarkdown, window, cx);
+        assert!(matches!(editor.saving.file_news, Some(FileNews::Failed("Not exported", _))));
+        std::fs::remove_dir(dir.join("essay.md")).unwrap();
+        editor.export_markdown(&ExportMarkdown, window, cx);
+        assert_eq!(editor.saving.file_news, None);
+        assert!(dir.join("essay.md").is_file());
+    });
+}

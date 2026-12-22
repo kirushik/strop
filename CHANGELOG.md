@@ -33,6 +33,11 @@ versions may still break things).
 - Exported pictures never replace a file already in the `.assets` folder, and
   renaming a document never replaces one that appears under the new name at
   that moment.
+- **Put back** gives a passage its space again when the gap it left was
+  closed, instead of running two words together. A whole scrap comes home as
+  a paragraph of its own.
+- An export, copy, rename or file dialog that fails says so in the titlebar;
+  it used to tell only the terminal.
 - An uncaptioned picture no longer vanishes when the words beside it are set
   aside, put back or moved home, when it is alone in Scraps, or when its
   caption is given a `# `.

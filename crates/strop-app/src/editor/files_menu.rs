@@ -10,6 +10,29 @@ pub(super) enum RenameRefused {
     Failed(std::io::Error),
 }
 
+/// What the writer picked in a file dialog. `None` when they thought better
+/// of it, and when there was no dialog (no portal, say), which is news.
+fn chosen<T, E: std::fmt::Display, C>(
+    answer: Result<Result<Option<T>, E>, C>,
+    what: &'static str,
+    editor: &gpui::WeakEntity<Editor>,
+    cx: &mut gpui::AsyncApp,
+) -> Option<T> {
+    match answer {
+        Ok(Ok(choice)) => choice,
+        Ok(Err(e)) => {
+            editor
+                .update(cx, |editor, cx| {
+                    editor.file_failed(what, &e);
+                    cx.notify();
+                })
+                .ok();
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 impl Editor {
     /// Export next to the .strop file (doc.strop -> doc.md). That name is
     /// very often the file the document was imported from, so only our own
@@ -45,7 +68,7 @@ impl Editor {
         let suggested = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
         let rx = cx.prompt_for_new_path(&dir, suggested.as_deref());
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = rx.await else { return };
+            let Some(path) = chosen(rx.await, "Not exported", &this, cx) else { return };
             let path = crate::files::resolve_portal_path_async(path).await;
             this.update(cx, |editor: &mut Editor, cx| {
                 // Named in a dialog that asks before replacing: what stands
@@ -76,6 +99,7 @@ impl Editor {
             Ok(()) => {
                 eprintln!("strop: exported {}", path.display());
                 self.last_export = Some((path, disk));
+                self.file_made();
                 // A ship-shaped moment — the strip marks it.
                 self.doc
                     .journal_mut()
@@ -84,7 +108,21 @@ impl Editor {
                     });
                 self.mark_dirty();
             }
-            Err(e) => eprintln!("strop: export failed: {e}"),
+            Err(e) => self.file_failed("Not exported", &e),
+        }
+    }
+
+    /// Something the writer asked for did not happen. Said in the window:
+    /// nobody who opened it from a dock ever sees stderr.
+    pub(super) fn file_failed(&mut self, what: &'static str, why: &dyn std::fmt::Display) {
+        eprintln!("strop: {what}: {why}");
+        self.saving.file_news = Some(FileNews::Failed(what, why.to_string()));
+    }
+
+    /// It worked, so an earlier failure is old news.
+    pub(super) fn file_made(&mut self) {
+        if matches!(self.saving.file_news, Some(FileNews::Failed(..))) {
+            self.saving.file_news = None;
         }
     }
 
@@ -97,15 +135,20 @@ impl Editor {
             multiple: false,
             prompt: Some("Open".into()),
         });
-        cx.spawn(async move |_, _| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let Some(path) = paths.first() else { return };
-                let path = crate::files::resolve_portal_path_async(path.clone()).await;
-                let Ok(exe) = std::env::current_exe() else { return };
-                if let Err(e) = std::process::Command::new(exe).arg(&path).spawn() {
-                    eprintln!("strop: open in new window: {e}");
+        cx.spawn(async move |this, cx| {
+            let paths = chosen(rx.await, "Not opened", &this, cx).unwrap_or_default();
+            let Some(path) = paths.first() else { return };
+            let path = crate::files::resolve_portal_path_async(path.clone()).await;
+            let opened = std::env::current_exe()
+                .and_then(|exe| std::process::Command::new(exe).arg(&path).spawn());
+            this.update(cx, |editor, cx| {
+                match opened {
+                    Ok(_) => editor.file_made(),
+                    Err(e) => editor.file_failed("Not opened", &e),
                 }
-            }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -159,23 +202,22 @@ impl Editor {
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
         let markdown = MarkdownExport::prepare(&self.doc, store);
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(path))) = rx.await {
-                let path = crate::files::resolve_portal_path_async(path).await;
-                if path.extension().is_some_and(|e| e == "md") {
-                    let written = DiskCopy::current(&path)
-                        .and_then(|mut disk| markdown.write_to(&path, &mut disk));
-                    if let Err(e) = written {
-                        eprintln!("strop: save copy: {e}");
-                    }
+            let Some(path) = chosen(rx.await, "Copy not saved", &this, cx) else { return };
+            let path = crate::files::resolve_portal_path_async(path).await;
+            this.update(cx, |editor: &mut Editor, cx| {
+                let copied = if path.extension().is_some_and(|e| e == "md") {
+                    DiskCopy::current(&path)
+                        .and_then(|mut disk| markdown.write_to(&path, &mut disk))
                 } else {
-                    this.update(cx, |editor: &mut Editor, _| {
-                        if let Err(e) = editor.save_copy_to(&path) {
-                            eprintln!("strop: save copy: {e}");
-                        }
-                    })
-                    .ok();
+                    editor.save_copy_to(&path)
+                };
+                match copied {
+                    Ok(()) => editor.file_made(),
+                    Err(e) => editor.file_failed("Copy not saved", &e),
                 }
-            }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -254,7 +296,7 @@ impl Editor {
         // Pending snapshots capture their destination; drain before moving so
         // a delayed write cannot recreate the old path after the rename.
         if let Err(e) = self.flush_saves() {
-            eprintln!("strop: save before rename: {e}");
+            self.file_failed("Not renamed", &e);
             self.doc_rename_input = None;
             window.focus(&self.focus_handle, cx);
             cx.notify();
@@ -283,7 +325,7 @@ impl Editor {
                     }
                 }
                 Err(RenameRefused::Failed(e)) => {
-                    eprintln!("strop: rename: {e}");
+                    self.file_failed("Not renamed", &e);
                     self.doc_rename_input = None;
                     window.focus(&self.focus_handle, cx);
                 }

@@ -164,14 +164,17 @@ impl std::future::Future for SaveWakeWait {
     }
 }
 
-/// What became of a file that changed under this window, for the titlebar.
-/// Told once, asked never (P2, P15).
+/// What became of a file, for the titlebar: one that changed under this
+/// window, or one the writer asked for. Told once, asked never (P2, P15).
+#[derive(Debug, PartialEq)]
 pub(super) enum FileNews {
     /// Their words are in the text now. `both`: each version had something
     /// of its own, so the other one stands whole in History.
     Merged { both: bool },
     /// Nothing to merge on: this document goes on under a name of its own.
     Beside,
+    /// A file the writer asked for was not made: what, and why.
+    Failed(&'static str, String),
 }
 
 /// "essay (separate copy).strop"

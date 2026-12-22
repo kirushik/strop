@@ -755,7 +755,9 @@ impl Editor {
                             "Now a separate copy",
                             "A different file took the old name; both are kept",
                         ),
+                        FileNews::Failed(what, why) => (*what, &why[..]),
                     };
+                    let failed = matches!(news, FileNews::Failed(..));
                     bar.child(
                         div()
                             .id("file-news")
@@ -764,8 +766,8 @@ impl Editor {
                             .min_w(px(0.))
                             .truncate()
                             .cursor(CursorStyle::PointingHand)
-                            .text_color(rgb(MUTED_COLOR))
-                            .tooltip(tip(more, None))
+                            .text_color(rgb(if failed { ERROR } else { MUTED_COLOR }))
+                            .tooltip(tip(more.to_owned(), None))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|editor, _: &MouseDownEvent, window, cx| {
