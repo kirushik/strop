@@ -21,6 +21,13 @@ versions may still break things).
   History.
 - **One window per document holds up**: across a rename, across two launches
   at the same instant, and before a new document's first save.
+- **Markdown comes back as it went out.** Words that look like markup
+  (`1986. A good year`, `# `, `<u>`, `&amp;`), nested lists, line breaks in
+  quotes and lists, footnotes of several paragraphs, code with backticks in
+  it, addresses with spaces or brackets, and bold that starts or ends
+  mid-word all changed or fell apart in an exported file. On import, tables
+  and HTML keep their lines, `<b>`, `<i>` and `<br>` count, a picture no
+  longer brings an empty paragraph with it, and Windows line ends are fine.
 - **Export as Markdown** asks before replacing a file it did not write — most
   often the very `.md` the document was imported from.
 - Exported pictures never replace a file already in the `.assets` folder, and

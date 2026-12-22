@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 698034ac51cda95886d8831f90771b9b60f4a7c72bc1a710e4ca9c06603a9345 # shrinks to model = [(Paragraph, "a*")], seeds = [(1, 1, Strong)]
+cc 33dff3be34c395f1a40f03ee1a1a1544b1c1f5bb254b58c610173cba6a9885a9 # shrinks to model = [(Paragraph, "aaaa"), (Paragraph, "=*")], seeds = [(6, 1, Highlight)]
+cc e43af02e67fda72508b0fd60002176279e23096811c530070ccea9d69a9c5488 # shrinks to model = [(Paragraph, "*", false), (Paragraph, "a", true)], seeds = []
+cc cfe7a999b072906bb8ee13c68a999e24e90f1c9be02af9193bda7389c12f1e13 # shrinks to model = [(Paragraph, "a", false), (Paragraph, ">", false)], seeds = []
+cc 7ddff022f2b22c7e27f09556940f06800831ea770cbeed9dddfb3e45cbf4842f # shrinks to source = "\\>"
