@@ -1,8 +1,8 @@
 //! What the editor owes the manuscript: the past cannot be edited, a verb
 //! never eats words it was not asked to, and nothing on disk is buried.
-//! A child module of `editor` for its private state; a file of its own
-//! because editor.rs is long enough.
+//! A child module of `editor` for its private state.
 
+use super::files_menu::RenameRefused;
 use super::*;
 
 fn editor(cx: &mut gpui::TestAppContext, text: &str) -> gpui::Entity<Editor> {
