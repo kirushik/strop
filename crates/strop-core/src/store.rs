@@ -23,6 +23,9 @@ use crate::document::{
 };
 use crate::journal::{EditRun, Journal, JournalEvent};
 
+mod merge;
+pub use merge::{Joined, MERGED, MERGED_ELSEWHERE, MERGED_HERE, Merged};
+
 const TEXT_CONTAINER: &str = "content";
 const BLOCKS_CONTAINER: &str = "blocks";
 const SESSION_CONTAINER: &str = "session";
@@ -232,6 +235,10 @@ pub struct Checkpoint {
     /// rewind feature no longer needs any oplog history at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<CheckpointState>,
+    /// From a timeline a merge did not continue (store/merge.rs): a version
+    /// to look at and restore, never one to replay this journal from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aside: bool,
 }
 
 impl Checkpoint {
@@ -1316,6 +1323,7 @@ impl Store {
             frontiers: self.doc.oplog_frontiers().encode(),
             manual: true,
             state: Some(state),
+            aside: false,
         };
         match serde_json::to_string(&checkpoint) {
             Ok(json) => {
@@ -1349,6 +1357,7 @@ impl Store {
             frontiers: self.doc.oplog_frontiers().encode(),
             manual,
             state: Some(CheckpointState { text, spans, blocks }),
+            aside: false,
         };
         match serde_json::to_string(&checkpoint) {
             Ok(json) => {
@@ -1382,6 +1391,7 @@ impl Store {
             frontiers: self.doc.oplog_frontiers().encode(),
             manual,
             state: Some(state),
+            aside: false,
         };
         match serde_json::to_string(&checkpoint) {
             Ok(json) => {
@@ -1902,24 +1912,6 @@ impl Store {
         let disk = (path == self.path).then(|| self.disk.clone());
         Ok(PreparedSave { path: path.to_owned(), bytes, disk })
     }
-
-    /// The writer chose this window over a file changed elsewhere: put the
-    /// other version in `dir` as "name (label)", and let the next save
-    /// replace it. Nothing is lost either way. `None` if the file is gone.
-    pub fn set_other_version_aside(
-        &self,
-        dir: &Path,
-        label: &str,
-    ) -> io::Result<Option<PathBuf>> {
-        lock(&self.disk).set_aside(&self.path, dir, label)
-    }
-
-    /// The writer chose the changed file over this window: put what THIS
-    /// window holds in `dir` as "name (label)", leaving the file alone.
-    pub fn save_version_beside(&self, dir: &Path, label: &str) -> io::Result<PathBuf> {
-        let copy = self.prepare_copy_to(dir)?;
-        write_beside(&self.path, dir, label, &copy.bytes)
-    }
 }
 
 #[cfg(test)]
@@ -2017,32 +2009,6 @@ mod tests {
         ours.seed("x");
         assert!(ours.save().is_err());
         assert_eq!(text_on_disk(&path), "their first draft");
-    }
-
-    /// Either answer to the conflict keeps both versions.
-    #[test]
-    fn both_ways_out_of_a_conflict_keep_both_versions() {
-        let path = born("resolve", "base");
-        let dir = path.parent().unwrap();
-        let (ours, _) = Store::open(&path).unwrap();
-        let (theirs, _) = Store::open(&path).unwrap();
-        type_at_start(&theirs, "theirs ");
-        theirs.save().unwrap();
-        type_at_start(&ours, "ours ");
-        let refusal = ours.save().unwrap_err();
-        assert!(crate::disk::is_changed_on_disk(&refusal), "{refusal}");
-
-        let kept = ours.save_version_beside(dir, "this window").unwrap();
-        assert_eq!(kept.file_name().unwrap(), "essay (this window).strop");
-        assert_eq!(text_on_disk(&kept), "ours base");
-        assert_eq!(text_on_disk(&path), "theirs base");
-        let again = ours.save_version_beside(dir, "this window").unwrap();
-        assert_eq!(again.file_name().unwrap(), "essay (this window 2).strop");
-
-        let aside = ours.set_other_version_aside(dir, "other version").unwrap().unwrap();
-        ours.save().unwrap();
-        assert_eq!(text_on_disk(&aside), "theirs base");
-        assert_eq!(text_on_disk(&path), "ours base");
     }
 
     /// A backup tool that touches the file, or a sync client that rewrites
@@ -2278,6 +2244,7 @@ mod tests {
             frontiers: Vec::new(),
             manual: false,
             state: None,
+            aside: false,
         };
         let back: Checkpoint = serde_json::from_str(&serde_json::to_string(&exact).unwrap()).unwrap();
         assert_eq!(back.timestamp_ms(), 7_654);

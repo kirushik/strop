@@ -57,7 +57,7 @@ impl Stamp {
 
 /// The version of the file this process has seen. `Default` is "no file".
 #[derive(Debug, Default)]
-pub(crate) struct DiskCopy {
+pub struct DiskCopy {
     seen: Option<u64>,
     stamp: Option<Stamp>,
     /// Bytes of a write that reported failure. It may have failed AFTER the
@@ -75,12 +75,22 @@ impl DiskCopy {
         Ok((copy, bytes))
     }
 
+    /// The file as it stands right now, or its absence: the starting point
+    /// when the writer has just agreed to replace whatever is there.
+    pub fn current(path: &Path) -> io::Result<Self> {
+        match Self::read(path) {
+            Ok((copy, _)) => Ok(copy),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(crate) fn exists(&self) -> bool {
         self.seen.is_some()
     }
 
     /// Replace the file, unless it holds something we have never seen.
-    pub(crate) fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    pub fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.check(path)?;
         let ours = fingerprint(bytes);
         self.attempted = Some(ours);
@@ -93,7 +103,8 @@ impl DiskCopy {
         Ok(())
     }
 
-    fn check(&mut self, path: &Path) -> io::Result<()> {
+    /// The refusal alone, for a caller with other files to write first.
+    pub fn check(&mut self, path: &Path) -> io::Result<()> {
         let meta = match fs::metadata(path) {
             Ok(meta) => meta,
             // Nothing there, nothing to bury.
@@ -110,27 +121,6 @@ impl DiskCopy {
             return Ok(());
         }
         Err(io::Error::other(ChangedOnDisk))
-    }
-
-    /// Copy whatever the file holds now into `dir`, and only then count it
-    /// as seen — so the next save may replace it. `None`: nothing was there.
-    pub(crate) fn set_aside(
-        &mut self,
-        path: &Path,
-        dir: &Path,
-        label: &str,
-    ) -> io::Result<Option<PathBuf>> {
-        let (seen, bytes) = match Self::read(path) {
-            Ok(read) => read,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                *self = Self::default();
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-        let aside = write_beside(path, dir, label, &bytes)?;
-        *self = seen;
-        Ok(Some(aside))
     }
 }
 

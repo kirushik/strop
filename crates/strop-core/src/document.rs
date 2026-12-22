@@ -909,6 +909,11 @@ pub struct RichPaste {
 }
 
 impl SpanSet {
+    /// Spans already sorted by start, each attribute's own disjoint.
+    pub(crate) fn from_sorted(spans: Vec<Span>) -> Self {
+        Self { spans }
+    }
+
     pub fn spans(&self) -> &[Span] {
         &self.spans
     }
@@ -1248,6 +1253,12 @@ pub fn transform_annotation_range(range: &Range<usize>, op: &TextOp) -> Range<us
 }
 
 impl Annotations {
+    pub(crate) fn from_records(mut notes: Vec<Annotation>) -> Self {
+        notes.sort_by_key(|r| r.range.start);
+        let next_id = notes.iter().map(|r| r.id).max().unwrap_or(0);
+        Self { notes, next_id }
+    }
+
     fn needs_normalization(&self, len_chars: usize) -> bool {
         self.notes.iter().any(|n| n.range.start > n.range.end || n.range.end > len_chars)
             || self.notes.windows(2).any(|p| p[0].range.start > p[1].range.start)
@@ -1453,6 +1464,12 @@ pub struct Provenance {
 }
 
 impl Provenance {
+    pub(crate) fn from_records(mut records: Vec<ProvenanceRecord>) -> Self {
+        records.sort_by_key(|r| r.range.start);
+        let next_id = records.iter().map(|r| r.id).max().unwrap_or(0);
+        Self { records, next_id }
+    }
+
     fn needs_normalization(&self, len_chars: usize) -> bool {
         self.records.iter().any(|r| r.range.start >= r.range.end || r.range.end > len_chars)
             || self.records.windows(2).any(|p| p[0].range.start > p[1].range.start)
@@ -1644,6 +1661,12 @@ pub struct Graveyard {
 }
 
 impl Graveyard {
+    pub(crate) fn from_records(mut entries: Vec<GraveEntry>) -> Self {
+        entries.sort_by_key(|r| r.cut_unix);
+        let next_id = entries.iter().map(|r| r.id).max().unwrap_or(0);
+        Self { entries, next_id }
+    }
+
     fn needs_normalization(&self, document_len: usize) -> bool {
         self.entries.iter().any(|e| {
             e.origin_pos > document_len
@@ -3994,6 +4017,29 @@ impl Document {
         self.graveyard = saved_graveyard;
         self.graveyard.clamp(self.buffer.rope().len_chars());
         self.journal_seam(before_seam);
+    }
+
+    /// Become the merged document (store/merge.rs). One undoable step, so
+    /// the undo stack beneath it stays true to its positions. The store
+    /// already holds the merged text: these edits are not mirrored to it.
+    pub fn adopt(&mut self, merged: crate::store::Merged) {
+        self.revision += 1;
+        let snapshot = self.snapshot();
+        self.buffer.push_empty_transaction();
+        self.undo_states.push(snapshot);
+        self.redo_states.clear();
+        for op in &merged.ops {
+            let start = self.char_to_byte(op.pos);
+            let end = self.char_to_byte(op.pos + op.delete);
+            self.buffer.edit_bytes_grouped(start..end, &op.insert);
+        }
+        let _ = self.buffer.take_ops();
+        self.spans = merged.spans.into();
+        self.blocks = merged.blocks.into();
+        self.notes = merged.notes.into();
+        self.graveyard = merged.graveyard.into();
+        self.provenance = merged.provenance.into();
+        self.journal = merged.journal;
     }
 
     /// Export undo/redo state for persistence (most-recent `cap` entries).

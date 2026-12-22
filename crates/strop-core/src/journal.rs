@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::TextOp;
-use crate::document::{count_line_breaks, BlockMap, NoteKind, NoteStatus, SpanSet};
+use crate::document::{count_line_breaks, Annotations, BlockMap, NoteKind, NoteStatus, SpanSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,7 +193,7 @@ impl Journal {
     }
 
     /// Latest instant the journal knows about (runs and events both).
-    fn last_ms(&self) -> i64 {
+    pub(crate) fn last_ms(&self) -> i64 {
         let run = self.runs.last().map(|r| r.t1).unwrap_or(0);
         let ev = self.events.last().map(|e| e.t()).unwrap_or(0);
         run.max(ev)
@@ -342,6 +342,61 @@ impl Journal {
             JournalEvent::Seam { at, .. } => JournalEvent::Seam { t: clamped, at },
         };
         self.events.push(ev);
+    }
+
+    /// Two versions became one at `t` (store/merge.rs). `was` is this
+    /// timeline's own margin, `now` the merged one, `id` its new numbering:
+    /// record what the other version brought, closed or removed, then where
+    /// every card stands in the merged text.
+    pub(crate) fn record_merge(
+        &mut self,
+        t: i64,
+        was: &Annotations,
+        now: &Annotations,
+        id: impl Fn(u64) -> u64,
+    ) {
+        let here = |n: u64| was.notes().iter().find(|w| id(w.id) == n);
+        for n in now.notes().iter().filter(|n| here(n.id).is_none()) {
+            self.record_event(JournalEvent::CardRaised {
+                t,
+                id: n.id,
+                card_kind: n.kind,
+                range: n.range.clone(),
+                body: n.body.clone(),
+                title: n.title.clone(),
+                level: n.level.clone(),
+                pass_id: n.pass_id,
+                status: n.status,
+                orphaned: n.orphaned,
+                unverified: n.unverified,
+            });
+        }
+        for w in was.notes().iter().filter(|w| w.status == NoteStatus::Open) {
+            let id = id(w.id);
+            let status = now.get(id).map(|n| n.status);
+            if status != Some(NoteStatus::Open) {
+                let resolved = status == Some(NoteStatus::Done);
+                self.record_event(JournalEvent::CardClosed { t, id, resolved });
+            }
+        }
+        let entries = now.notes().iter().map(|n| CardRebaseEntry {
+            id: n.id,
+            range: n.range.clone(),
+            status: n.status,
+            title: n.title.clone(),
+            level: n.level.clone(),
+            pass_id: n.pass_id,
+            orphaned: n.orphaned,
+            unverified: n.unverified,
+            disposition: if n.orphaned {
+                CardDisposition::Orphaned
+            } else {
+                CardDisposition::Anchored
+            },
+        }).collect::<Vec<_>>();
+        if !entries.is_empty() {
+            self.record_event(JournalEvent::CardsRebased { t, entries });
+        }
     }
 
     /// Index of the first run strictly after `t_ms` — `runs[..i]` is the
