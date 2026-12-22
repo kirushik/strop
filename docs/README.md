@@ -34,7 +34,7 @@ line disagrees with this page, trust this page, and fix one of them.
 | [`history-strip.md`](history-strip.md) | The history strip (v3) |
 | [`asides.md`](asides.md) | Scraps and the graveyard; Scraps amended by [`impl/08-compost-fresh.md`](impl/08-compost-fresh.md) |
 | [`inline-images.md`](inline-images.md) | Images in the prose |
-| [`margin-card-dynamics.md`](margin-card-dynamics.md) | Margin cards over time |
+| [`DESIGN.md`](DESIGN.md) §7, as amended by [`margin-card-dynamics.md`](margin-card-dynamics.md) §6, §8, §9 and §11-14 | Margin cards. The rest of the second file is background and deferred ideas |
 | [`attention-motion.md`](attention-motion.md) | Timing, motion, interruption |
 | [`color-language.md`](color-language.md) | What each colour means |
 | [`iconography.md`](iconography.md) | The drawn marks |
