@@ -1,15 +1,24 @@
 # What these documents are, and which ones bind
 
-Three kinds of document live here. **Binding** ones say how Strop must
+Four kinds of document live here. **Binding** ones say how Strop must
 behave; if code or a new design disagrees with one, that is a decision
 to make openly, not a detail to code around. **Reference** ones explain
-how something works or is operated. **Historical** ones record how we
-got here: useful for the why, never for what is true today.
+how something works or is operated. **Parked** ones describe work that
+was proposed or put off, so nothing in them is true of Strop yet.
+**Historical** ones record how we got here: useful for the why, never
+for what is true today.
 
-When two disagree, `design-principles.md` wins, then the feature spec,
-then `DESIGN.md`, then anything in `impl/`. The later amendment wins
-within a document. When a document's status line disagrees with this
-page, trust this page, and fix one of them.
+A binding document outranks the other three kinds. When two binding
+ones disagree, the order is:
+
+1. `design-principles.md`
+2. `DECISIONS.md` and `editorial-foundations.md`
+3. the document that governs the subject: its spec, or the `impl/`
+   brief listed under Binding where there is no spec
+4. `DESIGN.md`
+
+Within a document, the later amendment wins. When a document's status
+line disagrees with this page, trust this page, and fix one of them.
 
 ## Binding
 
@@ -54,7 +63,7 @@ A few features have no separate spec, so their `impl/` brief binds:
   [`UPSTREAM-gpui-windows-keyboard-layout.md`](UPSTREAM-gpui-windows-keyboard-layout.md):
   the analyses behind two fork patches
 
-## Not built, or parked
+## Parked
 
 - [`hardening-backlog.md`](hardening-backlog.md): prevention work
 - [`cold-history.md`](cold-history.md): moving old history out of RAM
