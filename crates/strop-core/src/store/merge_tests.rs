@@ -62,7 +62,10 @@ impl Window {
             match self.join() {
                 Joined::Merged(merged) => self.document.adopt(*merged),
                 Joined::Apart(why) => panic!("apart: {why}"),
-                Joined::Unchanged => panic!("nothing to merge"),
+                other => panic!("nothing to merge: {}", match other {
+                    Joined::Unreadable(why) => why,
+                    _ => "unchanged".into(),
+                }),
             }
             self.save().unwrap();
         }
@@ -160,6 +163,40 @@ fn formatting_and_block_kinds_follow_their_words() {
     assert_eq!(marked(&ours, InlineAttr::Strong), ["alpha", "beta"]);
     assert_eq!(ours.document.blocks().kinds()[1..], [
         BlockKind::Heading(1), BlockKind::Paragraph, BlockKind::Blockquote]);
+    agrees(&path, &ours);
+}
+
+/// A program writing in place shows half a file for a moment. That is not
+/// yet a reason to part ways: when the rest arrives, the two merge.
+#[test]
+fn half_a_file_is_waited_for() {
+    let (path, mut ours, mut theirs) = two("half", "base", |_| {});
+    theirs.write("", " theirs");
+    theirs.save().unwrap();
+    let whole = fs::read(&path).unwrap();
+    ours.write("base", "ours base");
+    for half in [0, whole.len() / 2] {
+        fs::write(&path, &whole[..half]).unwrap();
+        assert!(matches!(ours.join(), Joined::Unreadable(_)));
+    }
+    fs::write(&path, &whole).unwrap();
+    ours.save_merging();
+    assert_eq!(ours.text(), "ours base theirs");
+}
+
+/// One line made into two different things. Only one can stand, so the
+/// version that lost the line is in History, whole.
+#[test]
+fn a_line_restyled_twice_keeps_the_other_version_in_history() {
+    let (path, mut ours, mut theirs) = two("restyled", "Title\nbody", |_| {});
+    theirs.document.set_block_kind(0, BlockKind::Blockquote);
+    theirs.save().unwrap();
+    ours.document.set_block_kind(0, BlockKind::Heading(1));
+    ours.save_merging();
+    assert_eq!(ours.document.blocks().kinds()[0], BlockKind::Heading(1));
+    let aside: Vec<_> = ours.store.checkpoints().into_iter().filter(|c| c.aside).collect();
+    assert_eq!(aside.len(), 1);
+    assert_eq!(aside[0].state.as_ref().unwrap().blocks.kinds()[0], BlockKind::Blockquote);
     agrees(&path, &ours);
 }
 

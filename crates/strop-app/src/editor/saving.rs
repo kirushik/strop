@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// How long a changed file may be unreadable before it counts as something
+/// else entirely: time enough for a program that writes in place to finish.
+const HALF_WRITTEN: Duration = Duration::from_secs(10);
+
 /// How far the document is from being safe on disk, and what stands between.
 pub(super) struct Saving {
     /// Lazy birth (a .md opened without a sibling .strop): the imported
@@ -36,6 +40,8 @@ pub(super) struct Saving {
     /// Someone else's bytes stand in our file (`ChangedOnDisk`): the next
     /// quiet moment merges them (`merge_changed_file`).
     pub(super) file_changed: bool,
+    /// That file has not read as a document since then.
+    pub(super) unreadable_since: Option<Instant>,
     pub(super) file_news: Option<FileNews>,
     /// This window has nothing more to say to its file: the quit that
     /// follows must neither write it nor salvage a copy.
@@ -56,6 +62,7 @@ impl Saving {
             quit_guard: QuitGuard::Idle,
             quit_veil: false,
             file_changed: false,
+            unreadable_since: None,
             file_news: None,
             file_released: false,
         }
@@ -715,7 +722,15 @@ impl Editor {
                     self.strip.pos_ms = now;
                 }
             }
-            Ok(Joined::Apart(why)) => {
+            Ok(Joined::Unreadable(why))
+                if !closing
+                    && self.saving.unreadable_since.get_or_insert_with(Instant::now).elapsed()
+                        < HALF_WRITTEN =>
+            {
+                eprintln!("strop: waiting for the changed file: {why}");
+                return;
+            }
+            Ok(Joined::Apart(why) | Joined::Unreadable(why)) => {
                 eprintln!("strop: the changed file does not merge: {why}");
                 if let Err(e) = self.go_on_beside() {
                     // Still unsaved, still said so; the retry comes back here.
@@ -731,6 +746,7 @@ impl Editor {
                 return;
             }
         }
+        self.saving.unreadable_since = None;
         self.saving.file_changed = false;
         self.saving.error = None;
         self.mark_dirty();

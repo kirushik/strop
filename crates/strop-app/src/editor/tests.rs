@@ -596,6 +596,31 @@ fn markdown_export_never_uses_asset_ids_as_paths() {
 }
 
 #[test]
+fn an_exported_picture_never_replaces_a_file_that_was_there() {
+    let root = std::env::temp_dir().join(format!("strop-asset-clash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let folder = root.join("essay.assets");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("asset-1.png"), b"holiday").unwrap();
+    let export = MarkdownExport {
+        markdown: "![](asset:x.png)\n".into(),
+        assets: vec![ExportAsset::from_untrusted_id("asset:x.png", b"ours".to_vec(), 0)],
+    };
+    let path = root.join("essay.md");
+    let mut disk = DiskCopy::default();
+    // Twice: the second export finds its own picture and leaves it be.
+    for _ in 0..2 {
+        export.write_to(&path, &mut disk).unwrap();
+        let markdown = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(markdown, "![](essay.assets/asset-1-2.png)\n");
+    }
+    assert_eq!(std::fs::read(folder.join("asset-1.png")).unwrap(), b"holiday");
+    assert_eq!(std::fs::read(folder.join("asset-1-2.png")).unwrap(), b"ours");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn markdown_copy_excludes_scraps_and_materializes_assets() {
     let root = std::env::temp_dir().join(format!(
         "strop-markdown-copy-test-{}",

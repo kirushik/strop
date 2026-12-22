@@ -63,6 +63,40 @@ impl ExportAsset {
             bytes,
         }
     }
+
+    /// Put the picture into `dir` and return the name it got. A name whose
+    /// file holds anything else is passed over: that folder may be someone's
+    /// own, and until the Markdown itself is replaced, the last export still
+    /// points at the pictures it came with.
+    pub(super) fn place_in(&self, dir: &std::path::Path) -> std::io::Result<String> {
+        use std::io::{ErrorKind, Write as _};
+        let (stem, ext) = self.file_name.rsplit_once('.').unwrap_or((&self.file_name, "bin"));
+        let mut n = 1u32;
+        loop {
+            let name = match n {
+                1 => self.file_name.clone(),
+                n => format!("{stem}-{n}.{ext}"),
+            };
+            let path = dir.join(&name);
+            match std::fs::File::options().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(&self.bytes).and_then(|()| file.sync_all()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path); // ours, and half-made
+                        return Err(e);
+                    }
+                    return Ok(name);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if std::fs::read(&path).is_ok_and(|there| there == self.bytes) {
+                        return Ok(name);
+                    }
+                    n += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
 }
 
 pub(super) fn safe_asset_extension(id: &str) -> &str {
@@ -107,8 +141,8 @@ impl MarkdownExport {
             let dir = path.with_file_name(format!("{stem}.assets"));
             std::fs::create_dir_all(&dir)?;
             for asset in &self.assets {
-                std::fs::write(dir.join(&asset.file_name), &asset.bytes)?;
-                let rel = format!("{stem}.assets/{}", asset.file_name);
+                let name = asset.place_in(&dir)?;
+                let rel = format!("{stem}.assets/{name}");
                 markdown = markdown
                     .replace(&format!("]({})", asset.source_id), &format!("]({rel})"));
             }

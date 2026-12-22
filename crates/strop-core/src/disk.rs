@@ -11,6 +11,10 @@
 //! The usual save costs one `stat`. Only when that disagrees is the file
 //! read and compared by content, so a touch, or a sync client laying the
 //! very same bytes back down, is not mistaken for a change.
+//!
+//! No system offers "rename, if the target is still what I saw". The last
+//! look comes when only the rename is left, so what remains open is the
+//! instant between those two calls.
 
 use std::fs;
 use std::io::{self, Write};
@@ -41,6 +45,9 @@ struct Stamp {
     len: u64,
     modified: SystemTime,
     inode: u64,
+    /// The inode's own change time. Restoring an mtime moves it, so a tool
+    /// that rewrites in place and puts the old date back is still seen.
+    changed: (i64, i64),
 }
 
 impl Stamp {
@@ -48,10 +55,18 @@ impl Stamp {
     /// by content every time.
     fn of(meta: &fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
-        let inode = std::os::unix::fs::MetadataExt::ino(meta);
+        let (inode, changed) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ino(), (meta.ctime(), meta.ctime_nsec()))
+        };
         #[cfg(not(unix))]
-        let inode = 0;
-        Some(Self { len: meta.len(), modified: meta.modified().ok()?, inode })
+        let (inode, changed) = (0, (0, 0));
+        Some(Self { len: meta.len(), modified: meta.modified().ok()?, inode, changed })
+    }
+
+    /// A rename leaves everything but the change time.
+    fn same_file(&self, other: &Self) -> bool {
+        (self.len, self.modified, self.inode) == (other.len, other.modified, other.inode)
     }
 }
 
@@ -75,6 +90,12 @@ impl DiskCopy {
         Ok((copy, bytes))
     }
 
+    /// A file we have just written ourselves, known by the bytes we gave it:
+    /// reading it back would take someone else's quick rewrite for our own.
+    pub(crate) fn written(bytes: &[u8]) -> Self {
+        Self { seen: Some(fingerprint(bytes)), stamp: None, attempted: None }
+    }
+
     /// The file as it stands right now, or its absence: the starting point
     /// when the writer has just agreed to replace whatever is there.
     pub fn current(path: &Path) -> io::Result<Self> {
@@ -94,10 +115,16 @@ impl DiskCopy {
         self.check(path)?;
         let ours = fingerprint(bytes);
         self.attempted = Some(ours);
-        atomic_write(path, bytes)?;
+        // Writing and syncing the new bytes takes a while on a slow disk, so
+        // look again when they are ready and only the rename is left.
+        let wrote = write_then(path, bytes, || self.check(path))?;
+        // What stands there by now may be someone else's already. Only the
+        // file we made ourselves lends its stamp; for any other, the next
+        // save reads before it believes.
+        let stamp = fs::metadata(path).ok().as_ref().and_then(Stamp::of);
         *self = Self {
             seen: Some(ours),
-            stamp: fs::metadata(path).ok().as_ref().and_then(Stamp::of),
+            stamp: stamp.filter(|now| wrote.is_some_and(|wrote| now.same_file(&wrote))),
             attempted: None,
         };
         Ok(())
@@ -143,7 +170,7 @@ pub(crate) fn write_beside(
         let candidate = dir.join(name);
         match fs::File::options().write(true).create_new(true).open(&candidate) {
             Ok(mut file) => {
-                let written = file.write_all(bytes).and_then(|()| file.sync_all());
+                let written = file.write_all(bytes).and_then(|()| sync_file(&file));
                 if let Err(e) = written {
                     drop(file);
                     let _ = fs::remove_file(&candidate); // ours, and half-made
@@ -174,23 +201,49 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 /// strand the document it points at — and the existing file's permissions
 /// carry over, so a private manuscript stays private.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_then(path, bytes, || Ok(())).map(|_| ())
+}
+
+/// `atomic_write` with a last word: `ready` runs when only the rename is
+/// left, and its refusal leaves the target as it was. Returns the stamp of
+/// the file it made, taken before anyone else could reach it.
+fn write_then(
+    path: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<Stamp>> {
     crate::store::backup_boundary("save")?;
     let target = follow_link(path);
     let tmp = sidecar_path(&target, ".tmp");
-    let mut file = fs::File::create(&tmp)?;
+    let mut options = fs::File::options();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    if let Ok(meta) = fs::metadata(&target) {
+    let standing = fs::metadata(&target).ok().map(|meta| meta.permissions());
+    #[cfg(unix)]
+    if let Some(standing) = &standing {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Never more open than the file it replaces, not even while empty.
+        options.mode(standing.mode() & 0o777);
+    }
+    let mut file = options.open(&tmp)?;
+    #[cfg(unix)]
+    if let Some(standing) = standing {
         // Best effort: some mounts (FAT, FUSE) have no modes to keep.
-        let _ = file.set_permissions(meta.permissions());
+        let _ = file.set_permissions(standing);
     }
     file.write_all(bytes)?;
-    file.sync_all()?;
+    sync_file(&file)?;
+    let made = file.metadata().ok().as_ref().and_then(Stamp::of);
     drop(file);
+    if let Err(e) = ready() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     atomic_replace(&tmp, &target)?;
     if let Some(dir) = target.parent() {
         fsync_dir(dir)?;
     }
-    Ok(())
+    Ok(made)
 }
 
 fn follow_link(path: &Path) -> PathBuf {
@@ -211,6 +264,27 @@ pub(crate) fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// `File::sync_all`, for every place a document may live. On a Mac that asks
+/// the drive itself to empty its cache, which a network share cannot do and
+/// refuses; there an ordinary fsync is the whole of what is on offer.
+pub fn sync_file(file: &fs::File) -> io::Result<()> {
+    match file.sync_all() {
+        #[cfg(target_os = "macos")]
+        Err(e) if matches!(
+            e.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL)
+        ) => {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open for as long as `file` is borrowed.
+            match unsafe { libc::fsync(file.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+        result => result,
+    }
+}
+
 /// Directory fsync, the `atomic_write` convention: on Unix the directory
 /// entry must reach disk before a new file's existence is durable. Windows
 /// cannot open a directory as a file and NTFS exposes no equivalent — the
@@ -221,7 +295,14 @@ pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     {
         // A bare relative file name has the empty path for a parent.
         let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-        fs::File::open(dir)?.sync_all()?;
+        match sync_file(&fs::File::open(dir)?) {
+            // Some shared folders (VirtualBox, old 9p) have no such call for
+            // a directory. The file is already in place and synced; calling
+            // the save failed would be the lie.
+            Err(e) if matches!(
+                e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => {}
+            result => result?,
+        }
     }
     #[cfg(not(unix))]
     let _ = dir;
@@ -254,5 +335,105 @@ fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+/// Give a file a new name, never one that is taken. Asking first and then
+/// renaming would leave a gap in which a sync client can put a file there,
+/// and a plain rename buries it.
+pub fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    // A second name for the same file is refused when the name is taken, in
+    // one step. Not every filesystem has them (FAT, some FUSE mounts).
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from).inspect_err(|_| {
+            // Two names for one document would be two documents later.
+            let _ = fs::remove_file(to);
+        }),
+        Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => {
+            Err(e)
+        }
+        Err(_) if fs::symlink_metadata(to).is_ok() => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(_) => fs::rename(from, to),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("strop-disk-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_file_that_changes_while_we_write_is_not_replaced() {
+        let path = dir("race").join("a.strop");
+        fs::write(&path, "seen").unwrap();
+        let (mut disk, _) = DiskCopy::read(&path).unwrap();
+        // Between the first look and the rename.
+        let result = write_then(&path, b"ours", || {
+            fs::write(&path, "theirs").unwrap();
+            disk.check(&path)
+        });
+        assert!(is_changed_on_disk(&result.unwrap_err()));
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert!(!sidecar_path(&path, ".tmp").exists());
+    }
+
+    /// Another writer lands right behind our rename. The next save must
+    /// not take that file for its own.
+    #[test]
+    fn a_file_replaced_right_after_our_save_is_not_ours() {
+        let dir = dir("behind");
+        let path = dir.join("a.strop");
+        let mut disk = DiskCopy::default();
+        let mut refused = 0;
+        for round in 0..200 {
+            let _ = fs::remove_file(&path);
+            let theirs = dir.join("theirs");
+            fs::write(&theirs, format!("theirs {round}")).unwrap();
+            let target = path.clone();
+            let other = std::thread::spawn(move || {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !target.exists() && std::time::Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+                fs::rename(theirs, target).unwrap();
+            });
+            disk.write(&path, b"ours").unwrap();
+            other.join().unwrap();
+            refused += usize::from(disk.write(&path, b"ours again").is_err());
+        }
+        assert_eq!(refused, 200, "saves that buried the other file: {}", 200 - refused);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_that_puts_the_date_back_is_seen() {
+        let path = dir("mtime").join("a.strop");
+        fs::write(&path, "seen").unwrap();
+        let (mut disk, _) = DiskCopy::read(&path).unwrap();
+        let date = fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "news").unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(date).unwrap();
+        assert!(is_changed_on_disk(&disk.write(&path, b"ours").unwrap_err()));
+    }
+
+    #[test]
+    fn renaming_never_buries_a_file() {
+        let dir = dir("rename");
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        assert_eq!(rename_to_free(&a, &b).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!((fs::read(&a).unwrap(), fs::read(&b).unwrap()), (b"a".to_vec(), b"b".to_vec()));
+        rename_to_free(&a, &c).unwrap();
+        assert!(!a.exists());
+        assert_eq!(fs::read(&c).unwrap(), b"a");
+        assert_eq!(rename_to_free(&a, &a).unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 }

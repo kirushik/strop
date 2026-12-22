@@ -53,10 +53,23 @@ impl UndoSave {
     }
 
     fn try_write(self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.shelf.dir)?;
+        }
+        #[cfg(not(unix))]
         fs::create_dir_all(&self.shelf.dir)?;
         let json = serde_json::to_vec(&self.history).map_err(io::Error::other)?;
         let half = self.file.with_extension("tmp");
-        fs::write(&half, json)?;
+        let mut options = fs::File::options();
+        options.write(true).create(true).truncate(true);
+        // Undo holds words the writer took out: nobody else's to read.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&half)?;
+        file.write_all(&json)?;
+        drop(file);
         fs::rename(&half, &self.file)?;
         let last = self.shelf.last.lock().unwrap_or_else(|e| e.into_inner())
             .replace(self.file.clone());
@@ -191,7 +204,14 @@ mod tests {
             doc.edit_bytes(0..0, "x");
             save(&store, &mut doc);
         }
-        assert_eq!(fs::read_dir(&shelf).unwrap().count(), 1);
+        let stacks: Vec<_> = fs::read_dir(&shelf).unwrap().flatten().collect();
+        assert_eq!(stacks.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = stacks[0].metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "undo holds deleted words: {mode:o}");
+        }
         let _ = fs::remove_dir_all(home);
     }
 

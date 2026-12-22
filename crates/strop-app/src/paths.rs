@@ -92,8 +92,8 @@ pub fn documents_dir() -> PathBuf {
 /// no runtime dir, so the OS temp dir stands in. On Windows the path is only a
 /// source for the named-pipe name and the lock file beside it.
 ///
-/// Every Flatpak instance gets a runtime dir of its own, so two windows of
-/// one document would never meet there. `app/$FLATPAK_ID` is the one folder
+/// Older Flatpaks give every instance a runtime dir of its own, where two
+/// windows of one document would never meet. `app/$FLATPAK_ID` is the one folder
 /// under it that Flatpak shares between instances of the same app.
 pub fn runtime_dir() -> PathBuf {
     // One test redirects XDG_RUNTIME_DIR for the whole process. Two claims

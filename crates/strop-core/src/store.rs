@@ -17,7 +17,7 @@ use loro::{
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::TextOp;
-use crate::disk::{DiskCopy, atomic_write, fsync_dir, sidecar_path, write_beside};
+use crate::disk::{DiskCopy, atomic_write, fsync_dir, sidecar_path, sync_file, write_beside};
 use crate::document::{
     Annotations, BlockKind, BlockMap, Graveyard, History, InlineAttr, Provenance, SpanSet,
 };
@@ -432,6 +432,11 @@ fn rfc3339_now() -> String {
     )
 }
 
+/// Sync a file written earlier. Windows flushes only a handle that may write.
+fn sync_written(path: &Path) -> io::Result<()> {
+    sync_file(&fs::OpenOptions::new().write(true).open(path)?)
+}
+
 fn durable_backup(
     destination: &Path,
     source_path: &Path,
@@ -456,8 +461,8 @@ fn durable_backup(
                 && entry.kind == kind
                 && fs::read(&backup_path)? == bytes
             {
-                fs::File::open(&backup_path)?.sync_all()?;
-                fs::File::open(&ledger_path)?.sync_all()?;
+                sync_written(&backup_path)?;
+                sync_written(&ledger_path)?;
                 fsync_dir(destination)?;
                 return Ok(backup_path);
             }
@@ -474,7 +479,7 @@ fn durable_backup(
         backup.write_all(bytes)?;
     }
     backup_boundary("backup-fsync")?;
-    fs::File::open(&backup_path)?.sync_all()?;
+    sync_written(&backup_path)?;
 
     let entry = BackupLedgerEntry {
         when: rfc3339_now(),
@@ -506,7 +511,7 @@ fn durable_backup(
     serde_json::to_writer(&mut ledger, &entry).map_err(io::Error::other)?;
     ledger.write_all(b"\n")?;
     backup_boundary("ledger-fsync")?;
-    ledger.sync_all()?;
+    sync_file(&ledger)?;
     backup_boundary("dir-fsync")?;
     fsync_dir(destination)?;
     Ok(backup_path)
@@ -1028,7 +1033,7 @@ impl Store {
         }
         // The file may not exist yet (brand-new doc before first save) —
         // that's fine, the path is still just where saves will land.
-        match fs::rename(&self.path, &new_path) {
+        match crate::disk::rename_to_free(&self.path, &new_path) {
             Ok(()) => {}
             // Unborn — or born and then deleted under us, and then the words
             // live only in this window until the next save writes them.
@@ -1041,7 +1046,13 @@ impl Store {
             // rename can't, copy-then-remove can. If the remove fails,
             // keep both files — two copies beat zero.
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                fs::copy(&self.path, &new_path)?;
+                let mut from = fs::File::open(&self.path)?;
+                let mut to = fs::File::options().write(true).create_new(true).open(&new_path)?;
+                if let Err(e) = io::copy(&mut from, &mut to).and_then(|_| sync_file(&to)) {
+                    drop(to);
+                    let _ = fs::remove_file(&new_path); // ours, and half-made
+                    return Err(e);
+                }
                 if let Err(e) = fs::remove_file(&self.path) {
                     eprintln!("strop: rename left the old file behind: {e}");
                 }

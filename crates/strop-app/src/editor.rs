@@ -1657,6 +1657,11 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
+        // A compose key announces itself with an empty preedit. Nothing is
+        // composed yet, so nothing gives way yet.
+        if new_text.is_empty() && self.marked_range.is_none() && range_utf16.is_none() {
+            return;
+        }
         // §4's typing law holds for IME composition too: the preedit lands
         // as text at the deselected caret, never over the furniture.
         if !new_text.is_empty()
@@ -1669,9 +1674,12 @@ impl Editor {
             self.selected_range = caret..caret;
             self.selection_reversed = false;
         }
+        // Within a composition the platform counts from where it began
+        // (NSTextInputClient), not from the start of the document.
+        let origin = self.marked_range.as_ref().map_or(0, |m| self.range_to_utf16(m).start);
         let range = range_utf16
             .as_ref()
-            .map(|r| self.range_from_utf16(r))
+            .map(|r| self.range_from_utf16(&(origin + r.start..origin + r.end)))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 

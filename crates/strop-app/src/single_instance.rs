@@ -136,7 +136,7 @@ pub fn claim(file: &Path) -> std::io::Result<Claim> {
     #[cfg(unix)]
     let _ = std::fs::remove_file(&socket);
     let listener = socket_name(&socket)
-        .and_then(|name| ListenerOptions::new().name(name).create_sync());
+        .and_then(|name| ListenerOptions::new().name(name).reclaim_name(false).create_sync());
     let raise = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     match listener {
@@ -200,6 +200,8 @@ pub struct InstanceGuard {
     stop: Arc<AtomicBool>,
     /// Released by the field drop, AFTER `Drop::drop` has unlinked the
     /// socket — so the next owner's fresh socket is never the one removed.
+    /// (The listener is told to leave the name alone: it dies on its own
+    /// thread, possibly later than this.)
     _lock: File,
 }
 

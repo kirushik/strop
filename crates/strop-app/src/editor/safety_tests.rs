@@ -70,10 +70,10 @@ fn no_editing_command_reaches_the_live_text_from_the_past(cx: &mut gpui::TestApp
         let state = |editor: &Editor| {
             (
                 editor.doc.text(),
-                editor.doc.spans().spans().len(),
+                format!("{:?}", editor.doc.spans()),
                 editor.doc.blocks().kinds().to_vec(),
-                editor.doc.notes().notes().len(),
-                editor.doc.graveyard().len(),
+                format!("{:?}", editor.doc.notes().notes()),
+                format!("{:?}", editor.doc.graveyard().entries()),
             )
         };
         // Once with a selection, once with a bare caret at a heading start:
@@ -624,5 +624,41 @@ fn escape_leaves_the_failed_quit(cx: &mut gpui::TestAppContext) {
     window.simulate_keystrokes("escape");
     editor.update_checked(window, |editor, _| {
         assert!(matches!(editor.saving.quit_guard, QuitGuard::Idle));
+    });
+}
+
+/// X11 announces a compose key with an empty preedit, before any character
+/// exists. The selection stays until there is something to put in its place.
+#[gpui::test]
+fn a_compose_key_does_not_eat_the_selection(cx: &mut gpui::TestAppContext) {
+    let editor = cx.new(|cx| {
+        Editor::new(cx, "keep these words", SpanSet::default(), BlockMap::default())
+    });
+    cx.update_entity(&editor, |editor, cx| {
+        editor.selected_range = 5..10;
+        editor.mark_text(None, "", None, cx);
+        assert_eq!(editor.doc.text(), "keep these words");
+        assert_eq!(editor.selected_range, 5..10);
+        editor.mark_text(None, "é", None, cx);
+        assert_eq!(editor.doc.text(), "keep é words");
+        // Emptied by the writer, a running composition does go away.
+        editor.mark_text(None, "", None, cx);
+        assert_eq!(editor.doc.text(), "keep  words");
+    });
+}
+
+/// macOS names the part of the composition to replace, counted from where
+/// the composition began.
+#[gpui::test]
+fn a_composition_replaces_its_own_part_not_the_first_page(cx: &mut gpui::TestAppContext) {
+    let editor = cx.new(|cx| {
+        Editor::new(cx, "первая page: ", SpanSet::default(), BlockMap::default())
+    });
+    cx.update_entity(&editor, |editor, cx| {
+        let end = editor.doc.len_bytes();
+        editor.selected_range = end..end;
+        editor.mark_text(None, "にほん", None, cx);
+        editor.mark_text(Some(0..2), "日", None, cx);
+        assert_eq!(editor.doc.text(), "первая page: 日ん");
     });
 }

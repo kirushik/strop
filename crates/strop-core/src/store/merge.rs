@@ -42,6 +42,10 @@ pub enum Joined {
     Merged(Box<Merged>),
     /// No honest merge exists; the reason is for the log.
     Apart(String),
+    /// The file does not read as a document. Half of one looks like that
+    /// too, while a program that writes in place is at work: ask again in a
+    /// moment before calling them two documents.
+    Unreadable(String),
     /// The file is gone, or ours again: just save.
     Unchanged,
 }
@@ -348,12 +352,14 @@ fn line_of(blocks: &BlockMap, line: usize) -> (BlockKind, Region) {
 }
 
 /// Every merged line keeps the kind and region it has where it was written.
+/// The flag: some line became two different things, and only ours stands.
 /// `Err` says what could not be reconciled.
 fn merge_blocks(
     after: &Rope,
     [ours, theirs, base]: [(&Rope, &BlockMap); 3],
     [from_ours, from_theirs, from_base]: [&[Option<usize>]; 3],
-) -> Result<BlockMap, String> {
+) -> Result<(BlockMap, bool), String> {
+    let mut contested = false;
     let sides = [(ours, from_ours), (theirs, from_theirs), (base, from_base)];
     let mut kinds = Vec::with_capacity(after.len_lines());
     let mut regions = Vec::with_capacity(after.len_lines());
@@ -370,8 +376,9 @@ fn merge_blocks(
             None if start > 0 => (start - 1, 1),
             None => {
                 // An empty document has one line and no chars at all.
-                let kind = three_way(
-                    ours.1.kind(0), theirs.1.kind(0), Some(base.1.kind(0)));
+                let (o, t, b) = (ours.1.kind(0), theirs.1.kind(0), base.1.kind(0));
+                contested |= o != t && o != b && t != b;
+                let kind = three_way(o, t, Some(b));
                 kinds.push(kind.clone());
                 regions.push(Region::Piece);
                 continue;
@@ -383,6 +390,8 @@ fn merge_blocks(
         let (kind, region) = match (here, there) {
             (Some(o), Some(t)) => {
                 let (base_kind, base_region) = before.unzip();
+                contested |= o.0 != t.0
+                    && base_kind.as_ref().is_none_or(|b| *b != o.0 && *b != t.0);
                 (three_way(o.0, t.0, base_kind), three_way(o.1, t.1, base_region))
             }
             (Some(one), None) | (None, Some(one)) => one,
@@ -420,7 +429,7 @@ fn merge_blocks(
     }) {
         return Err("a picture would be lost".into());
     }
-    Ok(blocks)
+    Ok((blocks, contested))
 }
 
 /// The three record lists (notes, graveyard, provenance) merge alike.
@@ -442,7 +451,9 @@ impl Record for Annotation {
         (&self.body, self.status, self.kind, &self.title, &self.level, self.created_unix)
             == (&o.body, o.status, o.kind, &o.title, &o.level, o.created_unix)
     }
-    fn both_needed(&self, o: &Self) -> bool { self.body != o.body }
+    fn both_needed(&self, o: &Self) -> bool {
+        (&self.body, &self.title, self.kind) != (&o.body, &o.title, o.kind)
+    }
 }
 
 impl Record for GraveEntry {
@@ -595,6 +606,9 @@ impl Store {
         if lock(&self.disk).check(&self.path).is_ok() {
             return Ok(Joined::Unchanged);
         }
+        if let Err(e) = LoroDoc::new().import(&bytes) {
+            return Ok(Joined::Unreadable(format!("the file cannot be read: {e}")));
+        }
         match self.join(document, &bytes) {
             Ok((doc, merged)) => {
                 self.doc = doc;
@@ -641,7 +655,7 @@ impl Store {
         let at_merged = doc.oplog_frontiers();
         doc.checkout(&at_base).map_err(because("their common past is gone"))?;
         let base = Side::of_file(&doc);
-        doc.checkout_to_latest();
+        doc.try_checkout_to_latest().map_err(because("the way back"))?;
         let ours = Side::of_window(document, &self.doc);
         let theirs = Side::of_file(&their_doc);
         if [&ours, &theirs, &base].iter().any(|side| {
@@ -664,7 +678,7 @@ impl Store {
         let our_ops = edits(from[0], &ours.rope, &after).ok_or_else(nonsense)?;
         let their_ops = edits(from[1], &theirs.rope, &after).ok_or_else(nonsense)?;
         let spans = merge_spans(&after, [&ours.spans, &theirs.spans, &base.spans], from);
-        let blocks = merge_blocks(
+        let (blocks, contested) = merge_blocks(
             &after,
             [&ours, &theirs, &base].map(|side| (&side.rope, &side.blocks)),
             from,
@@ -740,8 +754,8 @@ impl Store {
         if joined || margin(&kept.notes, &id) != margin(&notes, &|id| id) {
             journal.record_merge(t + 1, &kept.notes, &notes, id);
         }
-        let both = joined && !other.shows(&after, &spans, &blocks);
-        if joined {
+        let both = (joined || contested) && !other.shows(&after, &spans, &blocks);
+        if joined || both {
             let version = |name: &str, t: i64, state: CheckpointState, aside| Checkpoint {
                 name: name.to_owned(),
                 created_unix: t / 1000,
@@ -754,12 +768,14 @@ impl Store {
             if both {
                 checkpoints.push(version(other_name, t, other.state(), true));
             }
-            let state = CheckpointState {
-                text: after.to_string(),
-                spans: spans.clone(),
-                blocks: blocks.clone(),
-            };
-            checkpoints.push(version(MERGED, t + 1, state, false));
+            if joined {
+                let state = CheckpointState {
+                    text: after.to_string(),
+                    spans: spans.clone(),
+                    blocks: blocks.clone(),
+                };
+                checkpoints.push(version(MERGED, t + 1, state, false));
+            }
         }
         let write = |e: io::Error| format!("the merged history cannot be written: {e}");
         replace_list(&doc, CHECKPOINTS_CONTAINER, &checkpoints).map_err(write)?;
@@ -799,7 +815,7 @@ impl Store {
         fs::create_dir_all(dir)?;
         let bytes = self.prepare_copy_to(dir)?.bytes;
         let path = write_beside(&self.path, dir, label, &bytes)?;
-        let (copy, _) = DiskCopy::read(&path)?;
+        let copy = DiskCopy::written(&bytes);
         // A fresh record, not the shared one: nothing prepared for the old
         // path may take this for permission.
         self.disk = Arc::new(Mutex::new(copy));

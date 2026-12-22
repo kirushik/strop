@@ -14,10 +14,20 @@ versions may still break things).
   Scraps and graveyard. The titlebar says so, and the other version stays
   whole in History. A file that has nothing in common with this document is
   left alone, and this one goes on as a "separate copy" beside it.
+- Two versions that turned the same line into different things (a heading
+  here, a quote there) keep this window's, and the other version is in
+  History.
 - **One window per document holds up**: across a rename, across two launches
   at the same instant, and before a new document's first save.
 - **Export as Markdown** asks before replacing a file it did not write — most
   often the very `.md` the document was imported from.
+- Exported pictures never replace a file already in the `.assets` folder, and
+  renaming a document never replaces one that appears under the new name at
+  that moment.
+- Saving works on a Mac's network shares and in VirtualBox shared folders,
+  where every save reported a failure. On Windows, documents from the oldest
+  versions of Strop can be saved again.
+- Flatpak before 1.13 threw away undo and recovery copies at quit.
 - Looking at an older version, no command changes the present text any more.
   Footnote, Send to the Graveyard, Replace, Add Margin Note, Backspace on a
   heading and composed input (dead keys included) all could.

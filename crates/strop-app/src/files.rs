@@ -236,7 +236,7 @@ pub fn migrate_scratch() -> Option<PathBuf> {
         target = dir.join(format!("Scratch {n}.strop"));
         n += 1;
     }
-    match std::fs::rename(&old, &target) {
+    match strop_core::disk::rename_to_free(&old, &target) {
         Ok(()) => {
             eprintln!(
                 "strop: moved the old hidden scratch document to {}",
