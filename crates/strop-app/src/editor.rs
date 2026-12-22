@@ -3548,6 +3548,9 @@ impl Editor {
     }
 
     fn edit_image_alt(&mut self, block: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         let BlockKind::Image { src, alt } = self.doc.blocks().kind(block).clone()
         else {
             return;
@@ -4757,11 +4760,12 @@ impl Editor {
         cx.notify();
     }
 
-    /// Insert a footnote: a ref atom at the cursor, a def block at the end,
+    /// Insert a footnote: a ref atom at the cursor (after a selection, which
+    /// stays), a def block at the end,
     /// cursor lands in the def. (Two transactions; two undos remove it.)
     fn insert_footnote(&mut self, _: &InsertFootnote, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
+        if self.read_only(cx) {
+            return;
         }
         // Fresh internal label, Pandoc-style: never reused (counting defs
         // collides after a deletion). The PAINTED number derives from ref
@@ -4783,21 +4787,32 @@ impl Editor {
             .unwrap_or(0)
             + 1;
         let id = n.to_string();
-        let sel = self.selected_range.clone();
-        self.doc.edit_bytes(sel.start..sel.end, &id);
+        // After the selection, never over it: a footnote is ABOUT the words
+        // the writer selected.
+        let at = self.selected_range.end;
+        self.doc.edit_bytes(at..at, &id);
         let char_range = {
             let rope = self.doc.rope();
-            rope.byte_to_char(sel.start)..rope.byte_to_char(sel.start + id.len())
+            rope.byte_to_char(at)..rope.byte_to_char(at + id.len())
         };
         self.doc
-            .format_in_current_tx(char_range, InlineAttr::FootnoteRef(id.clone()), true);
-        let len = self.doc.len_bytes();
-        self.doc.edit_bytes(len..len, "\n");
-        let def_block = self.doc.block_of_byte(self.doc.len_bytes());
+            .format_in_current_tx(char_range.clone(), InlineAttr::FootnoteRef(id.clone()), true);
+        // The definition closes the region its ref stands in. With a Scraps
+        // pile the document's end is the pile's, and the pile is not
+        // exported: a definition filed there leaves the piece without it.
+        let in_piece = self.doc.region_of_char(char_range.start)
+            == strop_core::document::Region::Manuscript;
+        let end = if in_piece {
+            self.doc.char_to_byte(self.doc.manuscript_char_range().end)
+        } else {
+            self.doc.len_bytes()
+        };
+        self.doc.edit_bytes(end..end, "\n");
+        let def_start = end + 1;
+        let def_block = self.doc.block_of_byte(def_start);
         self.doc
             .set_block_kind_in_current_tx(def_block, BlockKind::FootnoteDef { id });
-        let end = self.doc.len_bytes();
-        self.selected_range = end..end;
+        self.selected_range = def_start..def_start;
         self.selection_reversed = false;
         self.cursor_affinity_down = false;
         self.goal_x = None;
@@ -5008,8 +5023,8 @@ impl Editor {
     /// ctrl-m: note on the selection (or the word at the caret), then
     /// open the composer for its body.
     fn add_note(&mut self, _: &AddNote, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
+        if self.read_only(cx) {
+            return;
         }
         let range = if self.selected_range.is_empty() {
             self.word_range_at(self.cursor_offset())
@@ -7231,8 +7246,8 @@ impl Editor {
     /// ctrl-h: open the omnibox in find mode (if not already there) and add
     /// the replace field beneath the query.
     fn replace(&mut self, _: &Replace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
+        if self.read_only(cx) {
+            return;
         }
         let in_find = self.palette_input.is_some()
             && matches!(omni_mode(&self.palette_query).0, OmniMode::Find);
@@ -7272,6 +7287,9 @@ impl Editor {
 
     /// Replace the current match and advance to the next.
     fn replace_current(&mut self, replacement: String, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         self.replace_result = None;
         let (OmniMode::Find, query) = omni_mode(&self.palette_query) else {
             return;
@@ -7306,6 +7324,9 @@ impl Editor {
     /// edits run back-to-front so a single undo per edit would be tedious —
     /// instead snapshot once by funnelling through one transaction).
     fn replace_all(&mut self, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         let Some(rep) = self.replace_input.clone() else {
             return;
         };
@@ -7835,17 +7856,7 @@ impl Editor {
     /// and anything less applies; at a bare caret, sets a sticky attr for
     /// the next typed text (the universal rich-editor convention).
     fn toggle_span(&mut self, attr: InlineAttr, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
-        }
-        // Read-only while previewing the past: formatting the past is
-        // undefined. The strip pulses its banner (the uniform refusal, Bug B);
-        // the panel just no-ops.
-        if self.strip.is_parked() {
-            self.pulse_strip(cx);
-            return;
-        }
-        if self.history_view.is_some() {
+        if self.read_only(cx) {
             return;
         }
         if self.selected_range.is_empty() {
@@ -7870,12 +7881,7 @@ impl Editor {
     /// link shows it. The rename-input idiom: Enter commits, Esc cancels, a
     /// click-away blur commits (`commit_field_on_blur`).
     fn open_link_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
-        }
-        // Read-only while previewing the past (mirrors toggle_span).
-        if self.strip.is_parked() {
-            self.pulse_strip(cx);
+        if self.read_only(cx) {
             return;
         }
         if self.history_view.is_some() || self.selected_range.is_empty() {
@@ -8471,7 +8477,7 @@ impl Editor {
         }
         let (start, _) = self.paragraph_bounds(offset);
         if offset == start {
-            return offset - 1; // step over the newline
+            return previous_line_end_in(&self.doc, offset);
         }
         let line = self.doc.slice_bytes(start..offset);
         line.grapheme_indices(true)
@@ -8485,8 +8491,8 @@ impl Editor {
             return len;
         }
         let (_, end) = self.paragraph_bounds(offset);
-        if offset == end {
-            return offset + 1; // step over the newline
+        if offset >= end {
+            return next_line_start_in(&self.doc, offset);
         }
         let line = self.doc.slice_bytes(offset..end);
         line.grapheme_indices(true)
@@ -8833,6 +8839,9 @@ impl Editor {
     // -- Actions -------------------------------------------------------------
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         // The picture walls come first (inline-images §5): complete a staged
         // exile, stage at a door, refuse at a wall — before the legacy
         // strip-the-kind arm below can drain an Image kind (§0's bug).
@@ -8867,6 +8876,9 @@ impl Editor {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         // The picture walls (inline-images §5): see backspace.
         if self.image_delete_gate("delete", true, cx) {
             return;
@@ -8886,6 +8898,9 @@ impl Editor {
     }
 
     fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         // The picture walls (§5) — the word form shares the doors: the word
         // boundary only crosses a block edge from the edge itself, exactly
         // where the gate stands.
@@ -8917,6 +8932,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only(cx) {
+            return;
+        }
         // The picture walls (§5) — see delete_word_left.
         if self.image_delete_gate("delete", true, cx) {
             return;
@@ -9093,15 +9111,7 @@ impl Editor {
     /// blink the receipt. Seam-spanning selections are refused (region verbs
     /// are single-region; seam-mechanics 2).
     fn set_aside(&mut self, _: &SetAside, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
-        }
-        if self.strip.is_parked() {
-            // Fix-in-passing (scopes 12): pulse, never a silent swallow.
-            self.pulse_strip(cx);
-            return;
-        }
-        if self.history_view.is_some() {
+        if self.read_only(cx) {
             return;
         }
         let jot = self.selected_range.is_empty();
@@ -9111,9 +9121,9 @@ impl Editor {
             // block strands at the join: the trailing one when it exists,
             // else the leading one (the last-paragraph case).
             if end < self.doc.len_bytes() {
-                start..end + 1
+                start..next_line_start_in(&self.doc, end)
             } else if start > 0 {
-                start - 1..end
+                previous_line_end_in(&self.doc, start)..end
             } else {
                 start..end
             }
@@ -9257,10 +9267,10 @@ impl Editor {
     /// graveyard-interplay 5; Exile works below the seam, 08 §2). Refused on
     /// a seam-spanning selection (region verbs are single-region).
     fn send_to_graveyard(&mut self, _: &SendToGraveyard, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
+        if self.read_only(cx) {
+            return;
         }
-        if self.history_view.is_some() || self.selected_range.is_empty() {
+        if self.selected_range.is_empty() {
             return;
         }
         if self.selection_spans_seam(&self.selected_range.clone()) {
@@ -9287,10 +9297,10 @@ impl Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
+        if self.read_only(cx) {
+            return;
         }
-        if self.history_view.is_some() || self.selected_range.is_empty() {
+        if self.selected_range.is_empty() {
             return;
         }
         let range = self.selected_range.clone();
@@ -9313,10 +9323,7 @@ impl Editor {
     /// narrow-width fallback). Degrades to the retrieval landing when the
     /// quote was edited away — loudly selected either way, never silent.
     fn put_back_scrap(&mut self, _: &PutBackScrap, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
-        }
-        if self.history_view.is_some() {
+        if self.read_only(cx) {
             return;
         }
         let ch = self
@@ -9332,6 +9339,9 @@ impl Editor {
     /// Put a provenance record's text back at its origin (shared by the
     /// one-liner's verb and the palette verb).
     fn put_back_scrap_record(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         let Some(rec) = self
             .doc
             .provenance()
@@ -9612,6 +9622,9 @@ impl Editor {
     /// the manuscript by the core; here we place the caret, flash the returned
     /// paragraph, and drop the now-stale expanded flag.
     fn put_back_entry(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         // A whole-block entry returns the caret at the START of its rebuilt
         // block (§B2 reveal-the-landing); a fragment splice returns it after
         // the re-inserted text (unchanged).
@@ -9666,6 +9679,9 @@ impl Editor {
 
     /// Delete an entry (the journal still holds the record). Undoable in core.
     fn delete_grave_entry(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
         self.doc.grave_delete(id);
         self.grave_expanded.retain(|e| *e != id);
         self.mark_dirty();
@@ -10924,14 +10940,7 @@ impl Editor {
     /// but kinds NEVER stamp the seam line itself: it renders as the seam
     /// regardless, and a kinded seam was the "tiny grey heading" bug.
     fn toggle_block(&mut self, kind: BlockKind, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
-        }
-        if self.strip.is_parked() {
-            self.pulse_strip(cx);
-            return;
-        }
-        if self.history_view.is_some() {
+        if self.read_only(cx) {
             return;
         }
         let seam = self.doc.boundary().map(|(_, b)| b);
@@ -11086,13 +11095,7 @@ impl Editor {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
-        }
-        // A cut is a mutation — refused (pulsed) while parked, not a silent
-        // copy-then-nothing (Bug B). Use Copy to lift text out of the past.
-        if self.strip.is_parked() {
-            self.pulse_strip(cx);
+        if self.read_only(cx) {
             return;
         }
         if self.selected_range.is_empty() {
@@ -11128,8 +11131,8 @@ impl Editor {
     }
 
     fn paste_from_clipboard(&mut self, plain: bool, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
+        if self.read_only(cx) {
+            return;
         }
         // The or_else is the headless-rig transport shim (see
         // smoke::clipboard_item_override) — never set outside smoke runs;
@@ -11475,6 +11478,9 @@ impl Editor {
         caption_md: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only(cx) {
+            return;
+        }
         let Some(store) = &self.store else {
             eprintln!("strop: image pasted, but no document store to keep it in");
             return;
@@ -11566,14 +11572,7 @@ impl Editor {
     /// one replace slot has no honest meaning (recorded ruling).
     fn on_file_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_gap = None;
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse
-        }
-        if self.strip.is_parked() {
-            self.pulse_strip(cx);
-            return; // the past is read-only
-        }
-        if self.history_view.is_some() {
+        if self.read_only(cx) {
             return;
         }
         let position = window.mouse_position();
@@ -11771,14 +11770,7 @@ impl Editor {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
-        }
-        if self.strip.is_parked() {
-            self.pulse_strip(cx);
-            return;
-        }
-        if self.history_view.is_some() {
+        if self.read_only(cx) {
             return;
         }
         if let Some(cursor_char) = self.doc.undo() {
@@ -11798,14 +11790,7 @@ impl Editor {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
-        }
-        if self.strip.is_parked() {
-            self.pulse_strip(cx);
-            return;
-        }
-        if self.history_view.is_some() {
+        if self.read_only(cx) {
             return;
         }
         if let Some(cursor_char) = self.doc.redo() {
@@ -14237,21 +14222,8 @@ impl Editor {
         machine: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
-        }
-        // The past is READ-ONLY (Bug B): every edit gesture while parked —
-        // insert, delete, paste alike — leaves the text untouched and pulses
-        // the banner instead. The old restore-then-type path is gone: a
-        // keystroke must never silently commit a restore (P2, the writer's own
-        // terror — "even I was scared we'd broken everything"). Restore is the
-        // explicit chip; Esc returns to now.
-        if self.strip.is_parked() {
-            self.pulse_strip(cx);
+        if self.read_only(cx) {
             return;
-        }
-        if self.history_view.is_some() {
-            return; // history preview is read-only
         }
         // §4: typing never destroys furniture. A printable key on a selected
         // picture deselects INTO text first — keyboard-born restores the
@@ -14506,6 +14478,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only(cx) {
+            return;
+        }
         // §4's typing law holds for IME composition too: the preedit lands
         // as text at the deselected caret, never over the furniture.
         if !new_text.is_empty()
@@ -23317,6 +23292,23 @@ fn shift_drop_caret(offset: usize, anchor: Option<usize>, delta: usize, len: usi
     }
 }
 
+/// Over the whole break after `offset`'s line. A break is one byte only when
+/// it is `\n`: CRLF is two, and Markdown's hard break (U+2028) three.
+fn next_line_start_in(doc: &Document, offset: usize) -> usize {
+    let rope = doc.rope();
+    let next = rope.byte_to_line(offset) + 1;
+    if next < rope.len_lines() { rope.line_to_byte(next) } else { doc.len_bytes() }
+}
+
+/// Back over the whole break before `offset`'s line.
+fn previous_line_end_in(doc: &Document, offset: usize) -> usize {
+    let rope = doc.rope();
+    match rope.byte_to_line(offset) {
+        0 => 0,
+        line => line_text_end_bytes(rope, line - 1),
+    }
+}
+
 fn previous_paragraph_boundary_in(doc: &Document, offset: usize) -> usize {
     let (start, _) = paragraph_bounds_in(doc, offset);
     if offset > start {
@@ -24887,6 +24879,31 @@ impl Editor {
             return true;
         }
         false
+    }
+
+    /// THE gate: every verb that changes the document asks here first, and
+    /// does nothing at all when the answer is yes.
+    ///
+    /// Two surfaces show text that is not the live document. The reading
+    /// room outranks the rest (Time 13). The past — a parked strip, the
+    /// history panel, any preview — is READ-ONLY (Bug B): an edit gesture
+    /// must never silently commit a restore (P2), and its offsets belong to
+    /// the previewed text, so applied to the live one they would cut words
+    /// the writer never pointed at. Restore is the explicit chip; Esc
+    /// returns to now. Each refusal pulses its own banner.
+    ///
+    /// One function because the check used to be spelled out verb by verb,
+    /// and the verbs that forgot a third of it edited the present from the
+    /// past. `safety_tests` sweeps every editing command through it.
+    fn read_only(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.cr_guard(cx) {
+            return true;
+        }
+        if self.strip.is_parked() {
+            self.pulse_strip(cx);
+            return true;
+        }
+        self.history_view.is_some() || self.history_preview.is_some()
     }
 
     /// The one refusal (F4 belt 1's target): pulse the banner's bold word —
@@ -27770,6 +27787,10 @@ impl Element for StripElement {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "editor_safety_tests.rs"]
+mod safety_tests;
 
 #[cfg(test)]
 mod tests {
