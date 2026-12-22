@@ -73,13 +73,14 @@ impl Render for Tip {
 }
 
 /// Build a `.tooltip(…)` closure: hovering the element reveals its name and
-/// shortcut. `chord` is the canonical key string from commands.rs, verbatim.
+/// shortcut. `chord` is the key string of commands.rs, shown as this system
+/// writes it.
 pub(super) fn tip(
     label: impl Into<SharedString>,
     chord: Option<&'static str>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let label = label.into();
-    let chord = chord.map(SharedString::from);
+    let chord = chord.map(keys::label);
     move |_window, cx| {
         let (label, chord) = (label.clone(), chord.clone());
         cx.new(|_| Tip { label, chord }).into()
@@ -1030,7 +1031,7 @@ impl Editor {
                             // One chord notation everywhere (extraction audit
                             // #12): the tooltips and palette rows all speak
                             // lowercase "ctrl-f"; the hint matches them.
-                            .child("ctrl-f"),
+                            .child(keys::label("ctrl-f")),
                     )
                     .into_any_element(),
             })
@@ -1742,7 +1743,7 @@ impl Editor {
                                 .border_color(rgb(RULE_COLOR))
                                 .rounded(px(4.))
                                 .bg(rgb(BG_COLOR))
-                                .child(chord),
+                                .child(keys::label(chord)),
                         )
                     }),
             );

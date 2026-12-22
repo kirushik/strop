@@ -4,6 +4,7 @@
 //! and two pre-seeded margin cards show what a diagnosis feels like
 //! before any API key exists.
 
+use crate::keys::{self, Os};
 use strop_core::document::{Annotation, Annotations, BlockMap, NoteKind, NoteStatus, SpanSet};
 
 const TUTORIAL_MD: &str = r#"# Welcome to Strop
@@ -18,7 +19,7 @@ This document is alive — edit anything. It is a real file in your documents fo
 
 ## Marks
 
-Select a word and try `ctrl-b` bold, `ctrl-i` italic, `ctrl-shift-h` highlight. Headings are `ctrl-1`–`3`, and `ctrl-shift-o` opens an outline of them on the left — click one to jump. The typograph quietly sets quotes, dashes and spaces as you type — «так», “so”, 1941—1945 — and a single undo always returns exactly what you typed.
+Select a word and try `ctrl-b` bold, `ctrl-i` italic, `ctrl-shift-h` highlight. Headings are `ctrl-1`–`3`; to jump between them, press `ctrl-f` and type `@`. The typograph quietly sets quotes, dashes and spaces as you type — «так», “so”, 1941—1945 — and a single undo always returns exactly what you typed.
 
 ## Pictures
 
@@ -28,7 +29,7 @@ Paste or drop a picture and it settles in as furniture: it keeps a caption — i
 
 The cards on the right are the point of this editor — and an editorial pass wrote the two diagnoses in this section, the same kind you can run on your own words in a minute. Each one names a problem and asks a question; deciding is your job, and a dismissed card never comes back. There is two of them anchored here, so you can feel how a diagnosis reads before you run one.
 
-To run your own: press `ctrl-shift-d`, or click the little card in the title bar. If a model is already running on your computer (Ollama), Strop offers it on the spot — no key, no account, and your text never leaves your machine. Otherwise it walks you through a provider once, then answers the pass you asked for. A pass has depths — developmental (structure), line (clarity), copy (mechanics); switch them in the palette. `ctrl-shift-b` runs the believing pass instead: what already works and where the center of gravity is. `ctrl-m` adds your own margin note.
+To run your own: press `ctrl-shift-d`, or click the little card in the title bar. If a model is already running on your computer (Ollama), Strop offers it on the spot — no key, no account, and your text never leaves your machine. Otherwise it walks you through a provider once, then answers the pass you asked for. A pass has depths — developmental (structure), line (clarity), copy (mechanics); pick one from that card's menu. `ctrl-shift-b` runs the believing pass instead: what already works and where the center of gravity is. `ctrl-m` adds your own margin note.
 
 ## When to look
 
@@ -36,11 +37,11 @@ Writing and editing are different jobs, and doing both at once is how sentences 
 
 ## Scraps
 
-Not everything belongs in the manuscript yet. `ctrl-shift-a` sets the selected passage aside — parked on the compost rail, out of the text but in reach. A paragraph you cut outright lands in the graveyard at the document's foot, one “Put back” from returning whole. Deleting is safe here; that is the point.
+Not everything belongs in the manuscript yet. `ctrl-shift-a` sets the selected passage aside, in the Scraps at the end of the file — out of the text but in reach: `ctrl-shift-o` goes there, and `escape` comes back. A paragraph you cut outright lands in the graveyard at the document's foot, one “Put back” from returning whole. Deleting is safe here; that is the point.
 
 ## Rewind
 
-Every keystroke is kept, across sessions — `ctrl-z` works after a restart. Try it: delete this whole paragraph — really, all of it — then press `ctrl-alt-h` and step back through versions to bring it home, or just `ctrl-z`. The strip in the history panel is the whole past as a seek bar — scrub it and watch the draft reassemble. Nothing in Strop can be lost: restoring is itself undoable, and `ctrl-alt-s` names a checkpoint; this document already has one — open history and look.
+Every keystroke is kept, across sessions — `ctrl-z` works after a restart. Try it: delete this whole paragraph — really, all of it — then press `ctrl-alt-h` and step back through versions to bring it home, or just `ctrl-z`. That strip is the whole past as a seek bar — scrub it and watch the draft reassemble. Nothing in Strop can be lost: restoring is itself undoable, and `ctrl-alt-s` names a version you will want to find again.
 
 ## Read it cold
 
@@ -52,13 +53,17 @@ Documents are real files in ~/Documents/Strop — `ctrl-n` new, `ctrl-o` open, `
 
 ## When you're done today
 
-Run “End Session…” from the palette and answer one question — *next session I will ___*. Strop quits, and the next open lands on that note with your cursor exactly where you left it. Quitting any other way is fine too; nothing is ever asked.
+Close the window. There is nothing to save and nothing is asked, and the next open puts your cursor exactly where you left it.
 
 *The fix is yours. Always.*"#;
 
 /// Build the welcome document: text, formatting, and the demo margin.
 pub fn document() -> (String, SpanSet, BlockMap, Annotations) {
-    let (text, spans, blocks) = strop_core::markdown::from_markdown(TUTORIAL_MD);
+    document_on(keys::HERE)
+}
+
+fn document_on(os: Os) -> (String, SpanSet, BlockMap, Annotations) {
+    let (text, spans, blocks) = strop_core::markdown::from_markdown(&keys::prose_on(os, TUTORIAL_MD));
     let mut notes = Annotations::default();
     let char_range = |quote: &str| {
         text.find(quote).map(|pos| {
@@ -105,9 +110,11 @@ pub fn document() -> (String, SpanSet, BlockMap, Annotations) {
         notes.push(Annotation {
             id: 0,
             range,
-            body: "Notes like this one are yours — ctrl-m on any selection. Cards follow \
-                   their text as you edit."
-                .to_owned(),
+            body: format!(
+                "Notes like this one are yours — {} on any selection. Cards follow \
+                 their text as you edit.",
+                keys::label_on(os, "ctrl-m"),
+            ),
             status: NoteStatus::Open,
             created_unix: 0,
             kind: NoteKind::Note,
@@ -128,6 +135,9 @@ mod tests {
     #[test]
     fn tutorial_builds_with_all_demo_cards() {
         let (text, _, blocks, notes) = document();
+        // The other system's words anchor the same cards.
+        assert_eq!(document_on(Os::Mac).3.notes().len(), 3);
+        assert!(!document_on(Os::Mac).0.contains("ctrl-"));
         assert!(text.starts_with("Welcome to Strop"));
         assert_eq!(notes.notes().len(), 3, "all three demo anchors must match");
         assert!(

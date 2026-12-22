@@ -41,6 +41,7 @@ use crate::bookpage::shaped_list_paragraphs;
 use crate::config::{Config, Language};
 use crate::draw_guard::{DrawGuard, EntityUpdateExt as _, capture_canvas};
 use crate::icons::{self, icon};
+use crate::keys::{self, Os};
 use crate::strip::{self, Strip, StripBake};
 use crate::text_field::{
     FieldBackspace, FieldBackspaceWord, FieldCancel, FieldCommit, FieldPaste, FieldTab, TextField,
@@ -117,7 +118,7 @@ const FIELD_BLUR_GRACE_MS: u64 = 100;
 actions!(
     editor,
     [
-        Backspace, Delete, DeleteWordLeft, DeleteWordRight, Left, Right, Up, Down, WordLeft,
+        Backspace, Delete, DeleteWordLeft, DeleteWordRight, DeleteToLineStart, DeleteToLineEnd, Left, Right, Up, Down, WordLeft,
         WordRight, ParagraphUp, ParagraphDown, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectWordLeft, SelectWordRight, SelectParagraphUp, SelectParagraphDown, SelectAll, Home,
         End, SelectToHome, SelectToEnd, DocStart, DocEnd, SelectToDocStart, SelectToDocEnd,
@@ -139,156 +140,146 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(bindings(keys::HERE));
+}
+
+/// The whole keymap, as `os` has it.
+fn bindings(os: Os) -> Vec<KeyBinding> {
+    let key = |chord: &str, action: &dyn gpui::Action, ctx| keys::bind(os, chord, action, ctx);
+    let mut all: Vec<KeyBinding> = Vec::new();
     let ctx = Some("Editor");
     // Commands (anything a menu would list) bind from the registry, so the
     // palette and the keymap can never disagree about a chord.
-    let editor_ctx: std::rc::Rc<gpui::KeyBindingContextPredicate> =
-        gpui::KeyBindingContextPredicate::parse("Editor").unwrap().into();
     // App-global commands (Command::global) bind to the root "App" context so
     // their chords fire from any focus — palette, note field, settings — not
     // just when the document is focused. Document mutations keep "Editor", so
     // e.g. ctrl-b typed into a field can't bold the document behind it. The
     // matching handlers live on both the root and the editor column (render);
     // the deeper one wins when the document is focused, so neither double-fires.
-    let app_ctx: std::rc::Rc<gpui::KeyBindingContextPredicate> =
-        gpui::KeyBindingContextPredicate::parse("App").unwrap().into();
-    cx.bind_keys(crate::commands::all().iter().filter_map(|cmd| {
-        let keys = cmd.keys?;
-        let predicate = if cmd.global() {
-            app_ctx.clone()
-        } else {
-            editor_ctx.clone()
-        };
-        Some(
-            KeyBinding::load(
-                keys,
-                (cmd.make)(),
-                Some(predicate),
-                false,
-                None,
-                &gpui::DummyKeyboardMapper,
-            )
-            .expect("bad chord in command registry"),
-        )
-    }));
-    cx.bind_keys(crate::aux_window::bindings());
-    cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, ctx),
+    for cmd in crate::commands::all() {
+        let Some(chord) = cmd.keys else { continue };
+        let ctx = Some(if cmd.global() { "App" } else { "Editor" });
+        all.extend(keys::bind(os, chord, &*(cmd.make)(), ctx));
+    }
+    all.extend(crate::aux_window::bindings(os));
+    all.extend(key("ctrl-q", &crate::Quit, None));
+    all.extend([
+        key("backspace", &Backspace, ctx),
         // GTK binds this too, "to help with mis-typing" during shift-selection.
-        KeyBinding::new("shift-backspace", Backspace, ctx),
-        KeyBinding::new("delete", Delete, ctx),
-        KeyBinding::new("ctrl-backspace", DeleteWordLeft, ctx),
-        KeyBinding::new("ctrl-delete", DeleteWordRight, ctx),
-        KeyBinding::new("left", Left, ctx),
-        KeyBinding::new("right", Right, ctx),
-        KeyBinding::new("up", Up, ctx),
-        KeyBinding::new("down", Down, ctx),
-        KeyBinding::new("ctrl-left", WordLeft, ctx),
-        KeyBinding::new("ctrl-right", WordRight, ctx),
-        KeyBinding::new("ctrl-up", ParagraphUp, ctx),
-        KeyBinding::new("ctrl-down", ParagraphDown, ctx),
-        KeyBinding::new("ctrl-shift-up", SelectParagraphUp, ctx),
-        KeyBinding::new("ctrl-shift-down", SelectParagraphDown, ctx),
-        KeyBinding::new("shift-left", SelectLeft, ctx),
-        KeyBinding::new("shift-right", SelectRight, ctx),
+        key("shift-backspace", &Backspace, ctx),
+        key("delete", &Delete, ctx),
+        key("ctrl-backspace", &DeleteWordLeft, ctx),
+        key("ctrl-delete", &DeleteWordRight, ctx),
+        key("left", &Left, ctx),
+        key("right", &Right, ctx),
+        key("up", &Up, ctx),
+        key("down", &Down, ctx),
+        key("ctrl-left", &WordLeft, ctx),
+        key("ctrl-right", &WordRight, ctx),
+        key("ctrl-up", &ParagraphUp, ctx),
+        key("ctrl-down", &ParagraphDown, ctx),
+        key("ctrl-shift-up", &SelectParagraphUp, ctx),
+        key("ctrl-shift-down", &SelectParagraphDown, ctx),
+        key("shift-left", &SelectLeft, ctx),
+        key("shift-right", &SelectRight, ctx),
         // Parked in the past, plain arrows step stations; alt-arrows are the
         // fine lane — one work-px per press (§3a). At now they do nothing,
         // so no prose gesture is stolen.
-        KeyBinding::new("alt-left", StripFineLeft, ctx),
-        KeyBinding::new("alt-right", StripFineRight, ctx),
-        KeyBinding::new("shift-up", SelectUp, ctx),
-        KeyBinding::new("shift-down", SelectDown, ctx),
-        KeyBinding::new("ctrl-shift-left", SelectWordLeft, ctx),
-        KeyBinding::new("ctrl-shift-right", SelectWordRight, ctx),
-        KeyBinding::new("ctrl-a", SelectAll, ctx),
-        KeyBinding::new("home", Home, ctx),
-        KeyBinding::new("end", End, ctx),
-        KeyBinding::new("shift-home", SelectToHome, ctx),
-        KeyBinding::new("shift-end", SelectToEnd, ctx),
-        KeyBinding::new("ctrl-home", DocStart, ctx),
-        KeyBinding::new("ctrl-end", DocEnd, ctx),
-        KeyBinding::new("ctrl-shift-home", SelectToDocStart, ctx),
-        KeyBinding::new("ctrl-shift-end", SelectToDocEnd, ctx),
-        KeyBinding::new("pageup", PageUp, ctx),
-        KeyBinding::new("pagedown", PageDown, ctx),
-        KeyBinding::new("shift-pageup", SelectPageUp, ctx),
-        KeyBinding::new("shift-pagedown", SelectPageDown, ctx),
-        KeyBinding::new("enter", Newline, ctx),
-        KeyBinding::new("shift-enter", Newline, ctx),
-        KeyBinding::new("ctrl-c", Copy, ctx),
-        KeyBinding::new("ctrl-x", Cut, ctx),
-        KeyBinding::new("ctrl-v", Paste, ctx),
+        key("alt-left", &StripFineLeft, ctx),
+        key("alt-right", &StripFineRight, ctx),
+        key("shift-up", &SelectUp, ctx),
+        key("shift-down", &SelectDown, ctx),
+        key("ctrl-shift-left", &SelectWordLeft, ctx),
+        key("ctrl-shift-right", &SelectWordRight, ctx),
+        key("ctrl-a", &SelectAll, ctx),
+        key("home", &Home, ctx),
+        key("end", &End, ctx),
+        key("shift-home", &SelectToHome, ctx),
+        key("shift-end", &SelectToEnd, ctx),
+        key("ctrl-home", &DocStart, ctx),
+        key("ctrl-end", &DocEnd, ctx),
+        key("ctrl-shift-home", &SelectToDocStart, ctx),
+        key("ctrl-shift-end", &SelectToDocEnd, ctx),
+        key("pageup", &PageUp, ctx),
+        key("pagedown", &PageDown, ctx),
+        key("shift-pageup", &SelectPageUp, ctx),
+        key("shift-pagedown", &SelectPageDown, ctx),
+        key("enter", &Newline, ctx),
+        key("shift-enter", &Newline, ctx),
+        key("ctrl-c", &Copy, ctx),
+        key("ctrl-x", &Cut, ctx),
+        key("ctrl-v", &Paste, ctx),
         // CUA legacy, still alive in every Linux toolkit.
-        KeyBinding::new("ctrl-insert", Copy, ctx),
-        KeyBinding::new("shift-delete", Cut, ctx),
-        KeyBinding::new("shift-insert", Paste, ctx),
+        key("ctrl-insert", &Copy, ctx),
+        key("shift-delete", &Cut, ctx),
+        key("shift-insert", &Paste, ctx),
         // Redo's CUA alias; the primary chord comes from the registry.
-        KeyBinding::new("ctrl-y", Redo, ctx),
+        key("ctrl-y", &Redo, ctx),
         // Silent legacy heading aliases (DESIGN §2-toolbar): ctrl-1..3 is
         // the promoted chord; these keep working but the UI never shows them.
-        KeyBinding::new("ctrl-alt-1", Heading1, ctx),
-        KeyBinding::new("ctrl-alt-2", Heading2, ctx),
-        KeyBinding::new("ctrl-alt-3", Heading3, ctx),
-        KeyBinding::new("escape", EscapeMode, ctx),
-        KeyBinding::new("escape", EscapeMode, Some("QuitGuard")),
+        key("ctrl-alt-1", &Heading1, ctx),
+        key("ctrl-alt-2", &Heading2, ctx),
+        key("ctrl-alt-3", &Heading3, ctx),
+        key("escape", &EscapeMode, ctx),
+        key("escape", &EscapeMode, Some("QuitGuard")),
         // GNOME's menu key opens the palette — it IS the menu.
-        KeyBinding::new("f10", TogglePalette, ctx),
-        KeyBinding::new("enter", FieldCommit, Some("NoteInput")),
-        KeyBinding::new("escape", FieldCancel, Some("NoteInput")),
-        KeyBinding::new("backspace", FieldBackspace, Some("NoteInput")),
-        KeyBinding::new("ctrl-backspace", FieldBackspaceWord, Some("NoteInput")),
-        KeyBinding::new("tab", FieldTab, Some("NoteInput")),
+        key("f10", &TogglePalette, ctx),
+        key("enter", &FieldCommit, Some("NoteInput")),
+        key("escape", &FieldCancel, Some("NoteInput")),
+        key("backspace", &FieldBackspace, Some("NoteInput")),
+        key("ctrl-backspace", &FieldBackspaceWord, Some("NoteInput")),
+        key("tab", &FieldTab, Some("NoteInput")),
         // DESIGN §0.6 law 1: the focused field owns the paste chord. The
         // deeper context outranks "Editor", so ctrl-v can no longer fall
         // through a field into the document behind it.
-        KeyBinding::new("ctrl-v", FieldPaste, Some("NoteInput")),
-        KeyBinding::new("shift-insert", FieldPaste, Some("NoteInput")),
+        key("ctrl-v", &FieldPaste, Some("NoteInput")),
+        key("shift-insert", &FieldPaste, Some("NoteInput")),
         // The multi-line note composer: Enter commits (the fast jot gesture),
         // shift/ctrl-enter add a line break, up/down walk caret rows. The base
         // chords match NoteInput; the extras are bound below via the helper.
-        KeyBinding::new("enter", FieldCommit, Some("NoteComposer")),
-        KeyBinding::new("escape", FieldCancel, Some("NoteComposer")),
-        KeyBinding::new("backspace", FieldBackspace, Some("NoteComposer")),
-        KeyBinding::new("ctrl-backspace", FieldBackspaceWord, Some("NoteComposer")),
-        KeyBinding::new("tab", FieldTab, Some("NoteComposer")),
-        KeyBinding::new("ctrl-v", FieldPaste, Some("NoteComposer")),
-        KeyBinding::new("shift-insert", FieldPaste, Some("NoteComposer")),
+        key("enter", &FieldCommit, Some("NoteComposer")),
+        key("escape", &FieldCancel, Some("NoteComposer")),
+        key("backspace", &FieldBackspace, Some("NoteComposer")),
+        key("ctrl-backspace", &FieldBackspaceWord, Some("NoteComposer")),
+        key("tab", &FieldTab, Some("NoteComposer")),
+        key("ctrl-v", &FieldPaste, Some("NoteComposer")),
+        key("shift-insert", &FieldPaste, Some("NoteComposer")),
         // The palette's query field: same editing actions, plus row motion.
-        KeyBinding::new("enter", FieldCommit, Some("PaletteInput")),
-        KeyBinding::new("escape", FieldCancel, Some("PaletteInput")),
-        KeyBinding::new("backspace", FieldBackspace, Some("PaletteInput")),
-        KeyBinding::new("ctrl-backspace", FieldBackspaceWord, Some("PaletteInput")),
-        KeyBinding::new("ctrl-v", FieldPaste, Some("PaletteInput")),
-        KeyBinding::new("shift-insert", FieldPaste, Some("PaletteInput")),
-        KeyBinding::new("up", PaletteUp, Some("PaletteInput")),
-        KeyBinding::new("down", PaletteDown, Some("PaletteInput")),
+        key("enter", &FieldCommit, Some("PaletteInput")),
+        key("escape", &FieldCancel, Some("PaletteInput")),
+        key("backspace", &FieldBackspace, Some("PaletteInput")),
+        key("ctrl-backspace", &FieldBackspaceWord, Some("PaletteInput")),
+        key("ctrl-v", &FieldPaste, Some("PaletteInput")),
+        key("shift-insert", &FieldPaste, Some("PaletteInput")),
+        key("up", &PaletteUp, Some("PaletteInput")),
+        key("down", &PaletteDown, Some("PaletteInput")),
         // Find mode: tab hops to the replace field, ctrl-h summons it. Both
         // bubble to the root's on_action handlers (the omnibox lives outside
         // the Editor key context, like the bottom strips it replaced).
-        KeyBinding::new("tab", FieldTab, Some("PaletteInput")),
-        KeyBinding::new("ctrl-h", Replace, Some("PaletteInput")),
+        key("tab", &FieldTab, Some("PaletteInput")),
+        key("ctrl-h", &Replace, Some("PaletteInput")),
         // The AI settings panel's fields (F4): tab cycles, enter commits
         // (test, or pick from the model list), up/down walk the list,
         // ctrl-enter saves, escape closes.
-        KeyBinding::new("enter", FieldCommit, Some("SettingsInput")),
-        KeyBinding::new("escape", FieldCancel, Some("SettingsInput")),
-        KeyBinding::new("backspace", FieldBackspace, Some("SettingsInput")),
-        KeyBinding::new("ctrl-backspace", FieldBackspaceWord, Some("SettingsInput")),
-        KeyBinding::new("ctrl-v", FieldPaste, Some("SettingsInput")),
-        KeyBinding::new("shift-insert", FieldPaste, Some("SettingsInput")),
-        KeyBinding::new("tab", FieldTab, Some("SettingsInput")),
-        KeyBinding::new("up", SettingsUp, Some("SettingsInput")),
-        KeyBinding::new("down", SettingsDown, Some("SettingsInput")),
-        KeyBinding::new("ctrl-enter", SaveAiSettings, Some("SettingsInput")),
-    ]);
+        key("enter", &FieldCommit, Some("SettingsInput")),
+        key("escape", &FieldCancel, Some("SettingsInput")),
+        key("backspace", &FieldBackspace, Some("SettingsInput")),
+        key("ctrl-backspace", &FieldBackspaceWord, Some("SettingsInput")),
+        key("ctrl-v", &FieldPaste, Some("SettingsInput")),
+        key("shift-insert", &FieldPaste, Some("SettingsInput")),
+        key("tab", &FieldTab, Some("SettingsInput")),
+        key("up", &SettingsUp, Some("SettingsInput")),
+        key("down", &SettingsDown, Some("SettingsInput")),
+        key("ctrl-enter", &SaveAiSettings, Some("SettingsInput")),
+    ].into_iter().flatten());
     // Universal text-field editing (Kirill's rule — universal gestures stay
     // universal): caret movement, selection, delete-forward, copy/cut, applied
     // to EVERY field at once. Palette/Settings keep up/down for list-nav, so
     // only the multi-line composer gets vertical caret rows + line breaks.
     for ctx in ["NoteInput", "NoteComposer", "PaletteInput", "SettingsInput"] {
-        cx.bind_keys(crate::text_field::field_editing_bindings(ctx));
+        all.extend(crate::text_field::field_editing_bindings(os, ctx));
     }
-    cx.bind_keys(crate::text_field::composer_only_bindings("NoteComposer"));
+    all.extend(crate::text_field::composer_only_bindings(os, "NoteComposer"));
 
     // The cold read's own key context (impl 05 §1; adjudications Scopes 1).
     // ColdRead OWNS the reader navigation set; everything else that is bound
@@ -296,24 +287,24 @@ pub fn bind_keys(cx: &mut App) {
     // never fall through to an App-context binding underneath (unbound =
     // silent swallow = banned). up/down are inert without a pulse.
     let cr = Some("ColdRead");
-    cx.bind_keys([
-        KeyBinding::new("escape", CrEscape, cr),
-        KeyBinding::new("right", CrNextPage, cr),
-        KeyBinding::new("left", CrPrevPage, cr),
-        KeyBinding::new("space", CrNextPage, cr),
-        KeyBinding::new("shift-space", CrPrevPage, cr),
-        KeyBinding::new("pagedown", CrNextPage, cr),
-        KeyBinding::new("pageup", CrPrevPage, cr),
-        KeyBinding::new("home", CrFirstPage, cr),
-        KeyBinding::new("end", CrLastPage, cr),
-        KeyBinding::new("ctrl-home", CrFirstPage, cr),
-        KeyBinding::new("ctrl-end", CrLastPage, cr),
-        KeyBinding::new("up", CrNoop, cr),
-        KeyBinding::new("down", CrNoop, cr),
+    all.extend([
+        key("escape", &CrEscape, cr),
+        key("right", &CrNextPage, cr),
+        key("left", &CrPrevPage, cr),
+        key("space", &CrNextPage, cr),
+        key("shift-space", &CrPrevPage, cr),
+        key("pagedown", &CrNextPage, cr),
+        key("pageup", &CrPrevPage, cr),
+        key("home", &CrFirstPage, cr),
+        key("end", &CrLastPage, cr),
+        key("ctrl-home", &CrFirstPage, cr),
+        key("ctrl-end", &CrLastPage, cr),
+        key("up", &CrNoop, cr),
+        key("down", &CrNoop, cr),
         // F5: copy is source-honest and alive — both CUA entrances.
-        KeyBinding::new("ctrl-c", CrCopy, cr),
-        KeyBinding::new("ctrl-insert", CrCopy, cr),
-    ]);
+        key("ctrl-c", &CrCopy, cr),
+        key("ctrl-insert", &CrCopy, cr),
+    ].into_iter().flatten());
     // F4 belt 1: registry-driven refusal. Every command chord binds to
     // `CrRefuse` in the ColdRead context UNLESS the ratified allow-list names
     // it (Scopes 1: f2 rename, ctrl-n, ctrl-o pierce; ctrl-shift-l is the
@@ -321,16 +312,16 @@ pub fn bind_keys(cx: &mut App) {
     // is bound outside the registry and stays live). A future command added
     // to the registry is guarded by default.
     const CR_PIERCE: &[&str] = &["Rename Document…", "New Document", "Open Document…", "Read it cold"];
-    cx.bind_keys(crate::commands::all().iter().filter_map(|cmd| {
+    all.extend(crate::commands::all().iter().filter_map(|cmd| {
         let keys = cmd.keys?;
         if CR_PIERCE.contains(&cmd.label) {
             return None;
         }
-        Some(KeyBinding::new(keys, CrRefuse, cr))
-    }));
+        Some(key(keys, &CrRefuse, cr))
+    }).flatten());
     // …and the raw Editor-context chords that aren't registry commands: every
     // one the ColdRead rows above don't own binds to the refusal too.
-    cx.bind_keys(
+    all.extend(
         [
             "backspace", "shift-backspace", "delete", "ctrl-backspace", "ctrl-delete",
             "ctrl-left", "ctrl-right", "ctrl-up", "ctrl-down", "ctrl-shift-up",
@@ -338,11 +329,36 @@ pub fn bind_keys(cx: &mut App) {
             "ctrl-shift-left", "ctrl-shift-right", "ctrl-a", "shift-home", "shift-end",
             "ctrl-shift-home", "ctrl-shift-end", "shift-pageup", "shift-pagedown", "enter",
             "shift-enter", "ctrl-x", "ctrl-v", "shift-delete", "shift-insert", "ctrl-y",
-            "ctrl-alt-1", "ctrl-alt-2", "ctrl-alt-3", "f10",
+            "ctrl-alt-1", "ctrl-alt-2", "ctrl-alt-3", "f10", "alt-left", "alt-right",
         ]
         .into_iter()
-        .map(|chord| KeyBinding::new(chord, CrRefuse, cr)),
+        .flat_map(|chord| key(chord, &CrRefuse, cr)),
     );
+    if os == Os::Mac {
+        all.extend(only_on_a_mac());
+    }
+    all
+}
+
+/// What a Mac's writer expects of any app, and Linux has no chord for.
+fn only_on_a_mac() -> Vec<KeyBinding> {
+    use crate::{HideOthers, HideStrop, Minimize, Quit, ToggleFullScreen};
+    let on = |chord: &str, action: Box<dyn gpui::Action>, ctx| keys::exactly(chord, action, ctx);
+    vec![
+        // One document, one window, one process: closing the one ends the
+        // other, by the same door and with the same last save.
+        on("cmd-w", Box::new(Quit), None),
+        on("cmd-m", Box::new(Minimize), None),
+        on("cmd-h", Box::new(HideStrop), None),
+        on("cmd-alt-h", Box::new(HideOthers), None),
+        on("ctrl-cmd-f", Box::new(ToggleFullScreen), None),
+        on("cmd-,", Box::new(OpenAiSettings), Some("App")),
+        on("cmd-,", Box::new(CrRefuse), Some("ColdRead")),
+        on("cmd-backspace", Box::new(DeleteToLineStart), Some("Editor")),
+        on("cmd-backspace", Box::new(CrRefuse), Some("ColdRead")),
+        on("ctrl-k", Box::new(DeleteToLineEnd), Some("Editor")),
+        on("ctrl-k", Box::new(CrRefuse), Some("ColdRead")),
+    ]
 }
 
 #[derive(Clone, Copy)]
@@ -1138,6 +1154,37 @@ impl Editor {
         }
         self.replace_text_in_range(None, "", window, cx);
         self.migrate_orphaned_writer_notes(window, cx);
+    }
+
+    /// cmd-backspace on a Mac. With nothing before the caret on its line,
+    /// what backspace would do.
+    fn delete_to_line_start(
+        &mut self,
+        _: &DeleteToLineStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cursor = self.cursor_offset();
+        let ((start, _), _) = self.visual_line_bounds(cursor);
+        if !self.read_only(cx) && self.image_sel.is_none() && self.selected_range.is_empty() && start < cursor {
+            self.select_to(start, cx);
+        }
+        self.backspace(&Backspace, window, cx);
+    }
+
+    /// ctrl-k on a Mac: to the end of the paragraph, or its break.
+    fn delete_to_line_end(
+        &mut self,
+        _: &DeleteToLineEnd,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cursor = self.cursor_offset();
+        let (_, end) = self.paragraph_bounds(cursor);
+        if !self.read_only(cx) && self.image_sel.is_none() && self.selected_range.is_empty() && end > cursor {
+            self.select_to(end, cx);
+        }
+        self.delete(&Delete, window, cx);
     }
 
     /// DESIGN §0.6 law 2: Esc dismisses exactly the TOPMOST layer, one per
@@ -1983,6 +2030,8 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::backspace))
                     .on_action(cx.listener(Self::delete))
                     .on_action(cx.listener(Self::delete_word_left))
+                    .on_action(cx.listener(Self::delete_to_line_start))
+                    .on_action(cx.listener(Self::delete_to_line_end))
                     .on_action(cx.listener(Self::delete_word_right))
                     .on_action(cx.listener(Self::left))
                     .on_action(cx.listener(Self::right))

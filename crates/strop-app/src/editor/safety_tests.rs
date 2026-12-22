@@ -889,3 +889,56 @@ fn a_file_that_was_not_made_is_news(cx: &mut gpui::TestAppContext) {
         assert!(dir.join("essay.md").is_file());
     });
 }
+
+/// On either system: a chord does one thing in one place, and in the
+/// reading room nothing that is bound anywhere is left without an answer.
+#[test]
+fn the_keymap_never_contradicts_itself() {
+    for os in [Os::Mac, Os::Other] {
+        let mut does: std::collections::HashMap<(String, String), String> = Default::default();
+        for binding in bindings(os) {
+            let place = binding.predicate().map_or(String::new(), |p| p.to_string());
+            let chord = binding.keystrokes()[0].inner().unparse();
+            let action = binding.action().name().to_owned();
+            let before = does.insert((chord.clone(), place.clone()), action.clone());
+            assert!(
+                before.as_ref().is_none_or(|b| *b == action),
+                "{os:?}: {chord} in {place}: {before:?} and {action}"
+            );
+        }
+        let pierce = ["RenameDocument", "NewDocument", "OpenFile", "ReadItCold"];
+        for ((chord, place), action) in &does {
+            if ["App", "Editor"].contains(&place.as_str())
+                && !pierce.iter().any(|p| action.ends_with(p))
+            {
+                assert!(
+                    does.contains_key(&(chord.clone(), "ColdRead".to_owned())),
+                    "{os:?}: {chord} ({action}) says nothing in the reading room"
+                );
+            }
+        }
+        // An app chord is not shadowed by one of the editor's.
+        for ((chord, place), action) in &does {
+            if place == "Editor" && let Some(app) = does.get(&(chord.clone(), "App".to_owned())) {
+                assert_eq!(app, action, "{os:?}: {chord}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn deleting_to_the_edge_of_a_line_and_past_it(cx: &mut gpui::TestAppContext) {
+    let dir = home("line-deletion");
+    let editor = stored(cx, &dir.join("essay.strop"));
+    in_window(cx, &editor, |editor, window, cx| {
+        editor.doc.edit_bytes(0..0, "one two\nthree four");
+        editor.move_to(13, cx); // before the space of the second line
+        editor.delete_to_line_end(&DeleteToLineEnd, window, cx);
+        assert_eq!(editor.doc.text(), "one two\nthree");
+        editor.move_to(3, cx);
+        editor.delete_to_line_end(&DeleteToLineEnd, window, cx);
+        assert_eq!(editor.doc.text(), "one\nthree");
+        editor.delete_to_line_end(&DeleteToLineEnd, window, cx);
+        assert_eq!(editor.doc.text(), "onethree");
+    });
+}

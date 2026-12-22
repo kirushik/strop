@@ -525,7 +525,7 @@ impl Editor {
             // (find's line number / heading's level indent).
             let (label, right, lead): (String, Option<String>, Option<String>) = match row {
                 OmniRow::Cmd(cmd) | OmniRow::Frequent(cmd) => {
-                    (cmd.label.to_owned(), cmd.keys.map(|k| k.to_owned()), None)
+                    (cmd.label.to_owned(), cmd.keys.map(|k| keys::label(k).to_string()), None)
                 }
                 OmniRow::Recent(p) => {
                     let mut stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_owned();

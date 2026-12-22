@@ -1343,7 +1343,7 @@ impl Editor {
                         .border_color(rgb(RULE_COLOR))
                         .rounded(px(4.))
                         .bg(rgb(BG_COLOR))
-                        .child(chord),
+                        .child(keys::label(chord)),
                 )
             })
             .on_mouse_down(

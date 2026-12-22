@@ -33,6 +33,14 @@ versions may still break things).
 - Exported pictures never replace a file already in the `.assets` folder, and
   renaming a document never replaces one that appears under the new name at
   that moment.
+- **macOS shortcuts are a Mac's.** ⌘ instead of ⌃, with ⌥ for words, ⌘ and
+  the arrows for lines and the document, the ⌃A/⌃E/⌃K layer, and ⌘W, ⌘M, ⌘H,
+  ⌘Q and ⌘, as in any other app. Where a plain swap would have run into the
+  system: find and replace is ⌥⌘F, a margin note ⌥⌘M, history ⌘Y, a footnote
+  ⇧⌘F, a quote ⇧⌘9, the formatting menu ⌘T. Menus, tooltips, the keyboard
+  map and the welcome guide show the shortcuts of the system they run on.
+- The welcome guide no longer describes an outline and an “End Session” that
+  are gone.
 - **Put back** gives a passage its space again when the gap it left was
   closed, instead of running two words together. A whole scrap comes home as
   a paragraph of its own.
