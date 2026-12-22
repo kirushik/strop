@@ -9,7 +9,7 @@
 use std::fs;
 use std::io::{self, BufRead, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use loro::{
     ExpandType, ExportMode, Frontiers, LoroDoc, LoroValue, StyleConfig, StyleConfigMap, TextDelta,
@@ -17,6 +17,7 @@ use loro::{
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::TextOp;
+use crate::disk::{DiskCopy, atomic_write, fsync_dir, sidecar_path, write_beside};
 use crate::document::{
     Annotations, BlockKind, BlockMap, Graveyard, History, InlineAttr, Provenance, SpanSet,
 };
@@ -385,7 +386,7 @@ thread_local! {
     };
 }
 
-fn backup_boundary(name: &'static str) -> io::Result<()> {
+pub(crate) fn backup_boundary(name: &'static str) -> io::Result<()> {
     #[cfg(test)]
     if BACKUP_FAULT.with(|fault| fault.get() == Some(name)) {
         return Err(io::Error::other(format!("injected failure after {name}")));
@@ -501,19 +502,6 @@ fn durable_backup(
     Ok(backup_path)
 }
 
-/// Directory fsync, the `atomic_write` convention: on Unix the directory
-/// entry must reach disk before a new file's existence is durable. Windows
-/// cannot open a directory as a file and NTFS exposes no equivalent — the
-/// file's own sync_all is the strongest guarantee available there, and a
-/// hard error here would block saving for every Windows user.
-fn fsync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
 /// Opportunistic oplog compaction, at open. A long-lived file accretes
 /// history the app no longer reads: with checkpoint states materialized
 /// (`Checkpoint::state`), NOTHING needs Loro time-travel — rewind, previews,
@@ -529,6 +517,7 @@ fn compact_on_open(
     doc: LoroDoc,
     original: &[u8],
     path: &Path,
+    disk: &mut DiskCopy,
     backup_destination: Option<&Path>,
 ) -> LoroDoc {
     if original.len() < COMPACT_MIN_BYTES
@@ -571,9 +560,7 @@ fn compact_on_open(
         }
         bak
     };
-    let tmp = sidecar_path(path, ".tmp");
-    if fs::write(&tmp, &shallow).is_err() || fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(&tmp);
+    if disk.write(path, &shallow).is_err() {
         return doc;
     }
     eprintln!(
@@ -787,6 +774,9 @@ fn style_config() -> StyleConfigMap {
 pub struct Store {
     doc: LoroDoc,
     path: PathBuf,
+    /// The version of the file we last saw, shared with every save in
+    /// flight: the worker checks and advances it as each one lands.
+    disk: Arc<Mutex<DiskCopy>>,
     /// Fingerprints of what the last save actually wrote (or what the file
     /// held at open). `save_with_state` used to rewrite the annotations,
     /// blocks and undo-history JSON — and unmark+remark every formatting
@@ -849,17 +839,30 @@ fn blocks_fingerprint(blocks: &BlockMap) -> u64 {
     fingerprint(&format!("{kinds}\u{1}{boundary}\u{1}{scrap_line}"))
 }
 
+/// A panicked save thread must not take the disk record down with it: every
+/// state `DiskCopy` can be left in is safe to check against.
+fn lock(disk: &Mutex<DiskCopy>) -> std::sync::MutexGuard<'_, DiskCopy> {
+    disk.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// An immutable Loro snapshot which is safe to move to a filesystem thread.
 /// `LoroDoc` itself remains confined to the UI thread; after export, the
 /// worker owns only bytes and a path.
 pub struct PreparedSave {
     path: PathBuf,
     bytes: Vec<u8>,
+    /// `Some` for the open document itself, whose file is only replaced
+    /// while it still holds what we last saw. `None` for a copy the writer
+    /// just named in a save dialog, which already asked about replacing.
+    disk: Option<Arc<Mutex<DiskCopy>>>,
 }
 
 impl PreparedSave {
     pub fn write(self) -> io::Result<()> {
-        atomic_write(&self.path, &self.bytes)
+        match &self.disk {
+            Some(disk) => lock(disk).write(&self.path, &self.bytes),
+            None => atomic_write(&self.path, &self.bytes),
+        }
     }
 }
 
@@ -994,55 +997,6 @@ impl Default for SaveWorker {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    backup_boundary("save")?;
-    let tmp = sidecar_path(path, ".tmp");
-    let mut file = fs::File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    atomic_replace(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        fsync_dir(dir)?;
-    }
-    Ok(())
-}
-
-fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
-#[cfg(not(windows))]
-fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
-    fs::rename(from, to)
-}
-
-#[cfg(windows)]
-fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: both buffers are live, NUL-terminated UTF-16 paths; the temp is
-    // in the destination directory and therefore on the same volume.
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 impl Store {
     /// Deterministic fixture seam. A release-corpus writer calls this before
     /// its first operation; production documents keep Loro's random peer id.
@@ -1071,7 +1025,13 @@ impl Store {
         // that's fine, the path is still just where saves will land.
         match fs::rename(&self.path, &new_path) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // Unborn — or born and then deleted under us, and then the words
+            // live only in this window until the next save writes them.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if lock(&self.disk).exists() {
+                    *self.saved_frontiers.borrow_mut() = Frontiers::default();
+                }
+            }
             // Escaping a portal mount crosses filesystems (FUSE → host);
             // rename can't, copy-then-remove can. If the remove fails,
             // keep both files — two copies beat zero.
@@ -1100,8 +1060,8 @@ impl Store {
         let path = path.into();
         let doc = LoroDoc::new();
         doc.config_text_style(style_config());
-        match fs::read(&path) {
-            Ok(bytes) => {
+        match DiskCopy::read(&path) {
+            Ok((mut disk, bytes)) => {
                 doc.import(&bytes).map_err(import_failure)?;
                 let source_schema = schema_version_of(&doc)?;
                 // The compatibility verdict comes FIRST, before anything can
@@ -1139,13 +1099,14 @@ impl Store {
                 // that re-exports SHALLOW and so can drop the unread.
                 let save_blocked = save_blocked.or(write_gate);
                 let doc = if save_blocked.is_none() {
-                    compact_on_open(doc, &bytes, &path, backup_destination)
+                    compact_on_open(doc, &bytes, &path, &mut disk, backup_destination)
                 } else {
                     doc
                 };
                 let store = Self {
                     doc,
                     path,
+                    disk: Arc::new(Mutex::new(disk)),
                     saved: Default::default(),
                     journal_saved: Default::default(),
                     saved_frontiers: Default::default(),
@@ -1283,6 +1244,7 @@ impl Store {
                 Self {
                     doc,
                     path,
+                    disk: Default::default(),
                     saved: Default::default(),
                     journal_saved: Default::default(),
                     // An empty doc over a missing file: the default (empty)
@@ -1894,6 +1856,7 @@ impl Store {
         Ok(PreparedSave {
             path: self.path.clone(),
             bytes,
+            disk: Some(self.disk.clone()),
         })
     }
 
@@ -1927,12 +1890,35 @@ impl Store {
     /// document. Export stays with the Loro owner; the immutable result may
     /// be written by a filesystem worker.
     pub fn prepare_copy_to(&self, path: &Path) -> io::Result<PreparedSave> {
-        if let Some(reason) = &self.save_blocked {
-            return Err(io::Error::other(reason.clone()));
+        // A blocked document still lets a copy out: the block protects the
+        // file it was opened from, and the copy is how the writer's new
+        // words survive it. It keeps the version gates it was read with —
+        // stamping ours on a newer Strop's file would lower them.
+        if self.save_blocked.is_none() {
+            stamp_schema_version(&self.doc)?;
         }
-        stamp_schema_version(&self.doc)?;
         let bytes = self.doc.export(ExportMode::Snapshot).map_err(io::Error::other)?;
-        Ok(PreparedSave { path: path.to_owned(), bytes })
+        // "Copying" onto the open document is an ordinary save of it.
+        let disk = (path == self.path).then(|| self.disk.clone());
+        Ok(PreparedSave { path: path.to_owned(), bytes, disk })
+    }
+
+    /// The writer chose this window over a file changed elsewhere: put the
+    /// other version in `dir` as "name (label)", and let the next save
+    /// replace it. Nothing is lost either way. `None` if the file is gone.
+    pub fn set_other_version_aside(
+        &self,
+        dir: &Path,
+        label: &str,
+    ) -> io::Result<Option<PathBuf>> {
+        lock(&self.disk).set_aside(&self.path, dir, label)
+    }
+
+    /// The writer chose the changed file over this window: put what THIS
+    /// window holds in `dir` as "name (label)", leaving the file alone.
+    pub fn save_version_beside(&self, dir: &Path, label: &str) -> io::Result<PathBuf> {
+        let copy = self.prepare_copy_to(dir)?;
+        write_beside(&self.path, dir, label, &copy.bytes)
     }
 }
 
@@ -1980,6 +1966,157 @@ mod tests {
         let _ = fs::remove_file(&new);
     }
 
+    /// A private directory with one saved document in it.
+    fn born(tag: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("strop-disk-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("essay.strop");
+        let (store, _) = Store::open(&path).unwrap();
+        store.seed(text);
+        store.save().unwrap();
+        path
+    }
+
+    fn type_at_start(store: &Store, text: &str) {
+        store.apply(&[TextOp { pos: 0, delete: 0, insert: text.into() }]);
+    }
+
+    fn text_on_disk(path: &Path) -> String {
+        Store::open(path).unwrap().1.unwrap().text
+    }
+
+    /// Syncthing, Dropbox, a second Strop: whoever wrote the file after we
+    /// last looked, their work outranks our autosave until the writer says
+    /// otherwise.
+    #[test]
+    fn a_save_refuses_to_bury_someone_elses_write() {
+        let path = born("theirs", "base");
+        let (ours, _) = Store::open(&path).unwrap();
+        let (theirs, _) = Store::open(&path).unwrap();
+        type_at_start(&theirs, "two hours of work ");
+        theirs.save().unwrap();
+
+        type_at_start(&ours, "x");
+        assert!(ours.save().is_err(), "the save must refuse");
+        assert_eq!(text_on_disk(&path), "two hours of work base");
+        assert!(ours.save().is_err(), "and keep refusing on retry");
+        assert_eq!(text_on_disk(&path), "two hours of work base");
+    }
+
+    /// Two windows born on the same not-yet-existing path.
+    #[test]
+    fn an_unborn_document_refuses_to_bury_a_file_that_appeared() {
+        let path = born("appeared", "whatever");
+        fs::remove_file(&path).unwrap();
+        let (ours, _) = Store::open(&path).unwrap();
+        let (theirs, _) = Store::open(&path).unwrap();
+        theirs.seed("their first draft");
+        theirs.save().unwrap();
+        ours.seed("x");
+        assert!(ours.save().is_err());
+        assert_eq!(text_on_disk(&path), "their first draft");
+    }
+
+    /// Either answer to the conflict keeps both versions.
+    #[test]
+    fn both_ways_out_of_a_conflict_keep_both_versions() {
+        let path = born("resolve", "base");
+        let dir = path.parent().unwrap();
+        let (ours, _) = Store::open(&path).unwrap();
+        let (theirs, _) = Store::open(&path).unwrap();
+        type_at_start(&theirs, "theirs ");
+        theirs.save().unwrap();
+        type_at_start(&ours, "ours ");
+        let refusal = ours.save().unwrap_err();
+        assert!(crate::disk::is_changed_on_disk(&refusal), "{refusal}");
+
+        let kept = ours.save_version_beside(dir, "this window").unwrap();
+        assert_eq!(kept.file_name().unwrap(), "essay (this window).strop");
+        assert_eq!(text_on_disk(&kept), "ours base");
+        assert_eq!(text_on_disk(&path), "theirs base");
+        let again = ours.save_version_beside(dir, "this window").unwrap();
+        assert_eq!(again.file_name().unwrap(), "essay (this window 2).strop");
+
+        let aside = ours.set_other_version_aside(dir, "other version").unwrap().unwrap();
+        ours.save().unwrap();
+        assert_eq!(text_on_disk(&aside), "theirs base");
+        assert_eq!(text_on_disk(&path), "ours base");
+    }
+
+    /// A backup tool that touches the file, or a sync client that rewrites
+    /// the very same bytes, has changed nothing worth stopping for.
+    #[test]
+    fn a_rewrite_of_the_same_bytes_is_not_a_conflict() {
+        let path = born("same", "base");
+        let (store, _) = Store::open(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, bytes).unwrap();
+        type_at_start(&store, "x");
+        store.save().unwrap();
+        assert_eq!(text_on_disk(&path), "xbase");
+    }
+
+    /// A vanished file buries nothing: the save simply puts it back.
+    #[test]
+    fn a_save_recreates_a_deleted_file() {
+        let path = born("deleted", "base");
+        let (store, _) = Store::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        type_at_start(&store, "x");
+        store.save().unwrap();
+        type_at_start(&store, "y");
+        store.save().unwrap();
+        assert_eq!(text_on_disk(&path), "yxbase");
+    }
+
+    #[test]
+    fn renaming_a_deleted_file_still_owes_the_disk_a_save() {
+        let path = born("rename-gone", "base");
+        let (mut store, loaded) = Store::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        store.rename_file(path.with_file_name("new.strop")).unwrap();
+        assert!(store.needs_save(&loaded.unwrap().journal));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_follows_the_symlink_and_keeps_the_mode() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let real = born("symlink", "base");
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = real.with_file_name("link.strop");
+        symlink("essay.strop", &link).unwrap();
+        let (store, _) = Store::open(&link).unwrap();
+        type_at_start(&store, "x");
+        store.save().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(text_on_disk(&real), "xbase");
+        assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// A file we may not rewrite is exactly the file whose rescue copy
+    /// matters most.
+    #[test]
+    fn a_blocked_save_still_lets_a_copy_out() {
+        let path = born("blocked", "unused");
+        let legacy = LoroDoc::new();
+        legacy.get_text(TEXT_CONTAINER).insert(0, "legacy").unwrap();
+        legacy.commit();
+        fs::write(&path, legacy.export(ExportMode::Snapshot).unwrap()).unwrap();
+        let not_a_dir = path.with_file_name("backups");
+        fs::write(&not_a_dir, b"in the way").unwrap();
+        let (store, _) =
+            Store::open_with_backup_destination(&path, Some(&not_a_dir)).unwrap();
+        type_at_start(&store, "new prose, ");
+        assert!(store.save().is_err());
+        let copy = path.with_file_name("recovery.strop");
+        store.save_copy_to(&copy).unwrap();
+        assert_eq!(text_on_disk(&copy), "new prose, legacy");
+    }
+
     #[test]
     fn sidecars_append_to_extensionless_dotted_names() {
         let path = Path::new("my-notes v0.2");
@@ -2018,10 +2155,12 @@ mod tests {
         let first = worker.request(PreparedSave {
             path: path.clone(),
             bytes: b"older".to_vec(),
+            disk: None,
         });
         let latest = worker.request(PreparedSave {
             path: path.clone(),
             bytes: b"newer".to_vec(),
+            disk: None,
         });
         assert!(first < latest);
         worker.wait_for(latest).result.unwrap();
@@ -2054,6 +2193,7 @@ mod tests {
         worker.request(PreparedSave {
             path: path.clone(),
             bytes: b"landed".to_vec(),
+            disk: None,
         });
         worker_started.recv().expect("the worker reached its notify hook");
 
@@ -2097,10 +2237,12 @@ mod tests {
         let bad_generation = worker.request(PreparedSave {
             path: blocker.join("document.strop"),
             bytes: b"cannot land".to_vec(),
+            disk: None,
         });
         let good_generation = worker.request(PreparedSave {
             path: good.clone(),
             bytes: b"survived".to_vec(),
+            disk: None,
         });
         let bad = worker.completions.recv().unwrap();
         assert_eq!(bad.generation, bad_generation);
@@ -3706,6 +3848,7 @@ manuscript opens here");
         let generation = worker.request(PreparedSave {
             path: path.clone(),
             bytes: b"woken".to_vec(),
+            disk: None,
         });
         worker.wait_for(generation).result.unwrap();
         // The completion send happens-before the notify on the worker
