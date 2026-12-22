@@ -78,8 +78,17 @@ pub fn documents_dir() -> PathBuf {
 /// Ephemeral rendezvous directory for the single-instance socket. Lin
 /// `$XDG_RUNTIME_DIR/strop` (tmpfs, cleared on logout); macOS and Windows have
 /// no runtime dir, so the OS temp dir stands in. On Windows the path is only a
-/// source for the named-pipe name — nothing is written there.
+/// source for the named-pipe name and the lock file beside it.
+///
+/// Every Flatpak instance gets a runtime dir of its own, so two windows of
+/// one document would never meet there. `app/$FLATPAK_ID` is the one folder
+/// under it that Flatpak shares between instances of the same app.
 pub fn runtime_dir() -> PathBuf {
+    if let (Some(base), Some(id)) =
+        (std::env::var_os("XDG_RUNTIME_DIR"), std::env::var_os("FLATPAK_ID"))
+    {
+        return PathBuf::from(base).join("app").join(id);
+    }
     project()
         .and_then(|p| p.runtime_dir().map(Path::to_path_buf))
         .unwrap_or_else(std::env::temp_dir)
