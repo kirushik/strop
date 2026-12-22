@@ -185,6 +185,24 @@ fn a_footnote_definition_stays_with_the_piece(cx: &mut gpui::TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn replace_all_means_all_and_undoes_as_one(cx: &mut gpui::TestAppContext) {
+    let text = "cat and ".repeat(1200);
+    let editor = editor(cx, &text);
+    cx.update_entity(&editor, |editor, cx| {
+        let bold = editor.doc.rope().byte_to_char(0)..3;
+        editor.doc.toggle_format(bold, InlineAttr::Strong);
+        editor.palette_query = "cat".into();
+        editor.replace_input = Some(cx.new(|cx| TextField::single(cx, "horse".to_owned())));
+        editor.replace_all(cx);
+        assert_eq!(editor.doc.text(), "horse and ".repeat(1200));
+        assert_eq!(editor.replace_result.as_deref(), Some("Replaced 1200 in the piece"));
+        assert_eq!(editor.doc.spans().spans()[0].range, 0..5, "a bold word stays bold");
+        editor.doc.undo();
+        assert_eq!(editor.doc.text(), text);
+    });
+}
+
 // ---- Hard line breaks -------------------------------------------------------
 
 /// Markdown's two trailing spaces import as U+2028: three bytes, not one.

@@ -7466,7 +7466,7 @@ impl Editor {
         }
         let ix = self.palette_selected % matches.len();
         let target = matches[ix].clone();
-        self.doc.edit_bytes(target.clone(), &replacement);
+        self.doc.replace_each(std::slice::from_ref(&target), &replacement);
         let cursor = target.start + replacement.len();
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
@@ -7483,11 +7483,7 @@ impl Editor {
         cx.notify();
     }
 
-    /// Replace every match in one undoable step (reverse order keeps
-    /// earlier offsets valid; the buffer coalesces nothing here — each
-    /// edit is its own transaction, so group manually via restore… no:
-    /// edits run back-to-front so a single undo per edit would be tedious —
-    /// instead snapshot once by funnelling through one transaction).
+    /// Replace every match in the piece, in one undoable step.
     fn replace_all(&mut self, cx: &mut Context<Self>) {
         if self.read_only(cx) {
             return;
@@ -7500,7 +7496,8 @@ impl Editor {
         };
         let query = query.to_owned();
         let replacement = rep.read(cx).content.clone();
-        let matches = self.find_matches(&query);
+        // Every match there is: the display's cap is not the document's.
+        let matches = self.find_matches_up_to(&query, usize::MAX);
         if matches.is_empty() {
             return;
         }
@@ -7513,12 +7510,10 @@ impl Editor {
             let r = self.doc.manuscript_char_range();
             (self.doc.char_to_byte(r.start), self.doc.char_to_byte(r.end))
         };
-        let (sweep, untouched): (Vec<&Range<usize>>, Vec<&Range<usize>>) = matches
-            .iter()
+        let (sweep, untouched): (Vec<Range<usize>>, Vec<Range<usize>>) = matches
+            .into_iter()
             .partition(|m| m.start >= mstart && m.start < mend);
-        for m in sweep.iter().rev() {
-            self.doc.edit_bytes((*m).clone(), &replacement);
-        }
+        self.doc.replace_each(&sweep, &replacement);
         let count = sweep.len();
         let skipped = untouched.len();
         self.selected_range = 0..0;
@@ -7538,7 +7533,13 @@ impl Editor {
         cx.notify();
     }
 
+    /// The matches worth showing: a counter past 500 says "500+", and the
+    /// page has no use for more.
     fn find_matches(&self, query: &str) -> Vec<Range<usize>> {
+        self.find_matches_up_to(query, 500)
+    }
+
+    fn find_matches_up_to(&self, query: &str, limit: usize) -> Vec<Range<usize>> {
         if query.is_empty() {
             return Vec::new();
         }
@@ -7567,7 +7568,7 @@ impl Editor {
                     .unwrap_or(text.len());
                 out.push(start..end);
                 i += needle.len();
-                if out.len() >= 500 {
+                if out.len() >= limit {
                     break;
                 }
             } else {

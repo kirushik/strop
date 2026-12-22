@@ -670,34 +670,42 @@ impl BlockMap {
     }
 
     /// `on_edit`, with the splits read off the rope's own line count before
-    /// and after (`lines.start..lines.end`) rather than off the text that
-    /// came in: a CR and an LF are one break when an edit brings them
-    /// together and two when it parts them, and the inserted words show
-    /// neither. `only_deletes`: the edit put nothing in.
-    pub fn follow(
-        &mut self,
-        mut block: usize,
-        mut merged: usize,
-        lines: Range<usize>,
-        only_deletes: bool,
-    ) {
-        let mut after = lines.end + merged;
-        if after < lines.start {
+    /// and after rather than off the text that came in: a CR and an LF are
+    /// one break when an edit brings them together and two when it parts
+    /// them, and the inserted words show neither.
+    pub fn follow(&mut self, cut: LineCut, lines_after: usize, only_deletes: bool) {
+        let LineCut { mut block, mut merged, lines_before, whole_lines } = cut;
+        if merged == 0 && lines_after == lines_before {
+            return;
+        }
+        let mut after = lines_after + merged;
+        if after < lines_before {
             // The edit closed a break it did not itself delete (a CR met its
             // LF): the line it stood on joins the one above.
             block = block.saturating_sub(1);
             merged += 1;
             after += 1;
         }
-        let mut splits = after.saturating_sub(lines.start);
+        let mut splits = after.saturating_sub(lines_before);
+        let mut survivor = None;
         if only_deletes {
             // Half a CRLF deleted: the break still stands, and so does the
             // kind of the line under it.
             let standing = splits.min(merged);
             merged -= standing;
             splits -= standing;
+            // Whole lines gone are not a merge. Nothing of the first is left
+            // for its kind to dress, and the line that moves up keeps its
+            // own. Furniture has doors of its own (§5) and is left to them:
+            // an empty caption's line reads as "whole" to any cut beside it.
+            if whole_lines && merged > 0 && standing == 0 && !self.kind(block).is_furniture() {
+                survivor = Some(self.kind(block + merged).clone());
+            }
         }
         self.on_edit(block, merged, splits);
+        if let Some(kind) = survivor {
+            self.set_kind(block, kind);
+        }
     }
 
     /// Shift the out-of-band boundary (either era's) across the block splice
@@ -743,6 +751,32 @@ impl BlockMap {
                 n if n >= 1 && n + 1 < self.kinds.len() => Some(n),
                 _ => None,
             };
+        }
+    }
+}
+
+/// What an edit is about to do to the lines, read off the rope before it.
+#[derive(Debug, Clone, Copy)]
+pub struct LineCut {
+    /// The line the edit starts on.
+    block: usize,
+    /// How many breaks it deletes.
+    merged: usize,
+    lines_before: usize,
+    /// It runs from the start of one line to the start of another.
+    whole_lines: bool,
+}
+
+impl LineCut {
+    pub fn before(rope: &ropey::Rope, chars: Range<usize>) -> Self {
+        let block = rope.char_to_line(chars.start);
+        let last = rope.char_to_line(chars.end);
+        Self {
+            block,
+            merged: last - block,
+            lines_before: rope.len_lines(),
+            whole_lines: chars.start == rope.line_to_char(block)
+                && chars.end == rope.line_to_char(last),
         }
     }
 }
@@ -1996,8 +2030,9 @@ impl Document {
         if byte_range.is_empty() && text.is_empty() {
             return;
         }
-        let (block, merged) = self.pre_edit_info(&byte_range);
-        let lines_before = self.buffer.rope().len_lines();
+        let rope = self.buffer.rope();
+        let chars = rope.byte_to_char(byte_range.start)..rope.byte_to_char(byte_range.end);
+        let cut = LineCut::before(rope, chars);
         self.revision += 1;
         let opened = match step {
             Step::New => self.buffer.edit_bytes(byte_range, text),
@@ -2013,9 +2048,11 @@ impl Document {
             self.undo_states.push(self.snapshot());
             self.redo_states.clear();
         }
-        let lines = lines_before..self.buffer.rope().len_lines();
-        if merged != 0 || lines.start != lines.end {
-            self.blocks.follow(block, merged, lines, text.is_empty());
+        let lines_after = self.buffer.rope().len_lines();
+        if cut.merged != 0 || cut.lines_before != lines_after {
+            // Asked first: `blocks` is shared with the undo stack until the
+            // moment it really changes.
+            self.blocks.follow(cut, lines_after, text.is_empty());
         }
         self.absorb_buffer_ops(hand);
     }
@@ -3492,12 +3529,14 @@ impl Document {
     /// restamped to the first surviving block's kind, captured before the
     /// drain. A fully refused range (separators only) mutates nothing and
     /// leaves no undo step behind.
-    fn edit_bytes_clamped(&mut self, byte_range: &Range<usize>, text: &str, hand: Hand) {
+    fn edit_bytes_clamped(&mut self, byte_range: &Range<usize>, text: &str, step: Step, hand: Hand) {
         let plan = clamp_plan(self.buffer.rope(), &self.blocks, byte_range);
         if plan.cuts.is_empty() && text.is_empty() {
             return;
         }
-        self.begin();
+        if step != Step::Current {
+            self.begin();
+        }
         for cut in plan.cuts.iter().rev() {
             let (block, merged) = self.pre_edit_info(cut);
             let restamp = (merged > 0
@@ -3524,9 +3563,34 @@ impl Document {
         let (block, merged) = self.pre_edit_info(&byte_range);
         if self.crosses_furniture_wall(block, merged) {
             // A wall IS a run boundary: the clamped edit never coalesces.
-            self.edit_bytes_clamped(&byte_range, text, hand);
+            self.edit_bytes_clamped(&byte_range, text, step, hand);
         } else {
             self.splice(byte_range, text, step, hand);
+        }
+    }
+
+    /// Put `text` in place of each range (ascending, apart), as one step. The
+    /// words replaced hand their formatting on, as they would to a writer
+    /// retyping them inside the run.
+    pub fn replace_each(&mut self, byte_ranges: &[Range<usize>], text: &str) {
+        if byte_ranges.is_empty() {
+            return;
+        }
+        self.begin();
+        for range in byte_ranges.iter().rev() {
+            let rope = self.buffer.rope();
+            let (s, e) = (rope.byte_to_char(range.start), rope.byte_to_char(range.end));
+            let worn: Vec<InlineAttr> = self
+                .spans
+                .spans()
+                .iter()
+                .filter(|span| s < e && span.range.start <= s && e <= span.range.end)
+                .map(|span| span.attr.clone())
+                .collect();
+            self.edit(range.clone(), text, Step::Current, Hand::Machine);
+            for attr in worn {
+                self.spans.add(s..s + text.chars().count(), attr);
+            }
         }
     }
 
@@ -4815,6 +4879,47 @@ mod tests {
     }
 
     // ---- asides: the boundary index, the graveyard, the manuscript slice ----
+
+    /// A deleted paragraph leaves nothing behind, its style included. Only a
+    /// real merge, with words of the first block still standing, keeps the
+    /// first block's kind.
+    #[test]
+    fn a_deleted_paragraph_takes_its_style_along() {
+        let text = "A Heading\nplain\n- item\nlast";
+        let kinds = vec![
+            BlockKind::Heading(1),
+            BlockKind::Paragraph,
+            BlockKind::Blockquote,
+            BlockKind::Paragraph,
+        ];
+        let doc = || Document::new(text, SpanSet::default(), BlockMap::from_kinds(kinds.clone()));
+        let mut one = doc();
+        one.edit_bytes(0..10, "");
+        assert_eq!(one.blocks().kinds(), &kinds[1..]);
+        one.undo();
+        assert_eq!(one.blocks().kinds(), &kinds[..]);
+        let mut two = doc();
+        two.edit_bytes(0..16, "");
+        assert_eq!(two.blocks().kinds(), &kinds[2..]);
+        let mut merged = doc();
+        merged.edit_bytes(1..10, "");
+        assert_eq!(merged.blocks().kind(0), &BlockKind::Heading(1), "\"A\" is still standing");
+        // The past must agree when it is replayed.
+        let mut past = crate::journal::ReplayDoc::new(
+            text, SpanSet::default(), BlockMap::from_kinds(kinds.clone()), 0);
+        two.journal_mut().settle();
+        past.advance(two.journal(), i64::MAX);
+        assert_eq!(past.blocks.kinds(), two.blocks().kinds());
+    }
+
+    #[test]
+    fn exiling_the_words_above_a_picture_leaves_the_picture() {
+        let picture = vec![BlockKind::Paragraph, img("asset:a"), BlockKind::Paragraph];
+        let mut doc =
+            Document::new("words\n\nlast", SpanSet::default(), BlockMap::from_kinds(picture.clone()));
+        doc.exile_to_graveyard(0..5, String::new(), 1, false);
+        assert_eq!(doc.blocks().kinds(), &picture[1..], "the picture below is not its to take");
+    }
 
     /// CR and LF are one break when they touch and two when they do not, so
     /// an edit BETWEEN them, or one that brings them together, changes the

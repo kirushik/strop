@@ -33,6 +33,12 @@ versions may still break things).
   into the file whole on every autosave: a few hours on a short essay could
   make megabytes. It now waits in Strop's own state folder, so undo after a
   reopen works as before on this computer, and does not travel with the file.
+- **Replace All** replaces every match, not the first 500, and one undo takes
+  it all back. A bold word stays bold when it is replaced.
+- Deleting a whole heading, quote or list item no longer turns the paragraph
+  below into one.
+- Sending the words just above an uncaptioned picture to the graveyard no
+  longer deletes the picture with them.
 - Moving the caret across a hard line break from imported Markdown no longer
   crashes, nor does setting that line aside.
 - A copy can be saved even when the document itself cannot be.
