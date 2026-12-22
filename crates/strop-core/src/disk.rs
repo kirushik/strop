@@ -216,7 +216,10 @@ fn write_then(
     let target = follow_link(path);
     let tmp = sidecar_path(&target, ".tmp");
     let mut options = fs::File::options();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
+    // Left by a crash, or a link someone put there. Out of the way, never
+    // written through.
+    let _ = fs::remove_file(&tmp);
     #[cfg(unix)]
     let standing = fs::metadata(&target).ok().map(|meta| meta.permissions());
     #[cfg(unix)]
@@ -231,15 +234,14 @@ fn write_then(
         // Best effort: some mounts (FAT, FUSE) have no modes to keep.
         let _ = file.set_permissions(standing);
     }
-    file.write_all(bytes)?;
-    sync_file(&file)?;
+    let written = file.write_all(bytes).and_then(|()| sync_file(&file));
     let made = file.metadata().ok().as_ref().and_then(Stamp::of);
     drop(file);
-    if let Err(e) = ready() {
+    // On a full disk, half a copy left behind would only make things worse.
+    if let Err(e) = written.and_then(|()| ready()).and_then(|()| atomic_replace(&tmp, &target)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    atomic_replace(&tmp, &target)?;
     if let Some(dir) = target.parent() {
         fsync_dir(dir)?;
     }
@@ -384,7 +386,9 @@ mod tests {
     }
 
     /// Another writer lands right behind our rename. The next save must
-    /// not take that file for its own.
+    /// not take that file for its own. (Windows refuses the other rename
+    /// while ours is under way, so the race cannot be staged there.)
+    #[cfg(unix)]
     #[test]
     fn a_file_replaced_right_after_our_save_is_not_ours() {
         let dir = dir("behind");
@@ -408,6 +412,19 @@ mod tests {
             refused += usize::from(disk.write(&path, b"ours again").is_err());
         }
         assert_eq!(refused, 200, "saves that buried the other file: {}", 200 - refused);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_where_the_temp_file_goes_is_not_written_through() {
+        let dir = dir("tmp-link");
+        let other = dir.join("other.txt");
+        fs::write(&other, "someone's").unwrap();
+        let path = dir.join("a.strop");
+        std::os::unix::fs::symlink(&other, dir.join("a.strop.tmp")).unwrap();
+        atomic_write(&path, b"ours").unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"someone's");
+        assert_eq!(fs::read(&path).unwrap(), b"ours");
     }
 
     #[cfg(unix)]

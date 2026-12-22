@@ -194,8 +194,8 @@ impl Editor {
                 editor.history_backfill_running = false;
                 {
                     let Some(store) = &editor.store else { return };
-                    for (ix, state) in states {
-                        store.set_checkpoint_state(ix, state);
+                    for (checkpoint, state) in states {
+                        store.set_checkpoint_state(&checkpoint, state);
                     }
                 }
                 editor.mark_dirty();

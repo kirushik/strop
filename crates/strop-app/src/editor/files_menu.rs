@@ -110,6 +110,32 @@ impl Editor {
         .detach();
     }
 
+    pub(super) fn save_copy_to(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        // What was typed while the dialog was up goes too, words and marks.
+        self.save_now()?;
+        let Some(store) = &self.store else { return Ok(()) };
+        // An import nobody has touched is not in the store yet, and a copy
+        // of it is no reason to put the original on disk.
+        let Some(birth) = &self.saving.pending_birth else {
+            return store.save_copy_to(path);
+        };
+        let (unborn, None) = Store::open(store.path())? else {
+            return Err(std::io::Error::other("a file has appeared under this document's name"));
+        };
+        unborn.seed(&birth.0);
+        unborn.seal_session_with("Started", false, birth.clone());
+        drop(unborn.prepare_save_with_state(
+            self.doc.spans(),
+            self.doc.blocks(),
+            &self.doc.export_history(0),
+            self.doc.notes(),
+            self.doc.journal(),
+            self.doc.graveyard(),
+            self.doc.provenance(),
+        )?);
+        unborn.save_copy_to(path)
+    }
+
     /// Save a copy: .md exports markdown, anything else a full .strop
     /// snapshot (history included). The open document keeps its own path —
     /// continuous save never re-targets.
@@ -143,9 +169,7 @@ impl Editor {
                     }
                 } else {
                     this.update(cx, |editor: &mut Editor, _| {
-                        if let Some(store) = &editor.store
-                            && let Err(e) = store.save_copy_to(&path)
-                        {
+                        if let Err(e) = editor.save_copy_to(&path) {
                             eprintln!("strop: save copy: {e}");
                         }
                     })

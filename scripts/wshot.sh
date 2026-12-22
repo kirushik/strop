@@ -56,12 +56,12 @@ if [ -z "$WD" ]; then
 fi
 if [ -n "$DOC" ]; then
   env -u DISPLAY XDG_RUNTIME_DIR="$RUNDIR" WAYLAND_DISPLAY="$WD" \
-    XDG_STATE_HOME="$RUNDIR/state" \
+    XDG_STATE_HOME="$RUNDIR/state" XDG_DATA_HOME="$RUNDIR/data" \
     STROP_SMOKE="${KEYS:-ctrl-home}" STROP_SMOKE_HOLD=1 $EXTRA_ENV \
     "$BIN" "$DOC" 2>"$LOG" &
 else
   env -u DISPLAY XDG_RUNTIME_DIR="$RUNDIR" WAYLAND_DISPLAY="$WD" \
-    XDG_STATE_HOME="$RUNDIR/state" \
+    XDG_STATE_HOME="$RUNDIR/state" XDG_DATA_HOME="$RUNDIR/data" \
     STROP_SMOKE="${KEYS:-ctrl-home}" STROP_SMOKE_HOLD=1 $EXTRA_ENV \
     "$BIN" 2>"$LOG" &
 fi

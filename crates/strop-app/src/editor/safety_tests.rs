@@ -662,3 +662,121 @@ fn a_composition_replaces_its_own_part_not_the_first_page(cx: &mut gpui::TestApp
         assert_eq!(editor.doc.text(), "первая page: 日ん");
     });
 }
+
+/// An undone heading has no words to report, and is a change all the same.
+#[gpui::test]
+fn an_undone_format_is_saved(cx: &mut gpui::TestAppContext) {
+    let path = home("undo-format").join("essay.strop");
+    let (first, _) = Store::open(&path).unwrap();
+    first.seed("title");
+    first.save().unwrap();
+    let editor = stored(cx, &path);
+    in_window(cx, &editor, |editor, window, cx| {
+        editor.doc.set_block_kind(0, BlockKind::Heading(1));
+        editor.mark_dirty();
+        editor.flush_saves().unwrap();
+        for (kind, redo) in [(BlockKind::Paragraph, false), (BlockKind::Heading(1), true)] {
+            match redo {
+                true => editor.redo(&Redo, window, cx),
+                false => editor.undo(&Undo, window, cx),
+            }
+            assert!(!editor.quit_close_clean());
+            editor.flush_saves().unwrap();
+            let (_, loaded) = Store::open(&path).unwrap();
+            assert_eq!(*loaded.unwrap().blocks.kind(0), kind);
+        }
+    });
+}
+
+/// The caret stands past the end of the live text, in a longer past.
+#[gpui::test]
+fn a_longer_past_never_reaches_into_the_present(cx: &mut gpui::TestAppContext) {
+    let editor = editor(cx, "short");
+    in_window(cx, &editor, |editor, window, cx| {
+        park(editor, "a past much longer than the présent");
+        editor.selected_range = 30..34;
+        editor.newline(&Newline, window, cx);
+        assert_eq!(editor.doc.text(), "short");
+        editor.publish_primary(cx);
+        editor.extend_cursor(20, false, cx);
+    });
+}
+
+#[gpui::test]
+fn closing_from_a_longer_past_still_merges(cx: &mut gpui::TestAppContext) {
+    let (path, editor) = conflicted(cx, "merge-past");
+    cx.update_entity(&editor, |editor, cx| {
+        editor.doc.edit_bytes(4..4, " ours");
+        park(editor, "a past much longer than the present");
+        editor.strip.saved_sel = Some(4..9);
+        editor.selected_range = 30..34;
+        editor.saving.quit_guard = QuitGuard::Saving;
+        editor.settle_quit(cx);
+        for _ in 0..3 {
+            wait_out_the_save(editor);
+            editor.finish_quit_if_ready(cx);
+        }
+        let live = editor.strip.saved_sel.clone().unwrap();
+        assert_eq!(editor.doc.slice_bytes(live), " ours");
+    });
+    assert_eq!(text_at(&path), "theirs base ours");
+}
+
+/// A Markdown file opened and copied before the first keystroke.
+#[gpui::test]
+fn a_copy_of_an_untouched_import_has_the_words(cx: &mut gpui::TestAppContext) {
+    let dir = home("unborn-copy");
+    let path = dir.join("essay.strop");
+    let editor = stored(cx, &path);
+    cx.update_entity(&editor, |editor, _| {
+        let mut blocks = BlockMap::new(1);
+        blocks.set_kind(0, BlockKind::Heading(2));
+        editor.doc = Document::new("imported", SpanSet::default(), blocks.clone());
+        editor.saving.pending_birth = Some(("imported".into(), SpanSet::default(), blocks));
+        editor.save_copy_to(&dir.join("copy.strop")).unwrap();
+        assert!(editor.saving.pending_birth.is_some());
+    });
+    assert!(!path.exists(), "a copy brings the original into being");
+    let (_, loaded) = Store::open(dir.join("copy.strop")).unwrap();
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.text, "imported");
+    assert_eq!(*loaded.blocks.kind(0), BlockKind::Heading(2));
+}
+
+#[gpui::test]
+fn a_hash_in_a_caption_keeps_the_picture(cx: &mut gpui::TestAppContext) {
+    let picture = BlockKind::Image { src: "asset:pic".into(), alt: String::new() };
+    let mut blocks = BlockMap::new(1);
+    blocks.set_kind(0, picture.clone());
+    let editor = cx.new(|cx| Editor::new(cx, "1 in the series", SpanSet::default(), blocks));
+    in_window(cx, &editor, |editor, window, cx| {
+        editor.selected_range = 0..0;
+        editor.replace_text_in_range(None, "#", window, cx);
+        editor.replace_text_in_range(None, " ", window, cx);
+        assert_eq!(*editor.doc.blocks().kind(0), picture);
+        assert_eq!(editor.doc.text(), "# 1 in the series");
+    });
+}
+
+/// Text with a Windows line break in it, copied and pasted inside Strop.
+#[test]
+fn copied_offsets_fit_the_copied_words() {
+    let words = "A\r\né\nZ";
+    let envelope = RichClipboardEnvelope {
+        v: RICH_CLIPBOARD_VERSION,
+        text_len: words.len(),
+        rich: RichPaste {
+            spans: Vec::new(),
+            blocks: vec![ClipboardBlock { range: 3..6, kind: BlockKind::Heading(1), complete: true }],
+            starts_at_boundary: true,
+            ends_at_boundary: true,
+        },
+        image_asset_ids: Vec::new(),
+    };
+    let metadata = serde_json::to_string(&envelope).unwrap();
+    let item = ClipboardItem::new_string_with_metadata(words.into(), metadata);
+    let (text, rich) = clipboard_text_and_rich(&item, false).unwrap();
+    let mut doc = Document::new("", SpanSet::default(), BlockMap::new(1));
+    doc.paste_rich(0..0, &text, &rich.unwrap());
+    assert_eq!(*doc.blocks().kind(1), BlockKind::Heading(1));
+}

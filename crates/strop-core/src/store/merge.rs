@@ -90,13 +90,18 @@ struct Side {
 }
 
 impl Side {
-    fn of_file(doc: &LoroDoc) -> Self {
-        fn list<T: Default + serde::de::DeserializeOwned>(doc: &LoroDoc, map: &str) -> T {
+    /// `Err` when a list does not read. Taken for an empty one, it would say
+    /// that its side had deleted everything.
+    fn of_file(doc: &LoroDoc) -> Result<Self, String> {
+        fn list<T>(doc: &LoroDoc, map: &str) -> Result<T, String>
+        where
+            T: Default + serde::de::DeserializeOwned,
+        {
             match doc.get_map(map).get("list").map(|v| v.into_value()) {
                 Some(Ok(LoroValue::String(json))) => {
-                    serde_json::from_str(&json).unwrap_or_default()
+                    serde_json::from_str(&json).map_err(|e| format!("the {map} cannot be read: {e}"))
                 }
-                _ => T::default(),
+                _ => Ok(T::default()),
             }
         }
         let (text, spans, blocks) = read_state_of(doc);
@@ -105,16 +110,16 @@ impl Side {
             rope: Rope::from_str(&text),
             spans,
             blocks,
-            notes: list(doc, ANNOTATIONS_CONTAINER),
-            graveyard: list(doc, GRAVEYARD_CONTAINER),
-            provenance: list(doc, PROVENANCE_CONTAINER),
+            notes: list(doc, ANNOTATIONS_CONTAINER)?,
+            graveyard: list(doc, GRAVEYARD_CONTAINER)?,
+            provenance: list(doc, PROVENANCE_CONTAINER)?,
             journal: journal_of(doc),
             checkpoints: checkpoints_of(doc),
         };
         side.notes.normalize(len);
         side.graveyard.normalize(len);
         side.provenance.normalize(len);
-        side
+        Ok(side)
     }
 
     fn of_window(document: &Document, doc: &LoroDoc) -> Self {
@@ -361,6 +366,7 @@ fn merge_blocks(
 ) -> Result<(BlockMap, bool), String> {
     let mut contested = false;
     let sides = [(ours, from_ours), (theirs, from_theirs), (base, from_base)];
+    let piled = ours.1.scrap_line().is_some() || theirs.1.scrap_line().is_some();
     let mut kinds = Vec::with_capacity(after.len_lines());
     let mut regions = Vec::with_capacity(after.len_lines());
     for (ix, line) in after.lines().enumerate() {
@@ -397,6 +403,24 @@ fn merge_blocks(
             (Some(one), None) | (None, Some(one)) => one,
             (None, None) => return Err("a line of unknown origin".into()),
         };
+        // Words that were private wherever they were written stay private,
+        // whatever the rest of their line says.
+        if region != Region::Scraps && piled {
+            let private = |at: Option<usize>, side: usize| {
+                let (rope, blocks) = sides[side].0;
+                at.map(|at| line_of(blocks, rope.char_to_line(at)).1 == Region::Scraps)
+            };
+            let leaks = (start..words).any(|i| {
+                let (o, t) = (private(from_ours[i], 0), private(from_theirs[i], 1));
+                match (o, t) {
+                    (Some(o), Some(t)) => three_way(o, t, private(from_base[i], 2)),
+                    (one, other) => one.or(other).unwrap_or(false),
+                }
+            });
+            if leaks {
+                return Err("words from the Scraps would surface in the piece".into());
+            }
+        }
         // A rule is a line with nothing on it.
         let kind = if matches!(kind, BlockKind::Divider) && words > start {
             BlockKind::Paragraph
@@ -442,6 +466,10 @@ trait Record: Clone {
     fn both_needed(&self, _: &Self) -> bool {
         false
     }
+    /// Made separately and alike to the second: is it still two things?
+    fn elsewhere(&self, _: &Self) -> bool {
+        false
+    }
 }
 
 impl Record for Annotation {
@@ -454,15 +482,17 @@ impl Record for Annotation {
     fn both_needed(&self, o: &Self) -> bool {
         (&self.body, &self.title, self.kind) != (&o.body, &o.title, o.kind)
     }
+    fn elsewhere(&self, o: &Self) -> bool { self.range != o.range }
 }
 
 impl Record for GraveEntry {
     fn id(&self) -> u64 { self.id }
     fn with_id(self, id: u64) -> Self { Self { id, ..self } }
     fn same(&self, o: &Self) -> bool {
-        self.text == o.text && self.cut_unix == o.cut_unix
+        // Pictures without captions have no text to tell them apart.
+        self.text == o.text && self.cut_unix == o.cut_unix && self.kinds == o.kinds
     }
-    fn both_needed(&self, o: &Self) -> bool { self.text != o.text }
+    fn both_needed(&self, o: &Self) -> bool { self.text != o.text || self.kinds != o.kinds }
 }
 
 impl Record for ProvenanceRecord {
@@ -505,7 +535,7 @@ fn merge_records<R: Record>(
             // Removed here; it stays only if it was rewritten there.
             (Some(b), None) => !was.same(b),
             // Made on each side separately, under one number.
-            (None, Some((o, _))) => !was.same(o),
+            (None, Some((o, o_now))) => !was.same(o) || now.elsewhere(o_now),
             (None, None) => true,
         };
         if add {
@@ -654,10 +684,10 @@ impl Store {
             [&our_vv, &their_vv, &common].map(|vv| doc.vv_to_frontiers(vv));
         let at_merged = doc.oplog_frontiers();
         doc.checkout(&at_base).map_err(because("their common past is gone"))?;
-        let base = Side::of_file(&doc);
+        let base = Side::of_file(&doc)?;
         doc.try_checkout_to_latest().map_err(because("the way back"))?;
         let ours = Side::of_window(document, &self.doc);
-        let theirs = Side::of_file(&their_doc);
+        let theirs = Side::of_file(&their_doc)?;
         if [&ours, &theirs, &base].iter().any(|side| {
             matches!(side.blocks.boundary(), Some((BoundaryEra::Top, _)))
                 || side.blocks.len() != side.rope.len_lines()

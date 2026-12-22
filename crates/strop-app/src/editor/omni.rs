@@ -142,8 +142,12 @@ impl Editor {
                         editor.pile_end = Some(editor.cursor_offset());
                     }
                     if let Some(sel) = editor.omni.came_from.take() {
-                        let max = editor.doc.len_bytes();
-                        editor.selected_range = sel.start.min(max)..sel.end.min(max);
+                        // Replace may have moved the letters under it.
+                        let doc = &editor.doc;
+                        let snap = |byte: usize| {
+                            doc.char_to_byte(doc.rope().byte_to_char(byte.min(doc.len_bytes())))
+                        };
+                        editor.selected_range = snap(sel.start)..snap(sel.end);
                         editor.selection_reversed = false;
                         editor.autoscroll_request = true;
                     }

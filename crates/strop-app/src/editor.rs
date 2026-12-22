@@ -1354,6 +1354,12 @@ impl Editor {
                 }
             }
         }
+        // With the past on the page the caret counts in that text; asking the
+        // live one about it can run off its end. The splice does the refusing.
+        if self.history_preview.is_some() {
+            self.replace_text_in_range(None, "\n", window, cx);
+            return;
+        }
         // Enter at the end of a heading/divider starts a paragraph, not
         // another heading (the split otherwise inherits the block kind).
         let cursor = self.cursor_offset();
@@ -1403,6 +1409,8 @@ impl Editor {
             self.marked_range = None;
             self.caret_attrs.clear();
             self.sync_mutations();
+            // A step may hold no words at all: a heading, a bold, a note.
+            self.mark_dirty();
             self.bump_activity();
             cx.notify();
         }
@@ -1423,6 +1431,7 @@ impl Editor {
             self.marked_range = None;
             self.caret_attrs.clear();
             self.sync_mutations();
+            self.mark_dirty();
             self.bump_activity();
             cx.notify();
         }
@@ -1577,9 +1586,11 @@ impl Editor {
             let (par_start, _) = self.paragraph_bounds(cursor);
             let head = self.doc.slice_bytes(par_start..cursor);
             let hashes = head.strip_suffix(' ').unwrap_or("");
-            if !hashes.is_empty() && hashes.len() <= 3 && hashes.bytes().all(|b| b == b'#') {
+            let block = self.doc.block_of_byte(par_start);
+            if !hashes.is_empty() && hashes.len() <= 3 && hashes.bytes().all(|b| b == b'#')
+                && !self.doc.blocks().kind(block).is_furniture() // a caption's own #
+            {
                 let level = hashes.len() as u8;
-                let block = self.doc.block_of_byte(par_start);
                 self.doc.edit_bytes(par_start..cursor, "");
                 self.doc
                     .set_block_kind_in_current_tx(block, BlockKind::Heading(level));

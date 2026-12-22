@@ -102,17 +102,50 @@ fn break_len_at(rope: &ropey::Rope, pos: usize) -> usize {
 
 /// Past the blank line that starts exactly at `pos` (the break ending the
 /// line above it, and its own), or `None` when no blank line stands there.
-pub fn blank_line_after(rope: &ropey::Rope, pos: usize) -> Option<usize> {
+/// A picture without a caption is not a blank line, nor is a rule.
+pub fn blank_line_after(rope: &ropey::Rope, blocks: &BlockMap, pos: usize) -> Option<usize> {
     let own = break_len_at(rope, pos);
     let blank = break_len_at(rope, pos + own);
-    (own > 0 && blank > 0).then_some(pos + own + blank)
+    (own > 0 && blank > 0 && !blocks.kind(rope.char_to_line(pos + own)).is_furniture())
+        .then_some(pos + own + blank)
 }
 
 /// `blank_line_after`, looking up the page instead of down.
-pub fn blank_line_before(rope: &ropey::Rope, pos: usize) -> Option<usize> {
+pub fn blank_line_before(rope: &ropey::Rope, blocks: &BlockMap, pos: usize) -> Option<usize> {
     let own = break_len_before(rope, pos);
     let blank = break_len_before(rope, pos - own);
-    (own > 0 && blank > 0).then_some(pos - own - blank)
+    (own > 0 && blank > 0 && !blocks.kind(rope.char_to_line(pos - own)).is_furniture())
+        .then_some(pos - own - blank)
+}
+
+/// The passage `s..e` without the line breaks around it, which belong to the
+/// join and not to the words. A picture without a caption is nothing but
+/// such a break, and stays in.
+fn without_edge_breaks(rope: &ropey::Rope, blocks: &BlockMap, passage: Range<usize>) -> Range<usize> {
+    let (mut start, mut end) = (passage.start, passage.end);
+    let picture_at = |at: usize| {
+        let line = rope.char_to_line(at);
+        rope.line_to_char(line) == at && blocks.kind(line).is_furniture()
+    };
+    while start < end && lines::is_break(rope.char(end - 1)) {
+        // Past the first step, the line that opens at `end` is an empty one
+        // whose own break has just been trimmed.
+        if end < passage.end && picture_at(end) {
+            break;
+        }
+        end -= break_len_before(rope, end).min(end - start);
+    }
+    while start < end && lines::is_break(rope.char(start)) && !picture_at(start) {
+        start += break_len_at(rope, start).min(end - start);
+    }
+    start..end
+}
+
+/// The breaks that open a Scraps pile at the end of the text. After an old
+/// Mac's lone CR the first of them would only complete a CRLF, so it takes
+/// one more.
+fn seam_opening(rope: &ropey::Rope) -> &'static str {
+    if rope.chars_at(rope.len_chars()).prev() == Some('\r') { "\n\n\n" } else { "\n\n" }
 }
 
 /// The char position where the line break PRECEDING `line_start` begins —
@@ -2252,12 +2285,15 @@ impl Document {
     /// this, guarded by the caret's retype race.)
     pub fn scraps_textless(&self) -> bool {
         match self.scraps_char_range() {
-            Some(r) if self.blocks.scrap_line().is_some() => self
-                .buffer
-                .rope()
-                .slice(r)
-                .chars()
-                .all(char::is_whitespace),
+            Some(r) if self.blocks.scrap_line().is_some() => {
+                let rope = self.buffer.rope();
+                // A picture needs no caption to be something kept.
+                let lines = rope.char_to_line(r.start)..=rope.char_to_line(r.end);
+                rope.slice(r).chars().all(char::is_whitespace)
+                    && !lines.into_iter().any(|line| {
+                        matches!(self.blocks.kind(line), BlockKind::Image { .. })
+                    })
+            }
             _ => false,
         }
     }
@@ -2652,7 +2688,10 @@ impl Document {
         };
         let blank_sep = trailing_blank || leading_blank;
         let del_byte = self.char_to_byte(del_start)..self.char_to_byte(del_end);
-        self.delete_bytes_whole_block(del_byte, first_line);
+        if del_byte.is_empty() {
+            self.begin(); // a picture alone: no words, still one step
+        }
+        self.delete_bytes_whole_block(del_byte, first_line, Step::New, Hand::Writer);
         // A lone block that is the entire document leaves its LINE standing
         // (the rope's one-line floor): furniture must not survive its own
         // exile as a kind on the empty remnant — the picture would stand
@@ -2832,8 +2871,10 @@ impl Document {
             } else {
                 rope.len_chars()
             };
-            let empty_line = boundary == boundary_start
-                && boundary_start == boundary_end;
+            // A picture without a caption, or a rule, is no vacant line.
+            let vacant = boundary == boundary_start
+                && boundary_start == boundary_end
+                && !self.blocks.kind(boundary_line).is_furniture();
             // A trailing separator when a block follows the landing; a leading
             // one when the returned block is the last of the document; none at
             // all into an empty document (no phantom blank block) — or into a
@@ -2845,7 +2886,7 @@ impl Document {
             // document is missing are prepended. Synthesized LF can mix
             // with CRLF; Ropey and BlockMap stay aligned.
             let sep = if entry.blank_sep { "\n\n" } else { "\n" };
-            let (payload, text_offset) = if rope.len_chars() == 0 || empty_line {
+            let (payload, text_offset) = if vacant {
                 (entry.text.clone(), 0)
             } else if at_end {
                 let b1 = break_len_before(rope, rope.len_chars());
@@ -2854,16 +2895,32 @@ impl Document {
                 } else {
                     0
                 };
-                let standing = (b1 > 0) as usize + (b2 > 0) as usize;
+                // The break above an uncaptioned picture opens ITS line.
+                let standing = if self.blocks.kind(boundary_line).is_furniture() {
+                    0
+                } else {
+                    (b1 > 0) as usize + (b2 > 0) as usize
+                };
                 let missing = sep.len().saturating_sub(standing);
                 (format!("{}{}", &sep[..missing], entry.text), missing)
             } else {
                 (format!("{}{}", entry.text, sep), 0)
             };
             let at_byte = rope.char_to_byte(boundary);
+            // A picture (or a rule) it lands above keeps its line: a split
+            // leaves such a kind on the upper half.
+            let pushed = (!vacant && !at_end && boundary == boundary_start)
+                .then(|| self.blocks.kind(boundary_line).clone())
+                .filter(BlockKind::is_furniture);
+            if payload.is_empty() {
+                self.begin(); // a picture alone: no words, still one step
+            }
             self.edit_bytes_verbatim(at_byte..at_byte, &payload);
             let text_start = boundary + text_offset;
             let insert_block = self.buffer.rope().char_to_line(text_start);
+            if let Some(kind) = pushed {
+                self.blocks.set_kind(insert_block + lines::breaks(&payload), kind);
+            }
             for (i, kind) in entry.kinds.iter().enumerate() {
                 self.blocks.set_kind(insert_block + i, kind.clone());
             }
@@ -2884,7 +2941,8 @@ impl Document {
             // one atom (the boundary rides the pre-insert snapshot).
             let lines = self.buffer.rope().len_lines();
             let at_byte = self.buffer.len_bytes();
-            let payload = format!("\n\n{}", entry.text);
+            let opening = seam_opening(self.buffer.rope());
+            let payload = format!("{opening}{}", entry.text);
             self.edit_bytes_verbatim(at_byte..at_byte, &payload);
             let seam = lines;
             self.blocks.set_scrap_line(Some(seam));
@@ -2894,7 +2952,7 @@ impl Document {
             for (i, kind) in entry.kinds.iter().enumerate() {
                 self.blocks.set_kind(seam + 1 + i, kind.clone());
             }
-            let text_start = at_char + 2; // past the "\n\n"
+            let text_start = at_char + opening.len();
             for s in entry.spans.spans() {
                 self.spans.add(
                     text_start + s.range.start..text_start + s.range.end,
@@ -2960,10 +3018,11 @@ impl Document {
                     // opens the pile). Reset the seam + the item's lines.
                     let len = self.buffer.rope().len_chars();
                     let seam = self.buffer.rope().len_lines();
+                    let opening = seam_opening(self.buffer.rope());
                     (
                         len,
-                        format!("\n\n{moved}"),
-                        len + 2,
+                        format!("{opening}{moved}"),
+                        len + opening.len(),
                         seam,
                         seam + 1,
                         seam + 1 + moved_breaks,
@@ -3050,7 +3109,6 @@ impl Document {
         let adoptable = self.blocks.boundary().is_none()
             && rope.slice(e..).chars().all(char::is_whitespace)
             && !jot;
-        let raw: String = rope.slice(s..e).to_string();
         if adoptable && let Some(outcome) = self.adopt_scraps(s) {
             return Some(outcome);
         }
@@ -3058,9 +3116,7 @@ impl Document {
         // Trim edge line breaks off the moved payload: the jot's adjoining
         // newline (and a paragraph selection's trailing one) belongs to the
         // JOIN being deleted, not to the pile item.
-        let lead = raw.chars().take_while(|c| lines::is_break(*c)).count();
-        let trail = raw.chars().rev().take_while(|c| lines::is_break(*c)).count();
-        let (s2, e2) = (s + lead, e - trail);
+        let Range { start: s2, end: e2 } = without_edge_breaks(rope, &self.blocks, s..e);
         if s2 >= e2 {
             return None; // nothing but line breaks
         }
@@ -3119,7 +3175,7 @@ impl Document {
         let before_seam = self.blocks.scrap_line();
         self.begin();
         // Delete the prose (grouped so the following insert shares the step).
-        self.splice(byte_range, "", Step::Current, Hand::Machine);
+        self.delete_bytes_whole_block(byte_range, first_line, Step::Current, Hand::Machine);
         let text_at = self.insert_into_scraps(&moved, false);
         // Re-stamp the captured formatting and structure (lossless departure,
         // seam-mechanics 5): kinds onto exactly the re-inserted blocks —
@@ -3193,10 +3249,7 @@ impl Document {
         if s >= e || s < pile.start || e > pile.end {
             return None;
         }
-        let raw: String = rope.slice(s..e).to_string();
-        let lead = raw.chars().take_while(|c| lines::is_break(*c)).count();
-        let trail = raw.chars().rev().take_while(|c| lines::is_break(*c)).count();
-        let (s2, e2) = (s + lead, e - trail);
+        let Range { start: s2, end: e2 } = without_edge_breaks(rope, &self.blocks, s..e);
         if s2 >= e2 {
             return None;
         }
@@ -3216,9 +3269,9 @@ impl Document {
         // one when a successor exists, else the leading one — so no empty
         // slot strands between neighbours (asides §1's item grammar).
         let (mut del_s, mut del_e) = (s.min(s2), e.max(e2));
-        if let Some(after) = blank_line_after(rope, del_e).filter(|a| *a <= pile.end) {
+        if let Some(after) = blank_line_after(rope, &self.blocks, del_e).filter(|a| *a <= pile.end) {
             del_e = after;
-        } else if let Some(before) = blank_line_before(rope, del_s).filter(|b| *b >= pile.start) {
+        } else if let Some(before) = blank_line_before(rope, &self.blocks, del_s).filter(|b| *b >= pile.start) {
             del_s = before;
         }
         let travelling: Vec<(u64, usize, usize)> = self
@@ -3234,7 +3287,15 @@ impl Document {
             })
             .map(|n| (n.id, n.range.start - s2, n.range.end - s2))
             .collect();
-        let dest = dest_char.min(self.manuscript_char_range().end);
+        let mut dest = dest_char.min(self.manuscript_char_range().end);
+        // Never into a picture's own line, where the words would dress over
+        // it: they land on a line above, and the picture keeps its kind.
+        let dest_line = rope.char_to_line(dest);
+        let pushed = Some(self.blocks.kind(dest_line).clone()).filter(BlockKind::is_furniture);
+        let join = if pushed.is_some() { "\n" } else { "" };
+        if pushed.is_some() {
+            dest = rope.line_to_char(dest_line);
+        }
 
         let before_seam = self.blocks.scrap_line();
         self.begin();
@@ -3242,11 +3303,14 @@ impl Document {
         // destination's position is untouched), then insert at the home spot.
         let del_sb = self.buffer.char_to_byte(del_s);
         let del_eb = self.buffer.char_to_byte(del_e);
-        self.splice(del_sb..del_eb, "", Step::Current, Hand::Machine);
+        self.delete_bytes_whole_block(del_sb..del_eb, first_line, Step::Current, Hand::Machine);
         let dest_b = self.buffer.char_to_byte(dest);
-        self.splice(dest_b..dest_b, &moved, Step::Current, Hand::Machine);
+        self.splice(dest_b..dest_b, &format!("{moved}{join}"), Step::Current, Hand::Machine);
         // Re-stamp the captured structure at the landing.
         let insert_block = self.buffer.rope().char_to_line(dest);
+        if let Some(kind) = pushed {
+            self.blocks.set_kind(insert_block + n_blocks, kind);
+        }
         for (i, kind) in kinds.iter().enumerate() {
             self.blocks.set_kind(insert_block + i, kind.clone());
         }
@@ -3285,7 +3349,9 @@ impl Document {
             return None; // need a manuscript block AND a divider above
         }
         let above = first_block - 1;
-        if !rope.line(above).chars().all(char::is_whitespace) {
+        if !rope.line(above).chars().all(char::is_whitespace)
+            || matches!(self.blocks.kind(above), BlockKind::Image { .. })
+        {
             return None; // no divider: an ordinary park
         }
         let before_seam = self.blocks.scrap_line();
@@ -3492,14 +3558,20 @@ impl Document {
     /// block above is furniture with an EMPTY caption that byte IS its
     /// line's start too — the geometric guard misread the neighbour as
     /// the taken block and restamped the surviving picture away (§5).
-    fn delete_bytes_whole_block(&mut self, byte_range: Range<usize>, taken: usize) {
+    fn delete_bytes_whole_block(
+        &mut self,
+        byte_range: Range<usize>,
+        taken: usize,
+        step: Step,
+        hand: Hand,
+    ) {
         let (block, merged) = self.pre_edit_info(&byte_range);
         let restamp = (merged > 0
             && block == taken
             && self.blocks.kind(block).is_furniture()
             && byte_range.start == self.buffer.rope().line_to_byte(block))
             .then(|| self.blocks.kind(block + merged).clone());
-        self.splice(byte_range, "", Step::New, Hand::Writer);
+        self.splice(byte_range, "", step, hand);
         if let Some(kind) = restamp {
             self.blocks.set_kind(block, kind);
         }
@@ -3610,12 +3682,13 @@ impl Document {
     /// source blocks retain their kinds; partial edge blocks deliberately do
     /// not get stamped and therefore inherit the destination flank. Source
     /// spans are rebased after the splice and never consult caret attributes.
+    /// Returns the byte right after what was inserted.
     pub fn paste_rich(
         &mut self,
         byte_range: Range<usize>,
         text: &str,
         rich: &RichPaste,
-    ) {
+    ) -> usize {
         let at = byte_range.start;
         let destination_line = self.rope().byte_to_line(at.min(self.len_bytes()));
         let destination_start = self.rope().line_to_byte(destination_line);
@@ -3670,6 +3743,7 @@ impl Document {
                 self.blocks.set_kind(block, source.kind.clone());
             }
         }
+        at + insertion.len()
     }
 
     pub fn edit_bytes_coalescing(&mut self, byte_range: Range<usize>, text: &str) {
@@ -4009,7 +4083,17 @@ impl Document {
     pub fn export_history(&self, cap: usize) -> History {
         let (undo, redo) = self.buffer.export_history(cap);
         let tail = |v: &Vec<SideState>| v[v.len().saturating_sub(cap)..].to_vec();
+        let deeper = |v: &'_ Vec<SideState>| -> std::collections::BTreeSet<String> {
+            v[..v.len().saturating_sub(cap)]
+                .iter()
+                .flat_map(state_assets)
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut deeper_assets = deeper(&self.undo_states);
+        deeper_assets.append(&mut deeper(&self.redo_states));
         History {
+            deeper_assets: deeper_assets.into_iter().collect(),
             undo,
             redo,
             undo_states: tail(&self.undo_states),
@@ -4134,6 +4218,14 @@ pub struct History {
     redo: Vec<Transaction>,
     undo_states: Vec<SideState>,
     redo_states: Vec<SideState>,
+    /// Pictures only the steps past `cap` still know. Those steps are not
+    /// persisted, but this session can walk back to them.
+    #[serde(skip)]
+    deeper_assets: Vec<String>,
+}
+
+fn state_assets((_, blocks, _, graveyard, _): &SideState) -> impl Iterator<Item = &str> {
+    blocks.asset_refs().chain(graveyard.asset_refs())
 }
 
 impl History {
@@ -4145,9 +4237,8 @@ impl History {
         self.undo_states
             .iter()
             .chain(self.redo_states.iter())
-            .flat_map(|(_, blocks, _, graveyard, _)| {
-                blocks.asset_refs().chain(graveyard.asset_refs())
-            })
+            .flat_map(state_assets)
+            .chain(self.deeper_assets.iter().map(String::as_str))
     }
 }
 
@@ -5523,6 +5614,123 @@ mod tests {
 
     // ---- exile widens over blank separators (adjudicated: shared with
     // ---- Set aside — the verbs still differ by destination and record) ----
+
+    /// A document whose line `at` is a picture without a caption.
+    fn pictured(text: &str, at: usize) -> Document {
+        let mut blocks = BlockMap::new(lines::breaks(text) + 1);
+        blocks.set_kind(at, BlockKind::Image { src: "asset:pic".into(), alt: String::new() });
+        Document::new(text, SpanSet::default(), blocks)
+    }
+
+    fn pictures(doc: &Document) -> Vec<usize> {
+        doc.blocks().kinds().iter().enumerate()
+            .filter(|(_, kind)| matches!(kind, BlockKind::Image { .. }))
+            .map(|(ix, _)| ix).collect()
+    }
+
+    #[test]
+    fn words_come_back_beside_a_picture_not_over_it() {
+        for (text, at, cut, left, back) in [
+            ("AAA\n\nBBB", 1, 0..3, "\nBBB", "AAA\n\nBBB"), // above it
+            ("AAA\n\nBBB", 1, 5..8, "AAA\n", "AAA\n\nBBB"), // below it
+            // The picture alone remains, and nothing says which side.
+            ("AAA\n", 1, 0..3, "", "\nAAA"),
+        ] {
+            let mut doc = pictured(text, at);
+            let id = doc.exile_to_graveyard(cut, String::new(), 0, false);
+            assert_eq!(doc.text(), left);
+            assert_eq!(pictures(&doc).len(), 1, "exile took the picture");
+            doc.put_back(id).unwrap();
+            assert_eq!(doc.text(), back);
+            assert_eq!(pictures(&doc).len(), 1, "{text:?}");
+            assert_eq!(doc.rope().line(pictures(&doc)[0]).to_string().trim(), "");
+        }
+    }
+
+    #[test]
+    fn a_scrap_comes_home_above_a_picture() {
+        let mut doc = pictured("AAA\n\nBBB\n\nscrap", 1);
+        doc.set_scrap_line(Some(3));
+        let landed = doc.move_to_manuscript(10..15, 4).unwrap();
+        assert_eq!(doc.text(), "AAA\nscrap\n\nBBB");
+        assert_eq!(landed, 4..9);
+        assert_eq!(pictures(&doc), [2]);
+    }
+
+    #[test]
+    fn a_picture_alone_leaves_and_returns_in_undoable_steps() {
+        let mut doc = pictured("", 0);
+        let id = doc.exile_to_graveyard(0..0, String::new(), 0, false);
+        assert!(pictures(&doc).is_empty());
+        doc.put_back(id).unwrap();
+        assert_eq!(pictures(&doc), [0]);
+        doc.undo().unwrap();
+        assert!(pictures(&doc).is_empty());
+        doc.undo().unwrap();
+        assert_eq!(pictures(&doc), [0]);
+        assert!(doc.graveyard().is_empty());
+    }
+
+    #[test]
+    fn a_picture_in_the_passage_is_set_aside_with_it() {
+        // Selected with the words around it, or on either end.
+        for (text, at, range, moved) in [
+            ("AAA\n\nBBB\nend", 1, 0..8, "AAA\n\nBBB"),
+            ("AAA\n\nBBB", 1, 0..5, "AAA\n"),
+            ("top\n\nAAA\nend", 1, 4..9, "\nAAA"),
+        ] {
+            let mut doc = pictured(text, at);
+            doc.set_aside(range, String::new(), 0, false).unwrap();
+            assert_eq!(pictures(&doc).len(), 1, "{:?} {:?}", doc.text(), doc.blocks().kinds());
+            let pile = doc.scraps_char_range().unwrap();
+            let line = doc.rope().line_to_char(pictures(&doc)[0]);
+            assert!(pile.contains(&line) || line == pile.end, "{text:?}: left behind");
+            assert!(doc.text().contains(moved), "{:?}", doc.text());
+        }
+    }
+
+    #[test]
+    fn a_pile_that_holds_a_picture_is_not_empty() {
+        let mut doc = pictured("story\n\n", 2);
+        doc.set_scrap_line(Some(1));
+        assert!(!doc.scraps_textless());
+        assert!(!doc.evaporate_scraps());
+        assert_eq!(pictures(&doc), [2]);
+    }
+
+    /// An old Mac's file ends in a lone CR, and the first LF after it would
+    /// only make a CRLF of the two: one line fewer than counted.
+    #[test]
+    fn scraps_stay_private_after_a_lone_cr() {
+        let mut doc = Document::new("private\rstory\r", SpanSet::default(), BlockMap::new(3));
+        doc.set_aside(0..7, String::new(), 0, false).unwrap();
+        assert!(!doc.manuscript_slice().0.contains("private"), "{:?}", doc.text());
+        assert!(doc.text().contains("private"));
+    }
+
+    #[test]
+    fn a_picture_deep_in_the_undo_steps_is_still_wanted() {
+        let mut doc = pictured("AAA\n", 1);
+        doc.set_block_kind(1, BlockKind::Paragraph);
+        for _ in 0..5 {
+            doc.set_block_kind(0, BlockKind::Heading(1));
+        }
+        assert!(doc.export_history(2).asset_refs().any(|id| id == "asset:pic"));
+    }
+
+    #[test]
+    fn a_rich_paste_says_where_it_ended() {
+        let mut doc = Document::new("ab", SpanSet::default(), BlockMap::new(1));
+        let rich = RichPaste {
+            spans: Vec::new(),
+            blocks: Vec::new(),
+            starts_at_boundary: false,
+            ends_at_boundary: true,
+        };
+        let end = doc.paste_rich(1..1, "x\u{2028}", &rich);
+        assert_eq!(doc.text(), "ax\u{2028}b");
+        assert_eq!(end, 5);
+    }
 
     #[test]
     fn exile_widens_over_the_blank_separator_and_round_trips_byte_identical() {

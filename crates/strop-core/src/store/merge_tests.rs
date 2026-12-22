@@ -468,6 +468,58 @@ fn versions_kept_apart_are_both_untouched() {
     fs::remove_file(beside).unwrap();
 }
 
+/// One side dissolves the Scraps while the other writes in them. Joined to
+/// the line above, the private words would be in the piece, and exported.
+#[test]
+fn a_private_word_never_joins_the_piece() {
+    let (_, mut ours, mut theirs) = two("private", "A\n\nsecret", |w| {
+        w.document.set_scrap_line(Some(1));
+    });
+    theirs.write("secret", "secretX");
+    theirs.save().unwrap();
+    ours.write("\n\nsecret", "");
+    ours.document.set_scrap_line(None);
+    assert!(ours.save().is_err());
+    match ours.join() {
+        Joined::Apart(why) => assert!(why.contains("Scraps"), "{why}"),
+        Joined::Merged(merged) => {
+            ours.document.adopt(*merged);
+            assert!(!ours.document.manuscript_slice().0.contains('X'), "{:?}", ours.text());
+        }
+        _ => panic!(),
+    }
+}
+
+/// Unreadable is not empty: taken for a deletion, it would delete here too.
+#[test]
+fn notes_that_do_not_read_are_not_notes_deleted() {
+    let (_, mut ours, mut theirs) = two("bad-notes", "base words", |w| {
+        w.document.add_note(0..4, "keep me".into(), 1);
+    });
+    theirs.write("", " theirs");
+    theirs.save().unwrap();
+    theirs.store.doc.get_map(ANNOTATIONS_CONTAINER).insert("list", "{torn").unwrap();
+    theirs.store.save().unwrap();
+    ours.write("base", "our base");
+    assert!(ours.save().is_err());
+    assert!(matches!(ours.join(), Joined::Apart(_)));
+    assert_eq!(ours.document.notes().notes().len(), 1);
+}
+
+/// The same remark, made in the same second, in two places.
+#[test]
+fn twin_notes_in_two_places_are_two_notes() {
+    let (_, mut ours, mut theirs) = two("twins", "first and second", |_| {});
+    theirs.document.add_note(10..16, "why?".into(), 7);
+    theirs.save().unwrap();
+    ours.document.add_note(0..5, "why?".into(), 7);
+    ours.save_merging();
+    let mut at: Vec<_> =
+        ours.document.notes().notes().iter().map(|n| n.range.clone()).collect();
+    at.sort_by_key(|r| r.start);
+    assert_eq!(at, [0..5, 10..16]);
+}
+
 /// Whatever two people do to one document, a word that one of them wrote,
 /// and kept, is in the result.
 #[test]

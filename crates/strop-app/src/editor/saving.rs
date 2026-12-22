@@ -694,7 +694,11 @@ impl Editor {
         let elsewhere = self.cold_read.is_some()
             || self.strip.is_parked()
             || self.history_view.is_some()
-            || self.history_preview.is_some();
+            || self.history_preview.is_some()
+            // A field half-typed belongs to the text as it is now.
+            || matches!(self.focus, CardFocus::Composing { .. })
+            || self.link_input.is_some()
+            || self.alt_input.is_some();
         if !closing && (elsewhere || self.marked_range.is_some() || self.is_selecting) {
             return;
         }
@@ -703,13 +707,21 @@ impl Editor {
         let Some(store) = &mut self.store else { return };
         match store.merge_changed_file(&self.doc) {
             Ok(Joined::Merged(merged)) => {
-                let caret = |byte| merged.follow(self.doc.rope().byte_to_char(byte));
+                // With the past on the page (closing goes through anyway) the
+                // selection counts in that text, and may lie past our end.
+                let caret = |byte: usize| {
+                    merged.follow(self.doc.rope().byte_to_char(byte.min(self.doc.len_bytes())))
+                };
                 let (start, end) = (caret(self.selected_range.start), caret(self.selected_range.end));
+                let away = self.strip.saved_sel.as_ref().map(|s| (caret(s.start), caret(s.end)));
                 if !merged.ops.is_empty() {
                     self.saving.file_news = Some(FileNews::Merged { both: merged.both });
                 }
                 self.doc.adopt(*merged);
                 self.selected_range = self.doc.char_to_byte(start)..self.doc.char_to_byte(end);
+                self.strip.saved_sel =
+                    away.map(|(s, e)| self.doc.char_to_byte(s)..self.doc.char_to_byte(e));
+                self.marked_range = None;
                 self.goal_x = None;
                 self.caret_attrs.clear();
                 self.word_count = self.manuscript_word_count();

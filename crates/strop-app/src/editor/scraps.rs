@@ -237,11 +237,11 @@ impl Editor {
                 // rig caught).
                 let m = self.doc.manuscript_char_range();
                 let (s, e) = (rope.byte_to_char(sel.start), rope.byte_to_char(sel.end));
-                if let Some(after) = blank_line_after(rope, e).filter(|a| *a <= m.end) {
+                if let Some(after) = blank_line_after(rope, self.doc.blocks(), e).filter(|a| *a <= m.end) {
                     sel.start..rope.char_to_byte(after) // the blank-line separator
                 } else if e < m.end {
                     sel.start..next_line_start_in(&self.doc, sel.end) // a plain block join
-                } else if let Some(before) = blank_line_before(rope, s).filter(|b| *b >= m.start) {
+                } else if let Some(before) = blank_line_before(rope, self.doc.blocks(), s).filter(|b| *b >= m.start) {
                     rope.char_to_byte(before)..sel.end // the leading separator (tail case)
                 } else if s > m.start {
                     previous_line_end_in(&self.doc, sel.start)..sel.end
@@ -593,6 +593,7 @@ impl Editor {
         self.marked_range = None;
         self.grave_flash = Some(Instant::now());
         self.sync_mutations();
+        self.mark_dirty(); // a picture alone takes no words
         self.bump_activity();
         self.schedule_flash_clear(cx);
         cx.notify();
@@ -722,6 +723,7 @@ impl Editor {
             return;
         };
         self.sync_mutations();
+        self.mark_dirty(); // a picture alone brings no words
         let caret = self.doc.char_to_byte(caret_char.min(self.doc.rope().len_chars()));
         self.grave_expanded.retain(|e| *e != id);
         // Flash the paragraph the passage returned to (P13's visible inverse):

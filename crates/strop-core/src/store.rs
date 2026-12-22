@@ -1493,9 +1493,15 @@ impl Store {
 
     /// Attach a materialized state to a legacy checkpoint (the backfill's
     /// write-back). Refuses to overwrite an existing state — states are
-    /// immutable once recorded.
-    pub fn set_checkpoint_state(&self, ix: usize, state: CheckpointState) {
+    /// immutable once recorded. The checkpoint is found again by what it is:
+    /// a merge may have reordered the list since the backfill read it.
+    pub fn set_checkpoint_state(&self, of: &Checkpoint, state: CheckpointState) {
         let list = self.doc.get_list(CHECKPOINTS_CONTAINER);
+        let Some(ix) = self.checkpoints().iter().position(|cp| {
+            cp.state.is_none() && cp.frontiers == of.frontiers && cp.name == of.name
+        }) else {
+            return;
+        };
         let Some(v) = list.get(ix) else { return };
         let Ok(LoroValue::String(json)) = v.into_value() else {
             return;
@@ -1535,15 +1541,15 @@ impl Store {
     /// checkpoints oldest→newest WITHOUT returning to the latest version
     /// between reads: each step is a short hop, where round-tripping from the
     /// tip cost 5–7 s per checkpoint on a long-lived file (the hang).
-    /// Returns `(checkpoint index, state)` pairs for `set_checkpoint_state`.
-    pub fn materialize_checkpoint_states(bytes: &[u8]) -> Vec<(usize, CheckpointState)> {
+    /// Returns `(checkpoint, state)` pairs for `set_checkpoint_state`.
+    pub fn materialize_checkpoint_states(bytes: &[u8]) -> Vec<(Checkpoint, CheckpointState)> {
         let doc = LoroDoc::new();
         doc.config_text_style(style_config());
         if doc.import(bytes).is_err() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for (ix, cp) in checkpoints_of(&doc).into_iter().enumerate() {
+        for cp in checkpoints_of(&doc) {
             if cp.state.is_some() {
                 continue;
             }
@@ -1554,7 +1560,7 @@ impl Store {
                 continue;
             }
             let (text, spans, blocks) = read_state_of(&doc);
-            out.push((ix, CheckpointState { text, spans, blocks }));
+            out.push((cp, CheckpointState { text, spans, blocks }));
         }
         out
     }
@@ -1911,8 +1917,16 @@ impl Store {
             stamp_schema_version(&self.doc)?;
         }
         let bytes = self.doc.export(ExportMode::Snapshot).map_err(io::Error::other)?;
-        // "Copying" onto the open document is an ordinary save of it.
-        let disk = (path == self.path).then(|| self.disk.clone());
+        // "Copying" onto the open document, under any of its names, is an
+        // ordinary save of it, and is refused like one.
+        let itself = path == self.path
+            || fs::canonicalize(path).is_ok_and(|to| {
+                fs::canonicalize(&self.path).is_ok_and(|ours| to == ours)
+            });
+        if itself && let Some(reason) = &self.save_blocked {
+            return Err(io::Error::other(reason.clone()));
+        }
+        let disk = itself.then(|| self.disk.clone());
         Ok(PreparedSave { path: path.to_owned(), bytes, disk, undo: None })
     }
 }
@@ -2084,6 +2098,18 @@ mod tests {
         let copy = path.with_file_name("recovery.strop");
         store.save_copy_to(&copy).unwrap();
         assert_eq!(text_on_disk(&copy), "new prose, legacy");
+        // Onto the protected file itself is no copy, whatever the name.
+        let before = fs::read(store.path()).unwrap();
+        assert!(store.save_copy_to(store.path()).is_err());
+        #[cfg(unix)]
+        {
+            let alias = store.path().with_extension("alias");
+            let _ = fs::remove_file(&alias);
+            std::os::unix::fs::symlink(store.path(), &alias).unwrap();
+            assert!(store.save_copy_to(&alias).is_err());
+            fs::remove_file(&alias).unwrap();
+        }
+        assert_eq!(fs::read(store.path()).unwrap(), before);
     }
 
     #[test]
@@ -2904,8 +2930,8 @@ manuscript opens here");
         let bytes = store.export_bytes().unwrap();
         let states = Store::materialize_checkpoint_states(&bytes);
         assert_eq!(states.len(), 2);
-        for (ix, state) in states {
-            store.set_checkpoint_state(ix, state);
+        for (cp, state) in states {
+            store.set_checkpoint_state(&cp, state);
         }
         assert!(store.checkpoints_materialized());
         let cps = store.checkpoints();

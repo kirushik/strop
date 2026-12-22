@@ -180,7 +180,10 @@ impl Editor {
             // pile held its seam while the caret stayed inside; the caret
             // leaving is the evaporation moment — its own undoable step. The
             // dissolved pile takes its resume point with it.
-            if self.doc.scraps_textless() && self.doc.evaporate_scraps() {
+            if self.history_preview.is_none()
+                && self.doc.scraps_textless()
+                && self.doc.evaporate_scraps()
+            {
                 self.pile_end = None;
                 self.sync_mutations();
             }

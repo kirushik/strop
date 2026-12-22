@@ -48,7 +48,9 @@ pub(super) fn clipboard_text_and_rich(
             }).map(|payload| payload.rich)
         })
     }).flatten();
-    Some((text.text().replace("\r\n", "\n"), rich))
+    // Our own text comes with offsets into it: it stays as it was copied.
+    let words = if rich.is_some() { text.text().clone() } else { text.text().replace("\r\n", "\n") };
+    Some((words, rich))
 }
 
 impl ExportAsset {
@@ -297,7 +299,11 @@ impl Editor {
     /// (config), the regular clipboard gets it too — Kirill's habit.
     pub(super) fn publish_primary(&self, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            let item = self.clipboard_item(&self.selected_range.clone());
+            // While the past is on the page, the selection counts in ITS text.
+            let item = match self.preview_selection() {
+                Some(text) => ClipboardItem::new_string(text),
+                None => self.clipboard_item(&self.selected_range.clone()),
+            };
             if self.config.auto_copy_selection {
                 cx.write_to_clipboard(item.clone());
             }
@@ -309,6 +315,14 @@ impl Editor {
             #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
             let _ = item;
         }
+    }
+
+    /// What is selected in the past version on the page, if one is there.
+    fn preview_selection(&self) -> Option<String> {
+        let p = self.history_preview.as_ref()?;
+        let range = self.selected_range.start.min(p.text.len())
+            ..self.selected_range.end.min(p.text.len());
+        Some(p.text.get(range).unwrap_or("").to_owned())
     }
 
     pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -338,12 +352,8 @@ impl Editor {
         // the preview string, not the live doc (`index_for_mouse` clamps to the
         // same source). The selection RENDERS in preview too (the reassembly's
         // surgical-rescue law), so what ctrl-c carries is what the eye saw.
-        let text = match &self.history_preview {
-            Some(p) => {
-                let r = self.selected_range.start.min(p.text.len())
-                    ..self.selected_range.end.min(p.text.len());
-                p.text.get(r).unwrap_or("").to_owned()
-            }
+        let text = match self.preview_selection() {
+            Some(text) => text,
             // Live copy strips the seam from a spanning selection
             // (seam-mechanics 2 — the fragments join with one newline) and
             // carries whole-covered pictures in their Markdown form (§9).
@@ -418,7 +428,8 @@ impl Editor {
         // entries, and the image-line parse runs only when the text even
         // contains "![" — an ordinary paste pays two finds and a substring
         // scan, no allocation beyond what it always paid.
-        let rich = clipboard_text_and_rich(&item, false).and_then(|(_, rich)| rich);
+        let rich = clipboard_text_and_rich(&item, false)
+            .and_then(|(words, rich)| rich.map(|rich| (words, rich)));
         let mut entries = item.entries;
         let text_entry: Option<String> = entries.iter().find_map(|e| match e {
             ClipboardEntry::String(s) => Some(s.text().replace("\r\n", "\n")),
@@ -536,20 +547,12 @@ impl Editor {
                 return;
             }
         }
-        if let (Some(text), Some(rich)) = (text_entry.as_deref(), rich.as_ref())
+        if let Some((text, rich)) = &rich
             && !rich.blocks.is_empty()
         {
             let range = self.marked_range.clone().unwrap_or(self.selected_range.clone());
             if !self.selection_spans_seam(&range) {
-                let line = self.doc.rope().byte_to_line(range.start);
-                let prefix = usize::from(rich.starts_at_boundary
-                    && range.start > self.doc.rope().line_to_byte(line));
-                let suffix = usize::from(rich.ends_at_boundary
-                    && range.start < line_text_end_bytes(self.doc.rope(), line)
-                    && !text.ends_with('\n'));
-                self.doc.paste_rich(range.clone(), text, rich);
-                let caret = (range.start + prefix + text.len() + suffix)
-                    .min(self.doc.len_bytes());
+                let caret = self.doc.paste_rich(range.clone(), text, rich);
                 self.selected_range = caret..caret;
                 self.selection_reversed = false;
                 self.marked_range = None;

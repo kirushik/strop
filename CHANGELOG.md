@@ -24,6 +24,13 @@ versions may still break things).
 - Exported pictures never replace a file already in the `.assets` folder, and
   renaming a document never replaces one that appears under the new name at
   that moment.
+- An uncaptioned picture no longer vanishes when the words beside it are set
+  aside, put back or moved home, when it is alone in Scraps, or when its
+  caption is given a `# `.
+- Undoing a heading, bold or note change counts as a change: closing right
+  after it could keep the undone version in the file.
+- **Save a Copy** of a Markdown file that has not been edited yet has its
+  text in it; the copy was blank.
 - Saving works on a Mac's network shares and in VirtualBox shared folders,
   where every save reported a failure. On Windows, documents from the oldest
   versions of Strop can be saved again.

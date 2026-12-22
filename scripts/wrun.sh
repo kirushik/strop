@@ -47,5 +47,5 @@ fi
 # UI-DUMP line, not just the last two).
 env -u DISPLAY XDG_RUNTIME_DIR="$RUNDIR" WAYLAND_DISPLAY="$WD" \
   STROP_SMOKE="$KEYS" XDG_CONFIG_HOME="$CFGHOME" \
-  XDG_STATE_HOME="${WRUN_STATE:-$RUNDIR/state}" \
+  XDG_STATE_HOME="${WRUN_STATE:-$RUNDIR/state}" XDG_DATA_HOME="$RUNDIR/data" \
   timeout 60 "$PWD/target/debug/strop" "$DOC" 2>&1 | tail -"${WRUN_TAIL:-2}"
