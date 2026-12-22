@@ -2,6 +2,78 @@
 
 use super::*;
 
+/// The strip's hands and eyes: hit areas from the last paint, the drag under
+/// way, the station being named. Where in time it stands is `strip::Strip`'s.
+pub(super) struct StripUi {
+    /// The strip's inline "Name this version" composer (§3c).
+    pub(super) name_input: Option<Entity<TextField>>,
+    /// `Some(timestamp)` while the composer RENAMES the writer-named version
+    /// parked under the playhead (§3c): commit renames, an emptied commit
+    /// demotes. `None` = the create mode.
+    pub(super) name_target: Option<i64>,
+    /// One-shot pulse of the parked history banner's moment label (Bug B): an
+    /// edit attempt while previewing the past does NOTHING to the text and
+    /// flashes this instead — the mockup's `.pulseme.hot` (seltint, ~900ms
+    /// fade-out). The read-only mode is visible and its refusal is legible
+    /// (P2/P4). `None` at rest; the fade alpha is a pure function of elapsed.
+    pub(super) pulse: Option<Instant>,
+    /// Continuation waiting behind the exit law's real-present-frame beat.
+    pub(super) departure: Option<(StripDeparture, Instant, i64)>,
+    /// The strip's painted rail geometry (WINDOW coords), captured every paint
+    /// so the scrub mouse handlers map a pointer x → working px → pos_ms
+    /// against the SAME bounds the fabric drew — CSD-inset-safe without any
+    /// re-derivation. `Rc<RefCell>`, never entity state: it is written from
+    /// inside the draw pass (the 2026-06-12 corruption rule, like
+    /// `zone_row_bounds`).
+    pub(super) rail: std::rc::Rc<std::cell::RefCell<Option<StripGeom>>>,
+    /// The Now chip's shaped label width — a constant per session, so it
+    /// is measured once instead of on every open-strip render (review
+    /// finding). Whoever localizes the label owns invalidating this.
+    pub(super) now_w: std::cell::Cell<Option<f32>>,
+    /// Painted date-control bounds and sitting targets, from strip prepaint.
+    pub(super) date_hits: std::rc::Rc<std::cell::RefCell<Vec<StripDateHit>>>,
+    /// Painted station label/tick targets, resolved before dates and lanes.
+    pub(super) station_hits: std::rc::Rc<std::cell::RefCell<Vec<StripStationHit>>>,
+    /// Plain wide-well datum hover bounds (never click targets).
+    pub(super) well_hits: std::rc::Rc<std::cell::RefCell<Vec<StripWellHit>>>,
+    /// Painted thread-segment targets (§1e: threads answer the hand).
+    pub(super) thread_hits: std::rc::Rc<std::cell::RefCell<Vec<StripThreadHit>>>,
+    pub(super) hover_thread: Option<u64>,
+    /// One-shot: reveal this PREVIEW byte once the parked layout exists.
+    /// Computing a y against `last_frame` at click time reads the PREVIOUS
+    /// moment's geometry — the reveal must wait for its own frame.
+    pub(super) reveal_byte: Option<usize>,
+    /// Did the current lane gesture actually DRAG? A click reveals the
+    /// moment's edit site (§3a); a drag never yanks the eye — the writer
+    /// parked it on a passage to watch it change.
+    pub(super) drag_moved: bool,
+    /// Window-space origin of a rail gesture. Motion under 3px remains a
+    /// click; in particular, releasing a scrub over the desk must not turn
+    /// the desk's discrete return gesture into a drag exit.
+    pub(super) drag_origin: Option<Point<Pixels>>,
+}
+
+impl StripUi {
+    pub(super) fn new() -> Self {
+        Self {
+            name_input: None,
+            name_target: None,
+            pulse: None,
+            departure: None,
+            rail: std::rc::Rc::default(),
+            now_w: std::cell::Cell::new(None),
+            date_hits: std::rc::Rc::default(),
+            station_hits: std::rc::Rc::default(),
+            well_hits: std::rc::Rc::default(),
+            thread_hits: std::rc::Rc::default(),
+            hover_thread: None,
+            reveal_byte: None,
+            drag_moved: false,
+            drag_origin: None,
+        }
+    }
+}
+
 /// The parked-banner refusal pulse (Bug B): the moment label flashes seltint
 /// and fades out over this window (the mockup's `.pulseme.hot`, ~900ms). A
 /// handful of re-notify frames make the decay visible without a render loop.
@@ -64,7 +136,7 @@ impl Editor {
     }
 
     pub(super) fn open_strip_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.strip_name_input.is_some() {
+        if self.strip_ui.name_input.is_some() {
             return;
         }
         if self.strip.saved_sel.is_none() {
@@ -79,7 +151,7 @@ impl Editor {
             .parked
             .then(|| self.strip_named_station_at(self.strip.pos_ms))
             .flatten();
-        self.strip_name_target = seed.as_ref().map(|_| self.strip.pos_ms);
+        self.strip_ui.name_target = seed.as_ref().map(|_| self.strip.pos_ms);
         let input = cx.new(|cx| match &seed {
             Some(name) => TextField::single_selected(cx, name.clone()),
             None => TextField::single(cx, String::new()),
@@ -96,15 +168,15 @@ impl Editor {
         cx.observe(&input, |_, _, cx| cx.notify()).detach();
         let focus = input.read(cx).focus_handle.clone();
         window.focus(&focus, cx);
-        self.strip_name_input = Some(input);
+        self.strip_ui.name_input = Some(input);
         cx.notify();
     }
 
     pub(super) fn cancel_strip_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.strip_name_input.take().is_none() {
+        if self.strip_ui.name_input.take().is_none() {
             return;
         }
-        self.strip_name_target = None;
+        self.strip_ui.name_target = None;
         if !self.strip.parked && let Some(selection) = self.strip.saved_sel.take() {
             self.selected_range = selection;
         }
@@ -119,14 +191,14 @@ impl Editor {
     /// commit because naming now has its inverse — a version's name can be
     /// removed in the history panel (P13).
     pub(super) fn resolve_strip_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(input) = self.strip_name_input.as_ref() else {
+        let Some(input) = self.strip_ui.name_input.as_ref() else {
             return;
         };
         let draft = input.read(cx).content.clone();
         // Create mode: an empty draft dismisses quietly. Rename mode: an
         // emptied field IS the demotion — the writer deleted the datum,
         // and blur commits what the field holds (§3c).
-        if draft.trim().is_empty() && self.strip_name_target.is_none() {
+        if draft.trim().is_empty() && self.strip_ui.name_target.is_none() {
             self.cancel_strip_name(window, cx);
         } else {
             self.commit_strip_name(&draft, window, cx);
@@ -153,14 +225,14 @@ impl Editor {
     /// leaving must not shred the draft. (Focus and selection are the
     /// leaving path's own business.)
     pub(super) fn resolve_strip_name_draft(&mut self, cx: &mut Context<Self>) {
-        let Some(input) = self.strip_name_input.take() else {
+        let Some(input) = self.strip_ui.name_input.take() else {
             return;
         };
         let draft = input.read(cx).content.clone();
-        if !draft.trim().is_empty() || self.strip_name_target.is_some() {
+        if !draft.trim().is_empty() || self.strip_ui.name_target.is_some() {
             self.commit_strip_name_core(&draft, cx);
         }
-        self.strip_name_target = None;
+        self.strip_ui.name_target = None;
     }
 
     /// Look up the writer-named station standing exactly at `pos_ms` in the
@@ -179,7 +251,7 @@ impl Editor {
         // version. A non-empty commit renames it; an emptied one demotes it
         // to an unnamed station — the naming verb's inverse (P13). The
         // recorded state is never removed.
-        if let Some(ts) = self.strip_name_target.take() {
+        if let Some(ts) = self.strip_ui.name_target.take() {
             let Some(store) = &self.store else { return false };
             let Some(ix) = store
                 .checkpoints()
@@ -191,7 +263,7 @@ impl Editor {
             store.rename_checkpoint(ix, name);
             let now = self.strip.bake.as_ref().map_or(ts, |b| b.now_ms);
             self.strip_bake(now);
-            self.strip_name_input = None;
+            self.strip_ui.name_input = None;
             self.mark_dirty();
             cx.notify();
             return true;
@@ -230,7 +302,7 @@ impl Editor {
         }
         let now = self.strip.bake.as_ref().map_or(timestamp_ms, |b| b.now_ms);
         self.strip_bake(now);
-        self.strip_name_input = None;
+        self.strip_ui.name_input = None;
         self.dirty_since_checkpoint = false;
         self.mark_dirty();
         cx.notify();
@@ -269,8 +341,8 @@ impl Editor {
         self.strip.saved_scroll = Some(f32::from(self.scroll_top));
         self.strip.parked = false;
         self.strip.pin_ms = None;
-        self.compare_preview = None;
-        self.compare_selection = None;
+        self.compare.preview = None;
+        self.compare.selection = None;
         self.strip.pos_ms = now;
         // Pin the view to the TAIL: the strip opens where the writer just was
         // (v1 opened on the oldest screenful, playhead off-screen right). The
@@ -291,16 +363,16 @@ impl Editor {
 
     pub(super) fn close_strip_now(&mut self, cx: &mut Context<Self>) {
         self.resolve_strip_name_draft(cx);
-        self.strip_departure = None;
+        self.strip_ui.departure = None;
         self.strip.open = false;
         self.strip.parked = false;
         self.strip.scrubbing = false;
         self.strip.pin_ms = None;
-        self.compare_preview = None;
-        self.compare_selection = None;
+        self.compare.preview = None;
+        self.compare.selection = None;
         self.strip.scratch = None;
         self.strip.bake = None;
-        self.strip_pulse = None;
+        self.strip_ui.pulse = None;
         // Closing from a park is a return too: the live selection comes back.
         let returning_locus = if let Some(s) = self.strip.saved_sel.take() {
             self.selected_range = s;
@@ -316,8 +388,8 @@ impl Editor {
         // Drop any preview so the live document returns; a reveal the
         // preview never painted dies with it.
         self.history_preview = None;
-        self.strip_reveal_byte = None;
-        *self.strip_rail.borrow_mut() = None;
+        self.strip_ui.reveal_byte = None;
+        *self.strip_ui.rail.borrow_mut() = None;
         cx.notify();
     }
 
@@ -471,7 +543,7 @@ impl Editor {
         // stations (a deliberate mark), then threads (a card's path), then
         // dates, then the two lanes.
         let station_pos = station_hit_at(
-            &self.strip_station_hits.borrow(), point(px(x), px(y)));
+            &self.strip_ui.station_hits.borrow(), point(px(x), px(y)));
         if let Some(pos) = station_pos {
             if self.strip_has_past() {
                 self.strip_save_live_locus();
@@ -483,7 +555,7 @@ impl Editor {
             }
             return;
         }
-        let thread_hit = self.strip_thread_hits.borrow().iter()
+        let thread_hit = self.strip_ui.thread_hits.borrow().iter()
             .find(|hit| hit.bounds.contains(&point(px(x), px(y)))).cloned();
         if let Some(hit) = thread_hit {
             let Some(pos) = self.strip_pos_at_fabric_x(x) else { return };
@@ -506,7 +578,7 @@ impl Editor {
             // where the packed card lands beside it.
             if let Some(preview) = self.history_preview.as_ref() {
                 let rope = ropey::Rope::from_str(&preview.text);
-                self.strip_reveal_byte = Some(rope.char_to_byte(
+                self.strip_ui.reveal_byte = Some(rope.char_to_byte(
                     (anchor.round().max(0.) as usize).min(rope.len_chars()),
                 ));
             }
@@ -526,7 +598,7 @@ impl Editor {
             return;
         }
         let date_pos = self
-            .strip_date_hits
+            .strip_ui.date_hits
             .borrow()
             .iter()
             .find(|hit| hit.bounds.contains(&point(px(x), px(y))))
@@ -547,7 +619,7 @@ impl Editor {
         // whole history; the fabric below is the cloth itself — a click lands
         // on the moment UNDER the cursor, however the view is panned, and the
         // view never yanks away from what was just touched.
-        let fabric = (*self.strip_rail.borrow())
+        let fabric = (*self.strip_ui.rail.borrow())
             .is_some_and(|g| y - g.band_top > strip::RAIL_Y + 8.);
         let pos = if fabric {
             self.strip_pos_at_fabric_x(x)
@@ -569,7 +641,7 @@ impl Editor {
         self.strip.parked = true;
         self.strip.scrubbing = true;
         self.strip.scrub_fabric = fabric;
-        self.strip_drag_moved = false;
+        self.strip_ui.drag_moved = false;
         self.strip_scrub_to(pos, !fabric, cx);
     }
 
@@ -613,7 +685,7 @@ impl Editor {
     /// eyes on a passage to watch it change under the scrub); keyboard
     /// steps don't either — the hand that points gets taken there, the keys
     /// that nudge keep the eye still. Deferred to the parked layout's own
-    /// frame via `strip_reveal_byte`.
+    /// frame via `strip_ui.reveal_byte`.
     pub(super) fn strip_reveal_edit_at(&mut self, pos_ms: i64) {
         let ch = self
             .doc
@@ -636,7 +708,7 @@ impl Editor {
             return;
         };
         let rope = ropey::Rope::from_str(&preview.text);
-        self.strip_reveal_byte = Some(rope.char_to_byte(ch.min(rope.len_chars())));
+        self.strip_ui.reveal_byte = Some(rope.char_to_byte(ch.min(rope.len_chars())));
     }
 
     /// Map a rail x (window coords) → fraction of the WHOLE history → wall ms.
@@ -646,7 +718,7 @@ impl Editor {
     /// the fabric follows under it. Both this input map and the painted thumb
     /// use `strip_travel`.
     pub(super) fn strip_pos_at_rail_x(&self, x: f32) -> Option<i64> {
-        let geom = (*self.strip_rail.borrow())?;
+        let geom = (*self.strip_ui.rail.borrow())?;
         let bake = self.strip.bake.as_ref()?;
         let travel = strip_travel(geom.rail_x1 - geom.rail_x0, bake.timeline.total_work);
         if travel <= 0. {
@@ -664,7 +736,7 @@ impl Editor {
     /// resolves the sentinel against a rail width the strip only learns at
     /// paint (the geometry Rc is written per-frame).
     pub(super) fn strip_view(&self) -> f32 {
-        let Some(geom) = *self.strip_rail.borrow() else {
+        let Some(geom) = *self.strip_ui.rail.borrow() else {
             return 0.;
         };
         let Some(bake) = self.strip.bake.as_ref() else {
@@ -677,7 +749,7 @@ impl Editor {
     /// Map a fabric x (window coords) → the working px under the cursor at the
     /// CURRENT pan → wall ms. Direct manipulation of the visible cloth.
     pub(super) fn strip_pos_at_fabric_x(&self, x: f32) -> Option<i64> {
-        let geom = (*self.strip_rail.borrow())?;
+        let geom = (*self.strip_ui.rail.borrow())?;
         let bake = self.strip.bake.as_ref()?;
         let work = x - geom.rail_x0 + self.strip_view();
         if work < 0. || work > bake.timeline.total_work {
@@ -717,17 +789,17 @@ impl Editor {
         // Re-entering the past cancels a pending departure beat: the writer
         // changed her mind mid-return, and a stale StayOpen must not answer
         // for (or swallow) the next close — the rig's park-during-beat race.
-        self.strip_departure = None;
+        self.strip_ui.departure = None;
         // Every scrub voids an unconsumed reveal — it was computed for the
         // moment a CLICK parked, and must not land on whatever frame a later
         // drag or keystroke happens to paint. The discrete paths that want a
         // reveal re-arm it right after this call (§3a: one park, one reveal).
-        self.strip_reveal_byte = None;
+        self.strip_ui.reveal_byte = None;
         self.strip.pos_ms = pos_ms;
         self.strip_reconstruct(pos_ms);
         if lock {
             let view = {
-                let geom = *self.strip_rail.borrow();
+                let geom = *self.strip_ui.rail.borrow();
                 match (geom, self.strip.bake.as_ref()) {
                     (Some(g), Some(b)) => {
                         let rail_w = (g.rail_x1 - g.rail_x0).max(1.);
@@ -901,12 +973,12 @@ impl Editor {
         continuation: StripDeparture,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, started, from)) = self.strip_departure.take() {
+        if let Some((_, started, from)) = self.strip_ui.departure.take() {
             // A second departure command during the beat completes the
             // pending departure immediately — with the NEW continuation,
             // never the stale one (Esc-then-close must close, not re-run
             // "stay open").
-            self.strip_departure = Some((continuation, started, from));
+            self.strip_ui.departure = Some((continuation, started, from));
             self.finish_strip_departure(cx);
             return;
         }
@@ -921,8 +993,8 @@ impl Editor {
         self.strip.parked = false;
         self.strip.scrubbing = false;
         self.strip.pin_ms = None;
-        self.compare_preview = None;
-        self.compare_selection = None;
+        self.compare.preview = None;
+        self.compare.selection = None;
         self.strip.pos_ms = now;
         self.strip.scratch = None;
         // Re-pin the view to the tail — returning to now also returns the eye.
@@ -938,8 +1010,8 @@ impl Editor {
         // An unpainted reveal dies with the preview it aimed at — left alive,
         // the next LIVE frame would consume the past byte and drag the just-
         // restored scroll to wherever that moment's edit happened to be.
-        self.strip_reveal_byte = None;
-        self.strip_departure = Some((continuation, Instant::now(), from_ms));
+        self.strip_ui.reveal_byte = None;
+        self.strip_ui.departure = Some((continuation, Instant::now(), from_ms));
         cx.notify();
         cx.spawn(async move |this, cx| {
             for _ in 0..6 {
@@ -947,7 +1019,7 @@ impl Editor {
                     .timer(Duration::from_millis(STRIP_DEPARTURE_MS / 6))
                     .await;
                 let done = this.update(cx, |editor, cx| {
-                    if editor.strip_departure.is_none() {
+                    if editor.strip_ui.departure.is_none() {
                         return true;
                     }
                     cx.notify();
@@ -960,7 +1032,7 @@ impl Editor {
     }
 
     pub(super) fn finish_strip_departure(&mut self, cx: &mut Context<Self>) {
-        let Some((continuation, _, _)) = self.strip_departure.take() else { return };
+        let Some((continuation, _, _)) = self.strip_ui.departure.take() else { return };
         match continuation {
             StripDeparture::StayOpen => cx.notify(),
             StripDeparture::Close => self.close_strip_now(cx),
@@ -979,7 +1051,7 @@ impl Editor {
     /// alpha is a pure function of `Instant`; a short spawn loop re-notifies
     /// across the ~900ms so the flash actually decays on screen.
     pub(super) fn pulse_strip(&mut self, cx: &mut Context<Self>) {
-        self.strip_pulse = Some(Instant::now());
+        self.strip_ui.pulse = Some(Instant::now());
         cx.spawn(async move |this, cx| {
             for _ in 0..STRIP_PULSE_FRAMES {
                 cx.background_executor()
@@ -987,10 +1059,10 @@ impl Editor {
                     .await;
                 let cont = this.update(cx, |editor: &mut Editor, cx| {
                     let done = editor
-                        .strip_pulse
+                        .strip_ui.pulse
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(STRIP_PULSE_MS));
                     if done {
-                        editor.strip_pulse = None;
+                        editor.strip_ui.pulse = None;
                     }
                     cx.notify();
                     done
@@ -1016,24 +1088,24 @@ impl Editor {
         });
         if clear {
             self.strip.pin_ms = None;
-            self.compare_preview = None;
-            self.compare_selection = None;
+            self.compare.preview = None;
+            self.compare.selection = None;
         } else {
             self.strip.pin_ms = Some(pos_ms);
             self.strip.pin_words = self.strip_word_count_at(pos_ms);
             // Shift-click remains an expert entrance. If it targets the
             // parked frame, cache exactly the already reconstructed state.
             // An arbitrary A is materialized once by the same replay helper.
-            self.compare_preview = if pos_ms == self.strip.pos_ms {
+            self.compare.preview = if pos_ms == self.strip.pos_ms {
                 self.history_preview.clone()
             } else {
                 self.strip_preview_at(pos_ms)
             };
-            self.compare_show_b = false;
-            self.compare_active_b = false;
-            self.compare_scroll_a = ScrollHandle::new();
-            self.compare_scroll_b = ScrollHandle::new();
-            self.compare_selection = None;
+            self.compare.show_b = false;
+            self.compare.active_b = false;
+            self.compare.scroll_a = ScrollHandle::new();
+            self.compare.scroll_b = ScrollHandle::new();
+            self.compare.selection = None;
         }
         cx.notify();
     }
@@ -1044,19 +1116,19 @@ impl Editor {
         }
         self.strip.pin_ms = Some(self.strip.pos_ms);
         self.strip.pin_words = self.strip.words_at;
-        self.compare_preview = self.history_preview.clone();
-        self.compare_show_b = false;
-        self.compare_active_b = false;
-        self.compare_scroll_a = ScrollHandle::new();
-        self.compare_scroll_b = ScrollHandle::new();
-        self.compare_selection = None;
+        self.compare.preview = self.history_preview.clone();
+        self.compare.show_b = false;
+        self.compare.active_b = false;
+        self.compare.scroll_a = ScrollHandle::new();
+        self.compare.scroll_b = ScrollHandle::new();
+        self.compare.selection = None;
         cx.notify();
     }
 
     pub(super) fn strip_done_comparing(&mut self, cx: &mut Context<Self>) {
         self.strip.pin_ms = None;
-        self.compare_preview = None;
-        self.compare_selection = None;
+        self.compare.preview = None;
+        self.compare.selection = None;
         cx.notify();
     }
 
@@ -1152,7 +1224,7 @@ impl Editor {
     /// document — design §3); the view offset varies, the bake stays frozen.
     pub(super) fn strip_pan(&mut self, d: f32, cx: &mut Context<Self>) {
         let max = {
-            let geom = *self.strip_rail.borrow();
+            let geom = *self.strip_ui.rail.borrow();
             match (geom, self.strip.bake.as_ref()) {
                 (Some(g), Some(b)) => {
                     Some((b.timeline.total_work - (g.rail_x1 - g.rail_x0)).max(0.))
@@ -1204,7 +1276,7 @@ impl Editor {
         let words = format!("{} words", format_thousands(self.strip.words_at));
         // The refusal pulse: seltint (0xC8A951 @ .33) decaying to 0 across the
         // pulse window — a pure function of the stored Instant.
-        let pulse_a = self.strip_pulse.map_or(0., |t| {
+        let pulse_a = self.strip_ui.pulse.map_or(0., |t| {
             let e = t.elapsed().as_millis() as f32 / STRIP_PULSE_MS as f32;
             (0.33 * (1. - e)).clamp(0., 0.33)
         });
@@ -1246,7 +1318,7 @@ impl Editor {
 
 /// The strip's painted rail geometry (WINDOW coords), captured each paint so
 /// the scrub mouse handlers map a pointer against the SAME bounds the fabric
-/// drew (see `Editor::strip_rail`).
+/// drew (see `strip_ui.rail`).
 #[derive(Clone, Copy)]
 pub struct StripGeom {
     pub(super) rail_x0: f32,
@@ -1454,7 +1526,7 @@ impl Editor {
             strip::format_readout(now_ms, self.word_count, now_ms)
         };
         let now_label = "Now";
-        let now_label_w = match self.strip_now_w.get() {
+        let now_label_w = match self.strip_ui.now_w.get() {
             Some(w) => w,
             None => {
                 let now_run = TextRun {
@@ -1467,7 +1539,7 @@ impl Editor {
                 };
                 let w = f32::from(window.text_system()
                     .shape_line(now_label.into(), px(11.), &[now_run], None).width());
-                self.strip_now_w.set(Some(w));
+                self.strip_ui.now_w.set(Some(w));
                 w
             }
         };
@@ -1521,7 +1593,7 @@ impl Editor {
         let verb_interval = (free_interval - if parked { restore_w + 6. } else { 0. }).max(0.);
         let dock_tier = strip_dock_tier(verb_interval);
         let composer_w = verb_interval.min(280.);
-        let center_w = if self.strip_name_input.is_some() {
+        let center_w = if self.strip_ui.name_input.is_some() {
             composer_w
         } else if comparing {
             measure_text("Done comparing", 11.) + 12.
@@ -1537,7 +1609,7 @@ impl Editor {
         let dock_w = center_w + if parked { restore_w + 6. } else { 0. };
         let dock = strip_dock_geometry(
             playhead_x, dock_w, readout_r, dock_right_edge,
-            self.strip_name_input.is_some());
+            self.strip_ui.name_input.is_some());
 
         // Recessed data. It has no border, hover, or pointer semantics.
         let chip = |label: SharedString, bright: bool| {
@@ -1692,7 +1764,7 @@ impl Editor {
                     }),
                 ),
             )
-        } else if let Some(input) = self.strip_name_input.clone() {
+        } else if let Some(input) = self.strip_ui.name_input.clone() {
             let empty = input.read(cx).content.is_empty();
             div()
                 .relative()
@@ -1775,8 +1847,8 @@ impl Editor {
                     cx.listener(|editor, ev: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         editor.resolve_strip_name(window, cx);
-                        editor.strip_drag_origin = Some(ev.position);
-                        editor.strip_drag_moved = false;
+                        editor.strip_ui.drag_origin = Some(ev.position);
+                        editor.strip_ui.drag_moved = false;
                         editor.strip_park_at_x(
                             f32::from(ev.position.x),
                             f32::from(ev.position.y),
@@ -1788,21 +1860,21 @@ impl Editor {
                 .on_mouse_move(cx.listener(|editor, ev: &MouseMoveEvent, _, cx| {
                     if !editor.strip.scrubbing {
                         let station = station_hit_at(
-                            &editor.strip_station_hits.borrow(), ev.position);
-                        let thread = editor.strip_thread_hits.borrow().iter()
+                            &editor.strip_ui.station_hits.borrow(), ev.position);
+                        let thread = editor.strip_ui.thread_hits.borrow().iter()
                             .find(|hit| hit.bounds.contains(&ev.position))
                             .map(|hit| hit.card_id);
-                        if thread != editor.strip_hover_thread {
-                            editor.strip_hover_thread = thread;
+                        if thread != editor.strip_ui.hover_thread {
+                            editor.strip_ui.hover_thread = thread;
                             cx.notify();
                         }
                         let hover = editor
-                            .strip_date_hits
+                            .strip_ui.date_hits
                             .borrow()
                             .iter()
                             .find(|hit| hit.bounds.contains(&ev.position))
                             .map(|hit| hit.at_ms);
-                        let well = editor.strip_well_hits.borrow().iter()
+                        let well = editor.strip_ui.well_hits.borrow().iter()
                             .find(|hit| hit.bounds.contains(&ev.position))
                             .map(|hit| hit.start_ms);
                         if station != editor.strip.hover_station_ms
@@ -1816,10 +1888,10 @@ impl Editor {
                         }
                     }
                     if editor.strip.scrubbing && ev.pressed_button == Some(MouseButton::Left) {
-                        if let Some(origin) = editor.strip_drag_origin {
+                        if let Some(origin) = editor.strip_ui.drag_origin {
                             let dx = f32::from(ev.position.x - origin.x);
                             let dy = f32::from(ev.position.y - origin.y);
-                            editor.strip_drag_moved |= dx * dx + dy * dy >= 9.;
+                            editor.strip_ui.drag_moved |= dx * dx + dy * dy >= 9.;
                         }
                         let fabric = editor.strip.scrub_fabric;
                         let pos = if fabric {
@@ -1841,11 +1913,11 @@ impl Editor {
                             if settled != editor.strip.pos_ms {
                                 editor.strip_scrub_to(settled, false, cx);
                             }
-                            if !editor.strip_drag_moved {
+                            if !editor.strip_ui.drag_moved {
                                 editor.strip_reveal_edit_at(editor.strip.pos_ms);
                             }
                         }
-                        editor.strip_drag_origin = None;
+                        editor.strip_ui.drag_origin = None;
                         cx.notify();
                     }),
                 )
@@ -1858,11 +1930,11 @@ impl Editor {
                             if settled != editor.strip.pos_ms {
                                 editor.strip_scrub_to(settled, false, cx);
                             }
-                            if !editor.strip_drag_moved {
+                            if !editor.strip_ui.drag_moved {
                                 editor.strip_reveal_edit_at(editor.strip.pos_ms);
                             }
                         }
-                        editor.strip_drag_origin = None;
+                        editor.strip_ui.drag_origin = None;
                         cx.notify();
                     }),
                 )
@@ -1870,7 +1942,7 @@ impl Editor {
                     MouseButton::Middle,
                     cx.listener(|editor, ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        let on_rail = (*editor.strip_rail.borrow()).is_some_and(|geom| {
+                        let on_rail = (*editor.strip_ui.rail.borrow()).is_some_and(|geom| {
                             let y = f32::from(ev.position.y);
                             y >= geom.band_top
                                 && y - geom.band_top <= strip::RAIL_Y + 8.
@@ -2080,7 +2152,7 @@ impl Element for StripElement {
                 }
             }
         }
-        *editor.strip_thread_hits.borrow_mut() = thread_hits;
+        *editor.strip_ui.thread_hits.borrow_mut() = thread_hits;
         let shape = |text: &str, size: f32, color: u32, w: &mut Window| {
             let run = TextRun {
                 len: text.len(),
@@ -2116,7 +2188,7 @@ impl Element for StripElement {
             } else {
                 wx + 3.
             };
-            if let Some(now_w) = editor.strip_now_w.get()
+            if let Some(now_w) = editor.strip_ui.now_w.get()
                 && let NowHome::Selvage(now_x) = strip_now_home(tail_x, now_w, rail_x1)
                 && lx < now_x + now_w
                 && now_x < lx + f32::from(line.width)
@@ -2165,7 +2237,7 @@ impl Element for StripElement {
                 bounds, tick_x, at_ms: st.at_ms, rank: st.rank,
             });
         }
-        *editor.strip_station_hits.borrow_mut() = station_hits;
+        *editor.strip_ui.station_hits.borrow_mut() = station_hits;
         // Date lane — thinned by real shaped width: a checkpoint-dense era
         // packs several day-firsts into a few px, and overprinted labels read
         // as one smear ("Tue 23 JulToday"). The LAST date always survives a
@@ -2224,7 +2296,7 @@ impl Element for StripElement {
                 at_ms: date.at_ms.expect("date text carries a sitting target"),
             });
         }
-        *editor.strip_date_hits.borrow_mut() = date_hits;
+        *editor.strip_ui.date_hits.borrow_mut() = date_hits;
         let mut wells = Vec::new();
         let mut well_hits = Vec::new();
         for datum in &bake.well_data {
@@ -2250,7 +2322,7 @@ impl Element for StripElement {
             wells.push(StripText { origin, line, at_ms: None });
             well_hits.push(StripWellHit { bounds, start_ms: datum.start_ms });
         }
-        *editor.strip_well_hits.borrow_mut() = well_hits;
+        *editor.strip_ui.well_hits.borrow_mut() = well_hits;
         StripPrepaint {
             rail_x0,
             rail_x1,
@@ -2291,7 +2363,7 @@ impl Element for StripElement {
         let band_top = prepaint.band_top;
         // Hand the geometry to the scrub mouse handlers (interior mutability
         // through the shared Rc — never an entity write).
-        *editor.strip_rail.borrow_mut() = Some(StripGeom {
+        *editor.strip_ui.rail.borrow_mut() = Some(StripGeom {
             rail_x0,
             rail_x1,
             band_top,
@@ -2325,7 +2397,7 @@ impl Element for StripElement {
         };
         let view = prepaint.view;
         let total = bake.timeline.total_work;
-        let pos = editor.strip_departure.map_or(editor.strip.pos_ms, |(_, start, from)| {
+        let pos = editor.strip_ui.departure.map_or(editor.strip.pos_ms, |(_, start, from)| {
             if editor.config.reduce_motion {
                 editor.strip.pos_ms
             } else {
@@ -2416,7 +2488,7 @@ impl Element for StripElement {
         // terminal where it closed. Open threads run quieter than closed
         // ones ended: eight open questions must not grid the cloth.
         for t in &bake.threads {
-            let hovered = editor.strip_hover_thread == Some(t.card_id);
+            let hovered = editor.strip_ui.hover_thread == Some(t.card_id);
             let alpha = if hovered { 0.72 } else if t.open { 0.28 } else { 0.42 };
             for (segment_ix, segment) in t.segments.iter().enumerate() {
                 for (pair_ix, pair) in segment.windows(2).enumerate() {

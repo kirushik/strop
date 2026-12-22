@@ -353,16 +353,6 @@ enum AuxSlot {
 
 pub struct Editor {
     focus_handle: FocusHandle,
-    /// The raised flank's own keyboard focus (A1, the ctrl-. deliberate path):
-    /// focus lands here so arrows navigate cells and Enter fires. Passive raise
-    /// never touches it — it claims no focus and reroutes no keystroke.
-    flank_focus_handle: FocusHandle,
-    /// Is focus currently INSIDE the flank (ctrl-. entered)? Drives the cell
-    /// focus ring and the on-key navigation; Escape (`exit_flank`) clears it.
-    flank_focused: bool,
-    /// The focused cell index within the flank grid's flat cell order
-    /// (`flank_cells`) while `flank_focused`.
-    flank_focus_cell: usize,
     quit_focus: FocusHandle,
     /// Text + formatting with unified transaction history. Marks persist
     /// via Store::save_with_marks at save time.
@@ -395,78 +385,20 @@ pub struct Editor {
     /// Last pointer position during a drag, for edge autoscrolling.
     drag_point: Option<Point<Pixels>>,
     autoscroll_active: bool,
-    /// Pointer-owned space-rail state. The offset keeps a thumb press under
-    /// the hand; a track press uses half the thumb and therefore warps and
-    /// grabs in the same synchronous gesture.
-    space_drag_offset: Option<f32>,
-    space_hover: bool,
-    space_hover_mark: Option<usize>,
-    space_readout_fade: Option<u64>,
-    space_readout_seq: u64,
     cursor_visible: bool,
     last_input: Instant,
     /// Durable layer; edits mirror into it, a background task saves when idle.
     store: Option<Store>,
-    /// Lazy birth (a .md opened without a sibling .strop): the imported
-    /// state, held here instead of seeded into the store, so glancing at a
-    /// Markdown file creates NOTHING on disk. The first persistent mutation
-    /// takes it (`materialize_store`), seeds the store and seals "Started"
-    /// with this state — the journal-era birth checkpoint. While this is
-    /// `Some`, `save_now` refuses to touch the filesystem.
-    pending_birth: Option<(String, SpanSet, BlockMap)>,
-    store_dirty: bool,
-    /// Loro export stays on this thread; only immutable bytes cross into the
-    /// ordered filesystem worker.
-    save_worker: Option<SaveWorker>,
-    save_revision: SaveRevision,
-    latest_save: LatestSave<PendingSave>,
-    /// A failed autosave stays dirty but backs off instead of synchronously
-    /// reserializing the document every one-second heartbeat.
-    save_retry_at: Option<Instant>,
-    save_retry_delay: Duration,
-    /// Visible durability warning; stderr is often invisible for a desktop
-    /// launch and must never be the only sign that edits are not landing.
-    save_error: Option<String>,
-    /// A close request is a small state machine, not an irrevocable event:
-    /// the window remains alive until the newest generation reaches disk.
-    quit_guard: QuitGuard,
-    /// Someone else's bytes stand in our file (`ChangedOnDisk`): the next
-    /// quiet moment merges them (`merge_changed_file`).
-    file_changed: bool,
-    file_news: Option<FileNews>,
     /// The document got a new name outside a gesture that holds a window.
     retitle: bool,
-    /// This window has nothing more to say to its file: the quit that
-    /// follows must neither write it nor salvage a copy.
-    file_released: bool,
     /// Our claim on the document (single_instance.rs) — moved along when
     /// the document is renamed.
     instance: Option<crate::single_instance::InstanceGuard>,
     /// Where the last Markdown export went, and what it left there.
     last_export: Option<(std::path::PathBuf, DiskCopy)>,
-    /// The "Saving before closing" veil earns its pixels only when the
-    /// final save is still pending after `QUIT_VEIL_DELAY` — most closes
-    /// finish first and never flash a frame of chrome. Armed by a timer,
-    /// never by `request_quit` itself.
-    quit_veil: bool,
     /// History mode (rewind v2): list + read-only diff preview.
     history_view: Option<HistoryView>,
     history_preview: Option<PreviewDoc>,
-    /// Compare's immutable A state. B remains `history_preview`, preserving
-    /// the established incremental scrub path and its frozen bake.
-    compare_preview: Option<PreviewDoc>,
-    compare_show_b: bool,
-    compare_active_b: bool,
-    compare_scroll_a: ScrollHandle,
-    compare_scroll_b: ScrollHandle,
-    /// (A's pin ms, B's scrub ms, baked marks) — a cache slot the draw
-    /// pass shares, not an API type worth an alias.
-    #[allow(clippy::type_complexity)]
-    compare_alignment: std::rc::Rc<std::cell::RefCell<Option<(
-        i64, i64, Vec<strop_core::diff::ParagraphMark>)>>>,
-    compare_hover_mark: Option<usize>,
-    /// Quotable-past selection in the reading room: side B?, byte range.
-    compare_selection: Option<(bool, Range<usize>)>,
     /// A legacy-checkpoint backfill is in flight (one at a time; the result
     /// persists, so it can never need to run twice for the same file).
     history_backfill_running: bool,
@@ -482,82 +414,18 @@ pub struct Editor {
     /// `active_note` + `composing_note` + `note_input`, so they cannot drift
     /// out of sync (see `CardFocus`).
     focus: CardFocus,
-    /// AI pass lifecycle. Running state lives on the editor control/menu;
-    /// only setup and actionable failures render outside that anchor in 0.2.
-    ai_status: Option<AiStatus>,
-    /// The last valid empty result. Its button marker remains until the
-    /// attached menu closes; the menu's quiet data row remains until the next
-    /// read supersedes it. "Acknowledged" is interaction, never gaze tracking.
-    ai_empty_result: Option<AiEmptyResult>,
-    /// Whole-manuscript language resolution is provider-independent and shared
-    /// by every selection until either the document or [ai].language changes.
-    ai_language_cache: Option<AiLanguageCache>,
-    /// Bumped on every run and on cancel: an in-flight response from an
-    /// older generation is silently dropped.
-    ai_generation: u64,
-    /// The blocking ureq worker outlives UI cancellation. Keep its slot until
-    /// it really returns so cancel/re-ask cannot stack background requests.
-    ai_worker_active: bool,
-    /// At most one replacement read waits for that unabortable worker.
-    queued_ai_pass: Option<PassKind>,
-    /// Monotonic review-pass counter; each successful diagnosis pass bumps it
-    /// and stamps its new cards' `pass_id`, so a later pass can rest older ones.
-    diagnosis_pass: u64,
-    /// What the last pass was, so an error card's Retry can repeat it exactly
-    /// (believing / doubting / a diagnosis at its pinned depth).
-    last_pass: PassKind,
-    /// A pass the writer asked for before a provider existed. Finishing setup —
-    /// the panel's Save, or the one-click local-model path — consumes it and
-    /// runs THIS pass, so the request that *triggered* setup is the request
-    /// that gets answered (no "now press ctrl-shift-d again" dead end). Carries
-    /// the full `PassKind`, so a doubting/menu request survives the detour.
-    pending_pass: Option<PassKind>,
-    /// A completed pass whose results arrived MID-TYPING-BURST: integrating
-    /// would pop squiggles into the very sentence being typed and re-pack the
-    /// lane — an involuntary peripheral onset (attention-motion.md §2). Held
-    /// un-anchored (raw `Diagnosis` quotes, so anchoring runs against the
-    /// text as it stands at reveal, not at arrival) until the burst ends
-    /// (`TYPING_LULL`) or the writer turns away (scroll, door). This is the
-    /// WHOLE reveal clock: one rule, no gaze tracking, no idle timers.
-    deferred_pass: Option<DeferredPass>,
+    space: SpaceRail,
+    lane: Lane,
+    omni: Omni,
+    flanks: Flanks,
+    strip_ui: StripUi,
+    compare: CompareRoom,
+    ai: AiRun,
+    saving: Saving,
     /// When the prose text last changed (set at the `sync_mutations`
     /// chokepoint — real buffer ops only, not caret moves or card clicks).
-    /// `deferred_pass` reads it to tell a live typing burst from a lull.
+    /// `ai.deferred` reads it to tell a live typing burst from a lull.
     last_text_edit: Option<Instant>,
-    /// Cards from the pass that JUST landed (`integrate_pass`), still inside
-    /// their entrance fade (`CARD_APPEAR`). Cleared by a timer right after the
-    /// fade completes, so a later scroll-out/in can never replay the entrance.
-    /// Writer notes never enter here — your own keystroke is instant.
-    appearing: std::collections::HashSet<u64>,
-    /// Ghosts of just-resolved cards, mid exit-fade (`CARD_RESOLVE`): the
-    /// rendered snapshot + when it started. Painted UNDER the live lane,
-    /// non-interactive, dropped by a timer (and by any scroll — the snapshot
-    /// is viewport-frozen). The note itself resolved instantly; this is
-    /// presentation only, so nothing here can leak back into the model.
-    departing: Vec<(MarginCard, Instant)>,
-    /// Re-pack moves in flight, card id → its slide (`CardMove`). Fed by
-    /// `update_lane_motion` (the render pre-pass that diffs the lane between
-    /// frames); read by `render_margin`, which offsets each moving card from
-    /// its CURRENT target. Presentation only — the packer's output is always
-    /// the truth; this is just how the eye is walked from the old truth to
-    /// the new one. Cleared wholesale on any snap frame (scroll, composer
-    /// growth, typing burst): motion yields to the writer's own movement.
-    moving: std::collections::HashMap<u64, CardMove>,
-    /// Each visible card's last settled CONTENT-SPACE top (viewport top +
-    /// scroll) — what `update_lane_motion` diffs the current pack against to
-    /// tell a discrete re-pack (tween it) from scroll (already 1:1).
-    lane_tops: std::collections::HashMap<u64, f32>,
-    /// The scroll offset `lane_tops` was recorded at; a change marks the
-    /// frame as a scroll frame (snap, never tween).
-    lane_scroll: f32,
-    /// The viewport size ditto: a resize drag reflows the prose and re-clamps
-    /// the lane continuously — snap through it, never chase it with tweens.
-    lane_viewport: (f32, f32),
-    /// Session-monotonic count of re-pack slides ever started — the rig
-    /// asserts "a resolve moved the survivors" against this instead of racing
-    /// the 200ms window with a live `moving` snapshot (a cold first launch
-    /// made that dump miss the flight and flake).
-    moves_started: u64,
     /// The door (DESIGN §4.4; core-loop research: separate GENERATE from
     /// EVALUATE). `true` = drafting, door closed: the editorial margin goes
     /// quiet so a writing burst is never pulled into evaluation by its own
@@ -568,38 +436,6 @@ pub struct Editor {
     /// ctrl-m notes are NEVER hidden — the door quiets the editor, not the
     /// writer's marginalia. In-memory (per session), no stored mode.
     drafting: bool,
-    /// The omnibox (DESIGN §2-omnibox, PLAN.md E1): one summoned-not-mounted
-    /// top-centre field that finds (plain), runs commands (`>`) or jumps to
-    /// headings (`@`). `palette_*` is its backing state across all modes.
-    palette_input: Option<Entity<TextField>>,
-    /// The strip's inline "Name this version" composer (§3c).
-    strip_name_input: Option<Entity<TextField>>,
-    /// `Some(timestamp)` while the composer RENAMES the writer-named version
-    /// parked under the playhead (§3c): commit renames, an emptied commit
-    /// demotes. `None` = the create mode.
-    strip_name_target: Option<i64>,
-    palette_selected: usize,
-    /// The omni-list's scroll state (`render_omni`'s "omni-list" div),
-    /// persisted across frames so it survives the per-frame rebuild. Mouse
-    /// wheel scrolling drives it directly (GPUI's normal `track_scroll`
-    /// wiring); keyboard navigation additionally nudges it via
-    /// `omni_scroll_into_view` so the selected row can't wander past the
-    /// visible window — a `scroll_to_item` request is a no-op when the row
-    /// is already on-screen, so it never fights a manual wheel scroll.
-    omni_scroll: ScrollHandle,
-    /// Mirror of the palette query (debug_cursor has no `cx` to read the
-    /// input entity); maintained by the palette's observe hook.
-    palette_query: String,
-    /// The selection the omnibar opened on (06 §1, critique S3/P13): the
-    /// find preview walks `selected_range` across matches as you type, so
-    /// Esc must walk it home — cancel restores this, Enter-executed jumps
-    /// don't (travel was the point), and click-away doesn't either (the
-    /// click placed a new caret on purpose).
-    omni_return: Option<Range<usize>>,
-    /// Per-command execution counts (DESIGN §3.3, hit-frequency
-    /// ordering): loaded from disk at palette open, written through on
-    /// every palette execution — the palette becomes *your* instrument.
-    palette_freq: HashMap<String, u32>,
     /// In-titlebar document rename (PLAN.md E2).
     doc_rename_input: Option<Entity<TextField>>,
     /// A refused rename stays witnessed beside the still-open field.
@@ -615,13 +451,6 @@ pub struct Editor {
     /// Bumped on every panel-spawned request and on close, so a stale
     /// test/list response from a closed panel is dropped silently.
     ai_settings_generation: u64,
-    /// Replace field (ctrl-h adds it under the omnibox query): Enter on it
-    /// replaces the current match; the All button replaces every match (one
-    /// undo). The current-match index is `palette_selected` (find mode).
-    replace_input: Option<Entity<TextField>>,
-    /// Replace All's result data, kept in the initiating omnibar until the
-    /// query/replacement changes or the surface closes.
-    replace_result: Option<String>,
     /// Rename-in-place for a history row: (entry index, composer).
     rename_input: Option<(usize, Entity<TextField>)>,
     /// Alt-text composer for an image block: (block index, composer).
@@ -661,26 +490,6 @@ pub struct Editor {
     /// glued flush under the titlebar control. A bool-toggled overlay, light-
     /// dismissed like the narrow-notes panel it borrows its anchoring from.
     editor_menu_open: bool,
-    /// LAW 1 (papercuts-2026-07 §1): flank visibility is a DERIVED predicate
-    /// (`flanks_visible`), never a mouse-up-only flag. These three facts feed it:
-    ///
-    /// `flank_risen` — the settle latch: true once a non-empty selection has sat
-    /// still for one `FLANK_SETTLE_MS` beat (`arm_flank_settle`). Sticky: it
-    /// gates only the FIRST rise, so once up the flanks track growth without
-    /// re-gating; it drops only when the selection collapses to empty.
-    flank_risen: bool,
-    /// The LATCH: set by focus-/text-moving verbs (annotate, aside, exile) and by
-    /// Escape/collapse; cleared ONLY when the selection genuinely CHANGES (an
-    /// unchanged restored selection keeps it — no post-commit re-offer). Style
-    /// toggles never set it, so the flanks stay up over a styled selection.
-    flank_latched: bool,
-    /// The pending settle beat: `Some(t)` while a fresh non-empty selection is
-    /// waiting out its 250 ms. Only the timer whose captured `t` still matches
-    /// flips `flank_risen`, so a later extension's beat supersedes a stale one.
-    flank_settle: Option<Instant>,
-    /// The selection range last seen by the flank logic — the change detector for
-    /// the latch (a restore to the identical range is not a change).
-    flank_sel: Range<usize>,
     /// The left flank's link argument-field (docs/impl/03-flanks.md §0.1,
     /// review B2 + findings 59/88): the URL editor opened from the grid's link
     /// cell. It CAPTURES the target CHAR range at open — never a re-read of
@@ -721,15 +530,6 @@ pub struct Editor {
     /// and hides instantly on leave (surfaces-attention 5); a 150ms departing
     /// ghost carries the light out.
     prov_rest: Option<(u64, Instant)>,
-    /// The provenance row visible on the last motion-diffed frame (its lane
-    /// id) — an appear/disappear/anchor change is caret travel, and the lane
-    /// SNAPS around it (never slides against the writer's own movement).
-    lane_prov_last: Option<u64>,
-    /// Whether the fixed recovery surface owned the top of the lane on the
-    /// last motion-diffed frame. Its arrival/departure changes the lane floor;
-    /// cards snap around that ownership hand-off so they never travel through
-    /// the recovery surface while re-packing.
-    lane_recovery_last: bool,
     /// The park receipt's origin ghost, `None` at rest (see `ParkGhost`).
     park_ghost: Option<(ParkGhost, Instant)>,
     /// The graveyard tail section (docs/impl/02-asides.md §4, Bug B): entries
@@ -748,21 +548,13 @@ pub struct Editor {
     arrival_flash: Option<Instant>,
     /// One-shot blink of the graveyard bar on an exile (a fresh cut filed).
     grave_flash: Option<Instant>,
-    /// One-shot pulse of the parked history banner's moment label (Bug B): an
-    /// edit attempt while previewing the past does NOTHING to the text and
-    /// flashes this instead — the mockup's `.pulseme.hot` (seltint, ~900ms
-    /// fade-out). The read-only mode is visible and its refusal is legible
-    /// (P2/P4). `None` at rest; the fade alpha is a pure function of elapsed.
-    strip_pulse: Option<Instant>,
-    /// Continuation waiting behind the exit law's real-present-frame beat.
-    strip_departure: Option<(StripDeparture, Instant, i64)>,
     /// One-shot blink of a manuscript paragraph (the `originflash` idiom): the
     /// block containing this char offset tints briefly. Set by "show origin"
     /// (reveal where a cut came from) and by Put back (the passage returned).
     /// Painted LIVE (read in `paint`), so it clears on the next frame without a
     /// layout rebuild. `None` at rest.
     para_flash: Option<(usize, Instant)>,
-    /// store_dirty was set at least once this session — a plain "did the writer
+    /// saving.dirty was set at least once this session — a plain "did the writer
     /// touch this document" flag (the rig's `edits=` tag). Re-entry via the
     /// intent question was retired (impl 04 §1); this now only reports activity.
     session_had_edits: bool,
@@ -782,60 +574,17 @@ pub struct Editor {
     /// scheduling that tore the renderer's per-frame sprite bookkeeping —
     /// the cross-surface glyph corruption of 2026-06-12.
     zone_row_bounds: std::rc::Rc<std::cell::RefCell<HashMap<usize, Bounds<Pixels>>>>,
-    /// Measured margin-card heights, keyed by content hash (see
-    /// `refresh_card_heights`). A diagnosis's content is immutable and a note's
-    /// changes only at a composer commit, so a card's real shaped height is
-    /// measured once at the lane width and cached — replacing the char-count
-    /// estimate that under-sized tall cards and let them overlap. Read by
-    /// `margin_cards`; refreshed in `render`, where the text system is in hand.
-    card_heights: HashMap<u64, f32>,
-    /// The actively-composed note's live height — its composer text changes
-    /// every keystroke, so it can't ride the content-hash cache. Measured each
-    /// frame in `refresh_card_heights`; `None` when no note is composing.
-    active_card_height: Option<f32>,
     last_frame: Option<TextFrame>,
     /// The history strip (P1 — docs/impl/01-history-strip.md): the bottom
     /// seek-bar surface. `strip.open` gates its overlay; `strip.parked` drives
     /// the read-only preview + the Restore/Now controls. The immutable bake
     /// and the mutable scrub state live apart inside it (the stability law).
     strip: Strip,
-    /// The strip's painted rail geometry (WINDOW coords), captured every paint
-    /// so the scrub mouse handlers map a pointer x → working px → pos_ms
-    /// against the SAME bounds the fabric drew — CSD-inset-safe without any
-    /// re-derivation. `Rc<RefCell>`, never entity state: it is written from
-    /// inside the draw pass (the 2026-06-12 corruption rule, like
-    /// `zone_row_bounds`).
-    strip_rail: std::rc::Rc<std::cell::RefCell<Option<StripGeom>>>,
-    /// The Now chip's shaped label width — a constant per session, so it
-    /// is measured once instead of on every open-strip render (review
-    /// finding). Whoever localizes the label owns invalidating this.
-    strip_now_w: std::cell::Cell<Option<f32>>,
-    /// Painted date-control bounds and sitting targets, from strip prepaint.
-    strip_date_hits: std::rc::Rc<std::cell::RefCell<Vec<StripDateHit>>>,
-    /// Painted station label/tick targets, resolved before dates and lanes.
-    strip_station_hits: std::rc::Rc<std::cell::RefCell<Vec<StripStationHit>>>,
-    /// Plain wide-well datum hover bounds (never click targets).
-    strip_well_hits: std::rc::Rc<std::cell::RefCell<Vec<StripWellHit>>>,
-    /// Painted thread-segment targets (§1e: threads answer the hand).
-    strip_thread_hits: std::rc::Rc<std::cell::RefCell<Vec<StripThreadHit>>>,
-    strip_hover_thread: Option<u64>,
     past_card_focus: Option<(u64, Instant)>,
     /// Rig witness: "Now" stamps the parked margin actually BUILT this
     /// render — counted at the element, not recomputed from the model, so
     /// deleting the stamp fails the gate while the skeleton flag survives.
     past_stamps: std::cell::Cell<usize>,
-    /// One-shot: reveal this PREVIEW byte once the parked layout exists.
-    /// Computing a y against `last_frame` at click time reads the PREVIOUS
-    /// moment's geometry — the reveal must wait for its own frame.
-    strip_reveal_byte: Option<usize>,
-    /// Did the current lane gesture actually DRAG? A click reveals the
-    /// moment's edit site (§3a); a drag never yanks the eye — the writer
-    /// parked it on a passage to watch it change.
-    strip_drag_moved: bool,
-    /// Window-space origin of a rail gesture. Motion under 3px remains a
-    /// click; in particular, releasing a scrub over the desk must not turn
-    /// the desk's discrete return gesture into a drag exit.
-    strip_drag_origin: Option<Point<Pixels>>,
     /// The cold read (impl 05 Wave B): the writer-invoked, read-only, paged
     /// takeover — the reading room. `Some` while the room is up; beside
     /// `history_preview` per the state-on-Editor + render-switch precedent.
@@ -900,9 +649,6 @@ impl Editor {
     pub fn new(cx: &mut Context<Self>, text: &str, spans: SpanSet, blocks: BlockMap) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
-            flank_focus_handle: cx.focus_handle(),
-            flank_focused: false,
-            flank_focus_cell: 0,
             quit_focus: cx.focus_handle(),
             word_count: count_words([text].into_iter()),
             doc: Document::new(text, spans, blocks),
@@ -919,86 +665,39 @@ impl Editor {
             autoscroll_request: false,
             drag_point: None,
             autoscroll_active: false,
-            space_drag_offset: None,
-            space_hover: false,
-            space_hover_mark: None,
-            space_readout_fade: None,
-            space_readout_seq: 0,
             cursor_visible: true,
             last_input: Instant::now(),
             store: None,
-            pending_birth: None,
-            store_dirty: false,
-            save_worker: None,
-            save_revision: SaveRevision(0),
-            latest_save: LatestSave::default(),
-            save_retry_at: None,
-            save_retry_delay: Duration::from_secs(1),
-            save_error: None,
-            quit_guard: QuitGuard::Idle,
-            file_changed: false,
-            file_news: None,
             retitle: false,
-            file_released: false,
             instance: None,
             last_export: None,
-            quit_veil: false,
             history_view: None,
             history_preview: None,
-            compare_preview: None,
-            compare_show_b: false,
-            compare_active_b: false,
-            compare_scroll_a: ScrollHandle::new(),
-            compare_scroll_b: ScrollHandle::new(),
-            compare_alignment: std::rc::Rc::new(std::cell::RefCell::new(None)),
-            compare_hover_mark: None,
-            compare_selection: None,
             history_backfill_running: false,
             dirty_since_checkpoint: false,
             image_assets: HashMap::new(),
             config: Config::default(),
             focus: CardFocus::Idle,
-            ai_status: None,
-            ai_empty_result: None,
-            ai_language_cache: None,
-            pending_pass: None,
-            deferred_pass: None,
+            space: SpaceRail::new(),
+            lane: Lane::new(),
+            omni: Omni::new(),
+            flanks: Flanks::new(cx),
+            strip_ui: StripUi::new(),
+            compare: CompareRoom::new(),
+            ai: AiRun::new(),
+            saving: Saving::new(),
             last_text_edit: None,
-            appearing: std::collections::HashSet::new(),
-            departing: Vec::new(),
-            moving: std::collections::HashMap::new(),
-            lane_tops: std::collections::HashMap::new(),
-            lane_scroll: 0.,
-            lane_viewport: (0., 0.),
-            moves_started: 0,
             // Door closed by default: every document opens to write, not to
             // be judged (protects re-entry — the warm-up re-read that slides
             // into line-editing). The tutorial opens it (main.rs); so does a
             // pass.
             drafting: true,
-            ai_generation: 0,
-            ai_worker_active: false,
-            queued_ai_pass: None,
-            diagnosis_pass: 0,
-            // Never read before the first pass sets it (Retry only exists after
-            // a pass ran); a plain line diagnosis is the sensible default.
-            last_pass: PassKind::Diagnostic("line".to_owned()),
-            palette_input: None,
-            strip_name_input: None,
-            strip_name_target: None,
-            palette_selected: 0,
-            omni_scroll: ScrollHandle::new(),
-            palette_query: String::new(),
-            omni_return: None,
-            palette_freq: HashMap::new(),
             doc_rename_input: None,
             doc_rename_error: None,
             keymap_window: None,
             about_window: None,
             ai_settings: None,
             ai_settings_generation: 0,
-            replace_input: None,
-            replace_result: None,
             rename_input: None,
             alt_input: None,
             image_sel: None,
@@ -1006,29 +705,19 @@ impl Editor {
             drop_gap: None,
             composer_return: None,
             voice_baseline: None,
-            card_heights: HashMap::new(),
-            active_card_height: None,
             narrow_notes_open: false,
             editor_menu_open: false,
-            flank_risen: false,
-            flank_latched: false,
-            flank_settle: None,
-            flank_sel: 0..0,
             link_input: None,
             excursion: None,
             pile_end: None,
             chip_pulse: None,
             chip_pulse_seq: 0,
             prov_rest: None,
-            lane_prov_last: None,
-            lane_recovery_last: false,
             park_ghost: None,
             grave_expanded: Vec::new(),
             last_manuscript_caret: 0,
             arrival_flash: None,
             grave_flash: None,
-            strip_pulse: None,
-            strip_departure: None,
             para_flash: None,
             session_had_edits: false,
             session_goal: None,
@@ -1036,18 +725,8 @@ impl Editor {
             zone_row_bounds: std::rc::Rc::default(),
             last_frame: None,
             strip: Strip::default(),
-            strip_rail: std::rc::Rc::default(),
-            strip_now_w: std::cell::Cell::new(None),
-            strip_date_hits: std::rc::Rc::default(),
-            strip_station_hits: std::rc::Rc::default(),
-            strip_well_hits: std::rc::Rc::default(),
-            strip_thread_hits: std::rc::Rc::default(),
-            strip_hover_thread: None,
             past_card_focus: None,
             past_stamps: std::cell::Cell::new(0),
-            strip_reveal_byte: None,
-            strip_drag_moved: false,
-            strip_drag_origin: None,
             cold_read: None,
             cr_page_bounds: std::rc::Rc::default(),
         }
@@ -1079,7 +758,7 @@ impl Editor {
             return;
         }
         // Real buffer ops only — this stamp is what tells a live typing burst
-        // from a lull (deferred_pass), so caret moves must never touch it.
+        // from a lull (ai.deferred), so caret moves must never touch it.
         self.last_text_edit = Some(Instant::now());
         self.word_count = self.manuscript_word_count();
         // Lazy birth ends HERE, before the mirror: these ops are positioned
@@ -1158,7 +837,7 @@ impl Editor {
         // without re-seeding, a new session's pass 1 would collide with a
         // loaded card's pass_id and rest the wrong cards behind the rail.
         let max_pass = annotations.notes().iter().map(|n| n.pass_id).max();
-        self.diagnosis_pass = self.diagnosis_pass.max(max_pass.unwrap_or(0));
+        self.ai.diagnosis_pass = self.ai.diagnosis_pass.max(max_pass.unwrap_or(0));
         self.doc.set_notes(annotations);
     }
 
@@ -1274,22 +953,22 @@ impl Editor {
     /// selection collapses, and arms the settle beat for a fresh non-empty
     /// selection — while a risen flank tracks growth untouched.
     fn on_selection_moved(&mut self, cx: &mut Context<Self>) {
-        if self.selected_range == self.flank_sel {
+        if self.selected_range == self.flanks.sel {
             return; // a restored/identical selection keeps the latch (LAW 1)
         }
         // A selection move leaves the ctrl-. flank navigation (the cells no
         // longer describe the same extent); focus returns to the prose naturally.
-        self.flank_focused = false;
-        self.flank_sel = self.selected_range.clone();
-        self.flank_latched = false; // a genuine selection change clears the latch
+        self.flanks.focused = false;
+        self.flanks.sel = self.selected_range.clone();
+        self.flanks.latched = false; // a genuine selection change clears the latch
         if self.selected_range.is_empty() {
             // Collapse lowers the flanks as a consequence (they are never their
             // own layer) — the empty selection alone suffices for the predicate.
-            self.flank_risen = false;
-            self.flank_settle = None;
+            self.flanks.risen = false;
+            self.flanks.settle = None;
             return;
         }
-        if self.flank_risen {
+        if self.flanks.risen {
             return; // growth: stay up, never re-gate mid-extension (no strobe)
         }
         // A mouse DRAG extends the selection on every mousemove — arming here
@@ -1467,7 +1146,7 @@ impl Editor {
     /// which closes the same layer. Order: AI settings → palette →
     /// shortcuts → selection popover → find/replace → history takeover.
     fn escape_mode(&mut self, _: &EscapeMode, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.quit_guard, QuitGuard::Failed(_)) {
+        if matches!(self.saving.quit_guard, QuitGuard::Failed(_)) {
             self.cancel_quit(window, cx);
             return;
         }
@@ -1482,7 +1161,7 @@ impl Editor {
             self.close_ai_settings(window, cx);
             return;
         }
-        if self.palette_input.is_some() {
+        if self.omni.input.is_some() {
             // The known bug: palette open + focus on the editor + Esc
             // previously fell through to the (empty) fallback.
             self.close_palette(window, cx);
@@ -1580,7 +1259,7 @@ impl Editor {
         if !self.selected_range.is_empty() {
             let caret = self.cursor_offset();
             self.set_cursor(caret, self.cursor_affinity_down, cx);
-            self.flank_latched = true;
+            self.flanks.latched = true;
         }
     }
 
@@ -1836,8 +1515,8 @@ impl Editor {
             self.marked_range = None;
             // Re-arm the settle gate (finding 8 / LAW 1): this collapse bypasses
             // the caret funnel, so the next selection must wait its full beat.
-            self.flank_risen = false;
-            self.flank_settle = None;
+            self.flanks.risen = false;
+            self.flanks.settle = None;
             self.sync_mutations();
             self.bump_activity();
             cx.notify();
@@ -1940,8 +1619,8 @@ impl Editor {
         // `on_selection_moved` never runs — re-arm the settle gate by hand
         // (finding 8 / LAW 1) so the writer's NEXT selection waits the full
         // 250ms beat instead of inheriting this stale risen state.
-        self.flank_risen = false;
-        self.flank_settle = None;
+        self.flanks.risen = false;
+        self.flanks.settle = None;
         self.sync_mutations();
 
         // Sticky caret formatting applies to what was just inserted (after
@@ -2116,7 +1795,7 @@ impl Render for Editor {
         // fallback (gate.left != Grid) — hand focus back to the prose. This one
         // per-frame check covers all three hide-while-focused paths at once.
         let flank_layout = self.flank_layout(window);
-        if self.flank_focused
+        if self.flanks.focused
             && flank_layout
                 .as_ref()
                 .is_none_or(|l| l.gate.left != FlankLeft::Grid)
@@ -2551,7 +2230,7 @@ impl Render for Editor {
             })
             // Last children = topmost: the omnibox and AI settings panel
             // cover everything below. The keyboard map owns another window.
-            .when(self.palette_input.is_some(), |d| {
+            .when(self.omni.input.is_some(), |d| {
                 d.child(self.render_omni(window, cx))
             })
             .when(self.ai_settings.is_some(), |d| {

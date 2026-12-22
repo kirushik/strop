@@ -278,9 +278,9 @@ impl Editor {
     }
 
     pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((side_b, range)) = self.compare_selection.clone() {
+        if let Some((side_b, range)) = self.compare.selection.clone() {
             let (Some(a), Some(b)) = (
-                self.compare_preview.as_ref(), self.history_preview.as_ref()) else { return };
+                self.compare.preview.as_ref(), self.history_preview.as_ref()) else { return };
             let text = compare_selected_text(a, b, side_b, range);
             crate::smoke::mirror_clipboard(&text);
             cx.write_to_clipboard(ClipboardItem::new_string(text));

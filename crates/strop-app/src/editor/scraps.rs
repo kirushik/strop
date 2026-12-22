@@ -286,7 +286,7 @@ impl Editor {
                 self.focus = CardFocus::Idle;
             }
             if let Some(card) = doomed_cards.iter().find(|c| c.id == *id) {
-                self.departing.push((card.clone(), Instant::now()));
+                self.lane.departing.push((card.clone(), Instant::now()));
                 ghosts_pushed = true;
             }
         }
@@ -324,7 +324,7 @@ impl Editor {
             .doc
             .char_to_byte(outcome.caret.min(self.doc.rope().len_chars()));
         self.set_cursor(caret, false, cx);
-        self.flank_latched = true; // a text-moving verb latches the flanks (LAW 1)
+        self.flanks.latched = true; // a text-moving verb latches the flanks (LAW 1)
         self.schedule_flash_clear(cx);
         self.mark_dirty();
         self.bump_activity();
@@ -362,7 +362,7 @@ impl Editor {
         // The deliberate verb collapses an emptied pile in the same atom
         // (graveyard-interplay 4) AND interprets whole-block intent (§B1).
         self.file_cut(range, true, true, cx);
-        self.flank_latched = true; // a text-moving verb latches the flanks (LAW 1)
+        self.flanks.latched = true; // a text-moving verb latches the flanks (LAW 1)
     }
 
     /// `Move to the manuscript` — the retrieval verb's SURFACE half (08 §2):
@@ -481,10 +481,10 @@ impl Editor {
         // The text arrives SELECTED as its own move handle — but the offer is a
         // text-moving verb's aftermath, so latch the flanks down (LAW 1); the
         // next genuine selection change lifts the latch.
-        self.flank_latched = true;
-        self.flank_risen = false;
-        self.flank_settle = None;
-        self.flank_sel = self.selected_range.clone();
+        self.flanks.latched = true;
+        self.flanks.risen = false;
+        self.flanks.settle = None;
+        self.flanks.sel = self.selected_range.clone();
         self.excursion = None;
         self.pile_end = self
             .doc

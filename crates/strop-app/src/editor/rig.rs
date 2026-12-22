@@ -176,7 +176,7 @@ impl Editor {
         if self.ai_settings.is_some() {
             overlays.push("ai_settings");
         }
-        if self.palette_input.is_some() {
+        if self.omni.input.is_some() {
             overlays.push("palette");
         }
         // Key on the RENDER gate, not the bare predicate (V9b): a settled
@@ -186,7 +186,7 @@ impl Editor {
         if self.flank_layout(window).is_some() {
             overlays.push("popover");
         }
-        if self.replace_input.is_some() {
+        if self.omni.replace_input.is_some() {
             overlays.push("replace");
         }
         if self.history_view.is_some() {
@@ -204,8 +204,8 @@ impl Editor {
                 panel.model.clone(),
             ]);
         }
-        fields.extend(self.palette_input.clone());
-        fields.extend(self.replace_input.clone());
+        fields.extend(self.omni.input.clone());
+        fields.extend(self.omni.replace_input.clone());
         fields.extend(self.doc_rename_input.clone());
         fields.extend(self.focus.input().cloned());
         fields.extend(self.rename_input.as_ref().map(|(_, i)| i.clone()));
@@ -356,15 +356,15 @@ impl Editor {
             // the list's own scroll (not the document's) — the rig asserts
             // keyboard nav past the fold actually moves this, and that mouse
             // wheel still does too. `null` when the omnibox is closed.
-            "omni": self.palette_input.as_ref().map(|_| {
+            "omni": self.omni.input.as_ref().map(|_| {
                 // The find split (scopes-search 2): the announced
                 // "N in the piece · M in scraps" halves, as data.
                 let (piece, scraps, capped) = self.find_split(&self.omni_match_ranges());
                 serde_json::json!({
-                    "selected": self.palette_selected,
-                    "rows": self.omni_rows(&self.palette_query).len(),
-                    "scroll_y": f32::from(self.omni_scroll.offset().y),
-                    "max_scroll_y": f32::from(self.omni_scroll.max_offset().y),
+                    "selected": self.omni.selected,
+                    "rows": self.omni_rows(&self.omni.query).len(),
+                    "scroll_y": f32::from(self.omni.scroll.offset().y),
+                    "max_scroll_y": f32::from(self.omni.scroll.max_offset().y),
                     "find_piece": piece,
                     "find_scraps": scraps,
                     "find_capped": capped,
@@ -372,19 +372,19 @@ impl Editor {
             }),
             // A completed pass parked behind the reveal clock (mid-burst
             // arrival) — the rig asserts park-then-land timing against this.
-            "ai_deferred": self.deferred_pass.is_some(),
+            "ai_deferred": self.ai.deferred.is_some(),
             // Cards still inside their entrance fade — the rig asserts the
             // fade lifecycle (marked at landing, cleared right after).
-            "appearing": self.appearing.len(),
+            "appearing": self.lane.appearing.len(),
             // Exit-fade ghosts of just-resolved cards (same lifecycle checks).
-            "departing": self.departing.len(),
+            "departing": self.lane.departing.len(),
             // Re-pack slides in flight — the rig asserts a resolve in a
             // crowded lane MOVES the survivors (then settles), and that a
-            // scroll clears all motion instantly. `moves_started` is the
+            // scroll clears all motion instantly. `lane.moves_started` is the
             // session-monotonic total, immune to the dump racing the 200ms
             // flight on a cold launch.
-            "moving": self.moving.len(),
-            "moves_started": self.moves_started,
+            "moving": self.lane.moving.len(),
+            "moves_started": self.lane.moves_started,
             "reduce_motion": self.config.reduce_motion,
             // The editor button's face + the state it's a priority over, so the
             // rig can assert the transitions (seed:deliver → cooking → ready →
@@ -392,14 +392,14 @@ impl Editor {
             "editor_btn": {
                 "face": self.editor_face().token(),
                 "open": !self.drafting,
-                "cooking": matches!(self.ai_status, Some(AiStatus::Running { .. })),
-                "ready": self.deferred_pass.is_some(),
-                "empty_unack": self.ai_empty_result.as_ref()
+                "cooking": matches!(self.ai.status, Some(AiStatus::Running { .. })),
+                "ready": self.ai.deferred.is_some(),
+                "empty_unack": self.ai.empty_result.as_ref()
                     .is_some_and(|result| result.unacknowledged),
-                "last_result": self.ai_empty_result.as_ref()
+                "last_result": self.ai.empty_result.as_ref()
                     .map(|result| format!("{}/0", result.kind.mode_str())),
                 "menu_cancel": self.editor_menu_open
-                    && matches!(self.ai_status, Some(AiStatus::Running { .. })),
+                    && matches!(self.ai.status, Some(AiStatus::Running { .. })),
                 "recovery": self.ai_recovery_visible(),
                 "margin_floor": self.margin_floor(),
                 "open_count": self.open_query_count(),
@@ -419,7 +419,7 @@ impl Editor {
                     .map(Vec::len).sum::<usize>(),
                 "diamonds": b.threads.iter().filter(|thread| thread.uncertain_start).count(),
                 "past_cards": if self.strip.parked { self.strip.past_margin().len() } else { 0 },
-                "station_hits": self.strip_station_hits.borrow().len(),
+                "station_hits": self.strip_ui.station_hits.borrow().len(),
                 "blue_oar_ms": b.stations.iter().find(|s| s.label == "Blue oar")
                     .map(|s| s.at_ms),
                 "labels": b.stations.iter().filter(|s| s.show)
@@ -440,16 +440,16 @@ impl Editor {
                     frame.position_of(byte, false)
                         .map(|p| f32::from(p.y - frame.scroll_top))
                 }).flatten(),
-                "compare_a_offset": -f32::from(self.compare_scroll_a.offset().y),
-                "compare_b_offset": -f32::from(self.compare_scroll_b.offset().y),
-                "compare_a_max": f32::from(self.compare_scroll_a.max_offset().y),
-                "compare_b_max": f32::from(self.compare_scroll_b.max_offset().y),
-                "gutter_regions": self.compare_alignment.borrow().as_ref()
+                "compare_a_offset": -f32::from(self.compare.scroll_a.offset().y),
+                "compare_b_offset": -f32::from(self.compare.scroll_b.offset().y),
+                "compare_a_max": f32::from(self.compare.scroll_a.max_offset().y),
+                "compare_b_max": f32::from(self.compare.scroll_b.max_offset().y),
+                "gutter_regions": self.compare.alignment.borrow().as_ref()
                     .map_or(0, |(_, _, marks)| marks.len()),
                 // Coverage witnesses: marks must single out paragraphs, not
                 // wash the column — the rig asserts marked_b < b_paras (a
                 // quiet middle survives the diff).
-                "gutter_marked_b": self.compare_alignment.borrow().as_ref()
+                "gutter_marked_b": self.compare.alignment.borrow().as_ref()
                     .map_or(0, |(_, _, marks)| marks.iter()
                         .filter(|m| m.new_par.is_some()).count()),
                 "gutter_b_paras": self.history_preview.as_ref()
@@ -463,7 +463,7 @@ impl Editor {
                 // The parked banner is up (mode indicator) and, when a refused
                 // edit is mid-flash, the pulse is live — both MODEL bits (Bug B).
                 "banner": self.strip.parked,
-                "pulse": self.strip_pulse.is_some(),
+                "pulse": self.strip_ui.pulse.is_some(),
             })),
             // What is ON GLASS, not what the document holds: the painted
             // frame's paragraph count. The stale-preview regression
@@ -704,8 +704,8 @@ impl Editor {
     pub fn debug_space_drag(&mut self, fraction: f32, cx: &mut Context<Self>) {
         let Some(frame) = self.last_frame.as_ref() else { return };
         self.scroll_top = frame.max_scroll() * fraction.clamp(0., 1.);
-        self.space_readout_fade = None;
-        self.space_drag_offset = Some(SPACE_THUMB_MIN_H / 2.);
+        self.space.readout_fade = None;
+        self.space.drag_offset = Some(SPACE_THUMB_MIN_H / 2.);
         cx.notify();
     }
 
@@ -1014,10 +1014,10 @@ impl Editor {
         self.selected_range = start..end;
         self.selection_reversed = false;
         self.is_selecting = false;
-        self.flank_latched = false;
-        self.flank_settle = None;
-        self.flank_sel = self.selected_range.clone();
-        self.flank_risen = true;
+        self.flanks.latched = false;
+        self.flanks.settle = None;
+        self.flanks.sel = self.selected_range.clone();
+        self.flanks.risen = true;
         cx.notify();
     }
 
@@ -1041,8 +1041,8 @@ impl Editor {
         // The settle beat is async; force it here so the headless dump can see
         // the post-settle state the timer would have produced.
         if !self.selected_range.is_empty() {
-            self.flank_risen = true;
-            self.flank_settle = None;
+            self.flanks.risen = true;
+            self.flanks.settle = None;
         }
         cx.notify();
     }
@@ -1075,10 +1075,10 @@ impl Editor {
     /// asserts the cards landed — the whole clock against a real window.
     pub fn debug_deliver_pass(&mut self, cx: &mut Context<Self>) {
         self.drafting = false; // a real pass opens the door at request time
-        self.ai_status = Some(AiStatus::Running {
+        self.ai.status = Some(AiStatus::Running {
             label: "line read · rig-model".into(),
         });
-        let generation = self.ai_generation;
+        let generation = self.ai.generation;
         self.deliver_pass(Self::demo_diagnoses(), generation, cx);
         cx.notify();
     }
@@ -1099,8 +1099,8 @@ impl Editor {
     pub fn debug_ai_empty(&mut self, cx: &mut Context<Self>) {
         self.config.ai.base_url = "http://rig.invalid/v1".into();
         self.config.ai.model = "rig-model".into();
-        self.ai_status = None;
-        self.ai_empty_result = Some(AiEmptyResult {
+        self.ai.status = None;
+        self.ai.empty_result = Some(AiEmptyResult {
             kind: PassKind::Diagnostic("line".into()),
             unacknowledged: true,
         });
@@ -1111,9 +1111,9 @@ impl Editor {
     pub fn debug_ai_running(&mut self, cx: &mut Context<Self>) {
         self.config.ai.base_url = "http://rig.invalid/v1".into();
         self.config.ai.model = "rig-model".into();
-        self.last_pass = PassKind::Diagnostic("line".into());
-        self.ai_empty_result = None;
-        self.ai_status = Some(AiStatus::Running {
+        self.ai.last_pass = PassKind::Diagnostic("line".into());
+        self.ai.empty_result = None;
+        self.ai.status = Some(AiStatus::Running {
             label: "line read · rig-model".into(),
         });
         cx.notify();
@@ -1123,7 +1123,7 @@ impl Editor {
     pub fn debug_ai_error(&mut self, cx: &mut Context<Self>) {
         self.config.ai.base_url = "http://rig.invalid/v1".into();
         self.config.ai.model = "rig-model".into();
-        self.ai_status = Some(AiStatus::Error {
+        self.ai.status = Some(AiStatus::Error {
             title: "Couldn't reach rig.invalid".into(),
             detail: "network unavailable".into(),
             recovery: AiRecovery::Retry,
@@ -1739,7 +1739,7 @@ impl Editor {
     /// Rig hook: one page on a named compare side, through the same helper as
     /// PageDown after selecting that side.
     pub fn debug_compare_page(&mut self, side_b: bool, cx: &mut Context<Self>) {
-        self.compare_active_b = side_b;
+        self.compare.active_b = side_b;
         self.compare_page_by(1., cx);
     }
 
@@ -1754,7 +1754,7 @@ impl Editor {
 
     /// Rig hook: click the middle of the first painted thread target.
     pub fn debug_strip_thread(&mut self, cx: &mut Context<Self>) {
-        let point = self.strip_thread_hits.borrow().first().map(|hit| hit.bounds.center());
+        let point = self.strip_ui.thread_hits.borrow().first().map(|hit| hit.bounds.center());
         if let Some(point) = point {
             self.strip_park_at_x(f32::from(point.x), f32::from(point.y), false, cx);
         }
@@ -1825,7 +1825,7 @@ impl Editor {
             }
             None => String::new(),
         };
-        let ai = match &self.ai_status {
+        let ai = match &self.ai.status {
             None => "".to_owned(),
             Some(AiStatus::NeedsSetup { local_model: Some(m) }) => {
                 format!(" ai=needs-setup local={m}")
@@ -1834,7 +1834,7 @@ impl Editor {
             Some(AiStatus::Running { .. }) => " ai=running".to_owned(),
             Some(AiStatus::Error { .. }) => " ai=error".to_owned(),
         };
-        let pending = if self.pending_pass.is_some() { " ai_pending=1" } else { "" };
+        let pending = if self.ai.pending.is_some() { " ai_pending=1" } else { "" };
         let panel = match &self.ai_settings {
             None => String::new(),
             Some(p) => format!(
@@ -1869,8 +1869,8 @@ impl Editor {
         }
         // F6 explorability tag: the palette's first row for the live query
         // (Frequent/ prefix marks the frequency section).
-        if self.palette_input.is_some() {
-            let top = match self.omni_rows(&self.palette_query).into_iter().next() {
+        if self.omni.input.is_some() {
+            let top = match self.omni_rows(&self.omni.query).into_iter().next() {
                 Some(OmniRow::Frequent(cmd)) => Some(format!("Frequent/{}", cmd.label)),
                 Some(OmniRow::Cmd(cmd)) => Some(cmd.label.to_owned()),
                 Some(OmniRow::Recent(p)) => Some(format!("Recent/{}", p.display())),

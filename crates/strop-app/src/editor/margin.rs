@@ -3,6 +3,82 @@
 
 use super::*;
 
+/// Where the margin's cards stand and how they are moving.
+pub(super) struct Lane {
+    /// Cards from the pass that JUST landed (`integrate_pass`), still inside
+    /// their entrance fade (`CARD_APPEAR`). Cleared by a timer right after the
+    /// fade completes, so a later scroll-out/in can never replay the entrance.
+    /// Writer notes never enter here — your own keystroke is instant.
+    pub(super) appearing: std::collections::HashSet<u64>,
+    /// Ghosts of just-resolved cards, mid exit-fade (`CARD_RESOLVE`): the
+    /// rendered snapshot + when it started. Painted UNDER the live lane,
+    /// non-interactive, dropped by a timer (and by any scroll — the snapshot
+    /// is viewport-frozen). The note itself resolved instantly; this is
+    /// presentation only, so nothing here can leak back into the model.
+    pub(super) departing: Vec<(MarginCard, Instant)>,
+    /// Re-pack moves in flight, card id → its slide (`CardMove`). Fed by
+    /// `update_lane_motion` (the render pre-pass that diffs the lane between
+    /// frames); read by `render_margin`, which offsets each moving card from
+    /// its CURRENT target. Presentation only — the packer's output is always
+    /// the truth; this is just how the eye is walked from the old truth to
+    /// the new one. Cleared wholesale on any snap frame (scroll, composer
+    /// growth, typing burst): motion yields to the writer's own movement.
+    pub(super) moving: std::collections::HashMap<u64, CardMove>,
+    /// Each visible card's last settled CONTENT-SPACE top (viewport top +
+    /// scroll) — what `update_lane_motion` diffs the current pack against to
+    /// tell a discrete re-pack (tween it) from scroll (already 1:1).
+    pub(super) tops: std::collections::HashMap<u64, f32>,
+    /// The scroll offset `lane.tops` was recorded at; a change marks the
+    /// frame as a scroll frame (snap, never tween).
+    pub(super) scroll: f32,
+    /// The viewport size ditto: a resize drag reflows the prose and re-clamps
+    /// the lane continuously — snap through it, never chase it with tweens.
+    pub(super) viewport: (f32, f32),
+    /// Session-monotonic count of re-pack slides ever started — the rig
+    /// asserts "a resolve moved the survivors" against this instead of racing
+    /// the 200ms window with a live `moving` snapshot (a cold first launch
+    /// made that dump miss the flight and flake).
+    pub(super) moves_started: u64,
+    /// The provenance row visible on the last motion-diffed frame (its lane
+    /// id) — an appear/disappear/anchor change is caret travel, and the lane
+    /// SNAPS around it (never slides against the writer's own movement).
+    pub(super) prov_last: Option<u64>,
+    /// Whether the fixed recovery surface owned the top of the lane on the
+    /// last motion-diffed frame. Its arrival/departure changes the lane floor;
+    /// cards snap around that ownership hand-off so they never travel through
+    /// the recovery surface while re-packing.
+    pub(super) recovery_last: bool,
+    /// Measured margin-card heights, keyed by content hash (see
+    /// `refresh_card_heights`). A diagnosis's content is immutable and a note's
+    /// changes only at a composer commit, so a card's real shaped height is
+    /// measured once at the lane width and cached — replacing the char-count
+    /// estimate that under-sized tall cards and let them overlap. Read by
+    /// `margin_cards`; refreshed in `render`, where the text system is in hand.
+    pub(super) card_heights: HashMap<u64, f32>,
+    /// The actively-composed note's live height — its composer text changes
+    /// every keystroke, so it can't ride the content-hash cache. Measured each
+    /// frame in `refresh_card_heights`; `None` when no note is composing.
+    pub(super) active_card_height: Option<f32>,
+}
+
+impl Lane {
+    pub(super) fn new() -> Self {
+        Self {
+            appearing: std::collections::HashSet::new(),
+            departing: Vec::new(),
+            moving: std::collections::HashMap::new(),
+            tops: std::collections::HashMap::new(),
+            scroll: 0.,
+            viewport: (0., 0.),
+            moves_started: 0,
+            prov_last: None,
+            recovery_last: false,
+            card_heights: HashMap::new(),
+            active_card_height: None,
+        }
+    }
+}
+
 pub(super) const MARGIN_WIDTH: f32 = 248.;
 pub(super) const MARGIN_GAP: f32 = 16.;
 
@@ -267,7 +343,7 @@ impl Editor {
         // persists but the offer withdraws, so the composer is never overpainted
         // and no re-offer fires when the composer commits and the selection
         // returns unchanged.
-        self.flank_latched = true;
+        self.flanks.latched = true;
         self.bump_activity();
         cx.notify();
     }
@@ -328,8 +404,8 @@ impl Editor {
         let len = self.doc.len_bytes();
         self.selected_range = range.start.min(len)..range.end.min(len);
         self.selection_reversed = reversed;
-        self.flank_sel = self.selected_range.clone();
-        self.flank_latched = true;
+        self.flanks.sel = self.selected_range.clone();
+        self.flanks.latched = true;
         cx.notify();
     }
 
@@ -457,7 +533,7 @@ impl Editor {
                 layout.cards.into_iter().chain(layout.glance).find(|c| c.id == id)
             }
         {
-            self.departing.push((card, Instant::now()));
+            self.lane.departing.push((card, Instant::now()));
             self.schedule_departing_clear(cx);
         }
         self.doc.set_note_status(id, status);
@@ -489,7 +565,7 @@ impl Editor {
                 .await;
             this.update(cx, |editor: &mut Editor, cx| {
                 editor
-                    .departing
+                    .lane.departing
                     .retain(|(_, since)| since.elapsed() < CARD_RESOLVE);
                 cx.notify();
             })
@@ -514,7 +590,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        let (Some(omni), Some(rep)) = (self.palette_input.clone(), self.replace_input.clone())
+        let (Some(omni), Some(rep)) = (self.omni.input.clone(), self.omni.replace_input.clone())
         else {
             return;
         };
@@ -1244,7 +1320,7 @@ impl Editor {
             .open()
             .map(|n| (n.id, n.kind, n.title.clone(), n.body.clone()))
             .collect();
-        self.active_card_height = None;
+        self.lane.active_card_height = None;
         for (id, kind, title, body) in specs {
             let is_diag = kind == NoteKind::Diagnosis;
             if Some(id) == composing_id && !is_diag {
@@ -1254,11 +1330,11 @@ impl Editor {
                 let body = live.as_deref().unwrap_or("");
                 let body_h = Self::shape_text_height_w(window, body, COMPOSER_INNER_W, false)
                     .max(2. * CARD_LINE_H);
-                self.active_card_height = Some(CARD_CHROME_H + body_h + COMPOSER_BOX_CHROME);
+                self.lane.active_card_height = Some(CARD_CHROME_H + body_h + COMPOSER_BOX_CHROME);
                 continue;
             }
             let key = card_height_key(kind, &title, &body);
-            self.card_heights.entry(key).or_insert_with(|| {
+            self.lane.card_heights.entry(key).or_insert_with(|| {
                 let (t, min_rows) = if is_diag { (title.as_str(), 0.) } else { ("", 1.) };
                 Self::measure_card_height(window, t, &body, min_rows)
             });
@@ -1345,11 +1421,11 @@ impl Editor {
             // content-hash cache, with a one-frame char-count fallback for a
             // brand-new card the refresh hasn't measured yet.
             let height = if self.focus.composing_id() == Some(n.id) {
-                self.active_card_height
+                self.lane.active_card_height
                     .unwrap_or(CARD_CHROME_H + 2. * CARD_LINE_H)
             } else {
                 let key = card_height_key(n.kind, &n.title, &n.body);
-                self.card_heights.get(&key).copied().unwrap_or_else(|| {
+                self.lane.card_heights.get(&key).copied().unwrap_or_else(|| {
                     let body_rows = (n.body.chars().count() as f32 / 30.)
                         .ceil()
                         .max(if is_diag { 0. } else { 1. });
@@ -1528,15 +1604,15 @@ impl Editor {
             return;
         };
         let scroll = f32::from(frame.scroll_top);
-        let scrolled = (scroll - self.lane_scroll).abs() > 0.5;
-        self.lane_scroll = scroll;
+        let scrolled = (scroll - self.lane.scroll).abs() > 0.5;
+        self.lane.scroll = scroll;
         let viewport = (
             f32::from(frame.bounds.size.width),
             f32::from(frame.viewport_height),
         );
-        let resized = (viewport.0 - self.lane_viewport.0).abs() > 0.5
-            || (viewport.1 - self.lane_viewport.1).abs() > 0.5;
-        self.lane_viewport = viewport;
+        let resized = (viewport.0 - self.lane.viewport.0).abs() > 0.5
+            || (viewport.1 - self.lane.viewport.1).abs() > 0.5;
+        self.lane.viewport = viewport;
         let layout = self.margin_cards(true);
         // Content-space tops (scroll added back), so a pure scroll diffs to
         // zero and only real re-packs register.
@@ -1546,9 +1622,9 @@ impl Editor {
         // state (so a later return can never replay a stale move).
         let present: std::collections::HashSet<u64> =
             now_tops.iter().map(|&(id, _)| id).collect();
-        self.moving
+        self.lane.moving
             .retain(|id, mv| present.contains(id) && mv.start.elapsed() < mv.total());
-        self.lane_tops.retain(|id, _| present.contains(id));
+        self.lane.tops.retain(|id, _| present.contains(id));
         // A lane diff caused by CARET TRAVEL — the provenance row appearing,
         // leaving, or re-anchoring to another scrap — snaps: never animate
         // against the writer's own continuous movement (surfaces-attention 5).
@@ -1556,11 +1632,11 @@ impl Editor {
             .cards
             .iter()
             .find_map(|c| c.provenance.map(|_| c.id));
-        let prov_changed = prov_now != self.lane_prov_last;
-        self.lane_prov_last = prov_now;
+        let prov_changed = prov_now != self.lane.prov_last;
+        self.lane.prov_last = prov_now;
         let recovery_now = self.ai_recovery_visible();
-        let recovery_changed = recovery_now != self.lane_recovery_last;
-        self.lane_recovery_last = recovery_now;
+        let recovery_changed = recovery_now != self.lane.recovery_last;
+        self.lane.recovery_last = recovery_now;
         let snap = scrolled
             || resized
             || prov_changed
@@ -1568,15 +1644,15 @@ impl Editor {
             || self.focus.composing_id().is_some()
             || self.typing_burst_live()
             // The margin is hidden under the reading room: keep its tops
-            // current but never start motion — `moves_started` stays
+            // current but never start motion — `lane.moves_started` stays
             // unchanged across open→react→escape (N6; S11 transient rule).
             || self.cold_read.is_some();
         if snap {
-            self.moving.clear();
-            self.lane_tops = now_tops.into_iter().collect();
+            self.lane.moving.clear();
+            self.lane.tops = now_tops.into_iter().collect();
             return;
         }
-        let mut moves = plan_lane_moves(&self.lane_tops, &now_tops, false);
+        let mut moves = plan_lane_moves(&self.lane.tops, &now_tops, false);
         // Stagger top-down by destination, capped so a long train stays one
         // brisk gesture, not a slow wave.
         moves.sort_by(|a, b| a.2.total_cmp(&b.2));
@@ -1589,7 +1665,7 @@ impl Editor {
                 continue;
             }
             started = true;
-            if let Some(mv) = self.moving.get_mut(&id) {
+            if let Some(mv) = self.lane.moving.get_mut(&id) {
                 // Mid-flight and the pack moved again: head for the new
                 // target from the currently-DISPLAYED spot (no snap-back),
                 // on a fresh animation run. The old-slot ghost (reduce
@@ -1615,8 +1691,8 @@ impl Editor {
                     })
                 })
                 .flatten();
-            self.moves_started += 1;
-            self.moving.insert(
+            self.lane.moves_started += 1;
+            self.lane.moving.insert(
                 id,
                 CardMove {
                     delta: from - to,
@@ -1629,20 +1705,20 @@ impl Editor {
             );
         }
         for (id, top) in now_tops {
-            self.lane_tops.insert(id, top);
+            self.lane.tops.insert(id, top);
         }
         // One nudge after the longest slide lands: with_animation stops
         // requesting frames at t=1, so without this a finished entry would
         // linger until the next natural frame (and could replay if its card
         // re-mounts after a door toggle).
         if started {
-            let wait = self.moving.values().map(CardMove::total).max().unwrap_or(CARD_MOVE)
+            let wait = self.lane.moving.values().map(CardMove::total).max().unwrap_or(CARD_MOVE)
                 + Duration::from_millis(60);
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(wait).await;
                 this.update(cx, |editor: &mut Editor, cx| {
                     editor
-                        .moving
+                        .lane.moving
                         .retain(|_, mv| mv.start.elapsed() < mv.total());
                     cx.notify();
                 })
@@ -1823,7 +1899,7 @@ impl Editor {
         if let Some(glance) = glance {
             cards.push(glance);
         }
-        if cards.is_empty() && above.is_empty() && below.is_empty() && self.departing.is_empty() {
+        if cards.is_empty() && above.is_empty() && below.is_empty() && self.lane.departing.is_empty() {
             return None;
         }
         // Ghosts of just-resolved cards (departing), painted FIRST so the live
@@ -1832,7 +1908,7 @@ impl Editor {
         // really there). In the common uncrowded lane nothing else moves, so
         // the whole gesture is just the card taking its leave.
         let ghosts: Vec<gpui::AnyElement> = self
-            .departing
+            .lane.departing
             .iter()
             .map(|(card, _)| {
                 ghost_card(card)
@@ -1855,7 +1931,7 @@ impl Editor {
             .map(|f| f32::from(f.scroll_top))
             .unwrap_or(0.);
         let crossfades: Vec<gpui::AnyElement> = self
-            .moving
+            .lane.moving
             .iter()
             .filter_map(|(&id, mv)| {
                 let snapshot = mv.ghost.as_ref()?;
@@ -1983,7 +2059,7 @@ impl Editor {
                     } = card;
                     // Inside its entrance fade? (One fade per landed pass;
                     // never replayed — see appear_fade.)
-                    let is_new = self.appearing.contains(&id);
+                    let is_new = self.lane.appearing.contains(&id);
                     // The provenance one-liner (08 §2; the mockup's .prov):
                     // muted machine bookkeeping, NO card fill, carrying the
                     // quiet Put back in its one dress — muted ink, dotted
@@ -2080,7 +2156,7 @@ impl Editor {
                                     line
                                 }
                             }));
-                        if let Some(mv) = self.moving.get(&id) {
+                        if let Some(mv) = self.lane.moving.get(&id) {
                             return move_slide(compact, id, mv, top, reduce_motion);
                         }
                         return appear_fade(compact, id, is_new);
@@ -2296,7 +2372,7 @@ impl Editor {
                     // A mid-move card slides (or cross-fades) to its new slot;
                     // entrance fades are for genuinely new cards only — the
                     // two never overlap (a new card has no old slot to leave).
-                    if let Some(mv) = self.moving.get(&id) {
+                    if let Some(mv) = self.lane.moving.get(&id) {
                         return move_slide(card, id, mv, top, reduce_motion);
                     }
                     appear_fade(card, id, is_new)
@@ -2322,11 +2398,11 @@ impl Editor {
         let drafting = self.drafting;
         // The rail's readout owns this band while the hand is on the rail
         // (impl/15 §4): the chip yields rather than overprint.
-        if self.space_drag_offset.is_some() || self.space_readout_fade.is_some() {
+        if self.space.drag_offset.is_some() || self.space.readout_fade.is_some() {
             return None;
         }
         let (n, drained) = self.door_chip_count()?;
-        let ready = self.deferred_pass.is_some();
+        let ready = self.ai.deferred.is_some();
         let styled = |d: gpui::Div| {
             d.absolute()
                 .top(px(top))
@@ -2376,7 +2452,7 @@ impl Editor {
                 );
         let animate_ready = ready && !self.config.reduce_motion;
         Some(chip.with_animation(
-            ("door-chip", n ^ if ready { self.ai_generation as usize } else { 0 }),
+            ("door-chip", n ^ if ready { self.ai.generation as usize } else { 0 }),
             Animation::new(Duration::from_millis(550)),
             move |el, t| {
                 let beat = if t < 0.28 { t / 0.28 } else { (1. - t) / 0.72 };

@@ -298,7 +298,7 @@ impl Editor {
         }
         // The old file was already gone, so the rename moved nothing and the
         // words exist only here: write them under the new name promptly.
-        if self.pending_birth.is_none() && store.needs_save(self.doc.journal()) {
+        if self.saving.pending_birth.is_none() && store.needs_save(self.doc.journal()) {
             self.mark_dirty();
         }
         Ok(())

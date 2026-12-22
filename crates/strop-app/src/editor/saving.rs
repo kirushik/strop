@@ -3,6 +3,65 @@
 
 use super::*;
 
+/// How far the document is from being safe on disk, and what stands between.
+pub(super) struct Saving {
+    /// Lazy birth (a .md opened without a sibling .strop): the imported
+    /// state, held here instead of seeded into the store, so glancing at a
+    /// Markdown file creates NOTHING on disk. The first persistent mutation
+    /// takes it (`materialize_store`), seeds the store and seals "Started"
+    /// with this state — the journal-era birth checkpoint. While this is
+    /// `Some`, `save_now` refuses to touch the filesystem.
+    pub(super) pending_birth: Option<(String, SpanSet, BlockMap)>,
+    pub(super) dirty: bool,
+    /// Loro export stays on this thread; only immutable bytes cross into the
+    /// ordered filesystem worker.
+    pub(super) worker: Option<SaveWorker>,
+    pub(super) revision: SaveRevision,
+    pub(super) latest: LatestSave<PendingSave>,
+    /// A failed autosave stays dirty but backs off instead of synchronously
+    /// reserializing the document every one-second heartbeat.
+    pub(super) retry_at: Option<Instant>,
+    pub(super) retry_delay: Duration,
+    /// Visible durability warning; stderr is often invisible for a desktop
+    /// launch and must never be the only sign that edits are not landing.
+    pub(super) error: Option<String>,
+    /// A close request is a small state machine, not an irrevocable event:
+    /// the window remains alive until the newest generation reaches disk.
+    pub(super) quit_guard: QuitGuard,
+    /// The "Saving before closing" veil earns its pixels only when the
+    /// final save is still pending after `QUIT_VEIL_DELAY` — most closes
+    /// finish first and never flash a frame of chrome. Armed by a timer,
+    /// never by `request_quit` itself.
+    pub(super) quit_veil: bool,
+    /// Someone else's bytes stand in our file (`ChangedOnDisk`): the next
+    /// quiet moment merges them (`merge_changed_file`).
+    pub(super) file_changed: bool,
+    pub(super) file_news: Option<FileNews>,
+    /// This window has nothing more to say to its file: the quit that
+    /// follows must neither write it nor salvage a copy.
+    pub(super) file_released: bool,
+}
+
+impl Saving {
+    pub(super) fn new() -> Self {
+        Self {
+            pending_birth: None,
+            dirty: false,
+            worker: None,
+            revision: SaveRevision(0),
+            latest: LatestSave::default(),
+            retry_at: None,
+            retry_delay: Duration::from_secs(1),
+            error: None,
+            quit_guard: QuitGuard::Idle,
+            quit_veil: false,
+            file_changed: false,
+            file_news: None,
+            file_released: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct SaveRevision(pub(super) u64);
 
@@ -150,7 +209,7 @@ impl Editor {
         // silent worker: every test already drains completions the explicit way
         // (`drain_save_completions`, `flush_saves`), and the doorbell has no
         // observable behaviour left to cover once the wake itself is illegal.
-        self.save_worker = Some(if cfg!(test) {
+        self.saving.worker = Some(if cfg!(test) {
             SaveWorker::new()
         } else {
             SaveWorker::with_notify(move || bell.ring())
@@ -159,16 +218,16 @@ impl Editor {
             loop {
                 wake.wait().await;
                 let alive = this.update(cx, |editor: &mut Editor, cx| {
-                    let error_before = editor.save_error.clone();
+                    let error_before = editor.saving.error.clone();
                     let before = editor.doc.revision();
                     editor.drain_save_completions();
                     editor.merge_changed_file(false);
                     editor.finish_quit_if_ready(cx);
                     // Repaint only when the drain changed something the
                     // writer can see; routine autosaves stay invisible.
-                    if editor.save_error != error_before
+                    if editor.saving.error != error_before
                         || editor.doc.revision() != before
-                        || !matches!(editor.quit_guard, QuitGuard::Idle)
+                        || !matches!(editor.saving.quit_guard, QuitGuard::Idle)
                     {
                         cx.notify();
                     }
@@ -201,10 +260,10 @@ impl Editor {
                     // already keystroke-durable; the composer was the lone
                     // RAM-only one (it wrote to the doc only on Enter-commit).
                     editor.sync_active_note_draft(cx);
-                    if editor.store_dirty
-                        && editor.latest_save.is_none()
+                    if editor.saving.dirty
+                        && editor.saving.latest.is_none()
                         && editor.last_input.elapsed() >= Duration::from_secs(1)
-                        && editor.save_retry_at.is_none_or(|at| Instant::now() >= at)
+                        && editor.saving.retry_at.is_none_or(|at| Instant::now() >= at)
                     {
                         let _ = editor.save_now();
                     }
@@ -258,7 +317,7 @@ impl Editor {
     /// read. Must be called before the writer can act — main stages it in
     /// the same closure that attaches the store.
     pub fn stage_import_birth(&mut self, text: String, spans: SpanSet, blocks: BlockMap) {
-        self.pending_birth = Some((text, spans, blocks));
+        self.saving.pending_birth = Some((text, spans, blocks));
     }
 
     /// The moment of birth: the first persistent mutation seeds the store
@@ -272,14 +331,14 @@ impl Editor {
         if self.store.is_none() {
             return; // storeless (smoke): the birth state stays parked
         }
-        let Some((text, spans, blocks)) = self.pending_birth.take() else { return };
+        let Some((text, spans, blocks)) = self.saving.pending_birth.take() else { return };
         let store = self.store.as_ref().expect("checked just above");
         store.seed(&text);
         store.seal_session_with("Started", false, (text, spans, blocks));
     }
 
     /// The single "the document changed, it must be saved" chokepoint. Every
-    /// mutation site routes through here instead of poking `store_dirty`
+    /// mutation site routes through here instead of poking `saving.dirty`
     /// directly, so no field can silently skip persistence the way the note
     /// composer once did. Keep this the ONLY place that sets the flag true.
     pub(super) fn mark_dirty(&mut self) {
@@ -287,15 +346,15 @@ impl Editor {
         // goals and every other non-text channel route through here, so an
         // unborn import materializes before its first save can be gated.
         self.materialize_store();
-        self.store_dirty = true;
-        self.save_revision.0 = self
-            .save_revision
+        self.saving.dirty = true;
+        self.saving.revision.0 = self
+            .saving.revision
             .0
             .checked_add(1)
             .expect("document save revision overflow");
         // A fresh edit is useful new information: try it promptly after the
         // ordinary one-second idle lull, even if an older attempt backed off.
-        self.save_retry_at = None;
+        self.saving.retry_at = None;
     }
 
     /// Re-enter the document where the last session left it (DESIGN §4
@@ -333,14 +392,14 @@ impl Editor {
         let perf = std::env::var_os("STROP_PERF").map(|_| std::time::Instant::now());
         let mut queued = None;
         self.sync_mutations();
-        if self.file_released {
+        if self.saving.file_released {
             return Ok(None);
         }
         // Unborn import (lazy birth): sync_mutations above would have
         // materialized any pending ops, so a birth still pending here means
         // NO persistent mutation has ever happened — and no file may be
         // created. Every save path funnels through this one refusal.
-        if self.pending_birth.is_some() {
+        if self.saving.pending_birth.is_some() {
             return Ok(None);
         }
         // Settle the journal's tail run: persisted runs are immutable once
@@ -365,23 +424,23 @@ impl Editor {
             ) {
                 Ok(save) => {
                     let generation = self
-                        .save_worker
+                        .saving.worker
                         .as_mut()
                         .expect("attached Store has a save worker")
                         .request(save);
-                    self.latest_save.queued(PendingSave {
+                    self.saving.latest.queued(PendingSave {
                         generation,
-                        revision: self.save_revision,
+                        revision: self.saving.revision,
                     });
                     queued = Some(generation);
                 }
                 Err(e) => {
                     let message = format!("Not saved: {e}");
                     eprintln!("strop: failed to prepare save {}: {e}", path.display());
-                    self.save_error = Some(message);
-                    self.save_retry_at = Some(Instant::now() + self.save_retry_delay);
-                    self.save_retry_delay = (self.save_retry_delay * 2).min(Duration::from_secs(60));
-                    self.latest_save.preparation_failed();
+                    self.saving.error = Some(message);
+                    self.saving.retry_at = Some(Instant::now() + self.saving.retry_delay);
+                    self.saving.retry_delay = (self.saving.retry_delay * 2).min(Duration::from_secs(60));
+                    self.saving.latest.preparation_failed();
                     return Err(e);
                 }
             }
@@ -393,7 +452,7 @@ impl Editor {
     }
 
     pub(super) fn apply_save_completion(&mut self, completion: SaveCompletion) {
-        let Some(pending) = self.latest_save.as_ref() else {
+        let Some(pending) = self.saving.latest.as_ref() else {
             return;
         };
         // Older completions cannot alter dirty/error state. The ordered worker
@@ -402,16 +461,16 @@ impl Editor {
             return;
         }
         let saved_revision = pending.revision;
-        let _ = self.latest_save.take();
+        let _ = self.saving.latest.take();
         match completion.result {
             Ok(()) => {
-                if self.save_revision == saved_revision {
-                    self.store_dirty = false;
+                if self.saving.revision == saved_revision {
+                    self.saving.dirty = false;
                 }
-                self.save_retry_at = None;
-                self.save_retry_delay = Duration::from_secs(1);
-                self.save_error = None;
-                self.file_changed = false;
+                self.saving.retry_at = None;
+                self.saving.retry_delay = Duration::from_secs(1);
+                self.saving.error = None;
+                self.saving.file_changed = false;
             }
             Err(e) => {
                 let path = self
@@ -420,17 +479,17 @@ impl Editor {
                     .map(|s| s.path().display().to_string())
                     .unwrap_or_else(|| "document".into());
                 eprintln!("strop: failed to save {path}: {e}");
-                self.file_changed = is_changed_on_disk(&e);
-                self.save_error = Some(format!("Not saved: {e}"));
-                self.save_retry_at = (self.save_revision == saved_revision)
-                    .then(|| Instant::now() + self.save_retry_delay);
-                self.save_retry_delay = (self.save_retry_delay * 2).min(Duration::from_secs(60));
+                self.saving.file_changed = is_changed_on_disk(&e);
+                self.saving.error = Some(format!("Not saved: {e}"));
+                self.saving.retry_at = (self.saving.revision == saved_revision)
+                    .then(|| Instant::now() + self.saving.retry_delay);
+                self.saving.retry_delay = (self.saving.retry_delay * 2).min(Duration::from_secs(60));
             }
         }
     }
 
     pub(super) fn drain_save_completions(&mut self) {
-        while let Some(completion) = self.save_worker.as_ref().and_then(SaveWorker::try_completion) {
+        while let Some(completion) = self.saving.worker.as_ref().and_then(SaveWorker::try_completion) {
             self.apply_save_completion(completion);
         }
     }
@@ -447,10 +506,10 @@ impl Editor {
         // Fold any just-committed transient-field ops in first — they are
         // exactly the bytes LAW 2 exists to protect.
         self.sync_mutations();
-        if self.store_dirty || self.latest_save.is_some() || self.save_error.is_some() {
+        if self.saving.dirty || self.saving.latest.is_some() || self.saving.error.is_some() {
             return false;
         }
-        if self.pending_birth.is_some() {
+        if self.saving.pending_birth.is_some() {
             return true;
         }
         match &self.store {
@@ -475,7 +534,7 @@ impl Editor {
         // in between, but not forever: past a few rounds, report it.
         for round in 0.. {
             let completion = self
-                .save_worker
+                .saving.worker
                 .as_ref()
                 .expect("pending save has a worker")
                 .wait_for(generation);
@@ -485,9 +544,9 @@ impl Editor {
                 .map(|_| ())
                 .map_err(|e| std::io::Error::new(e.kind(), e.to_string()));
             self.apply_save_completion(completion);
-            if self.file_changed && round < 3 {
+            if self.saving.file_changed && round < 3 {
                 self.merge_changed_file(true);
-                if let Some(pending) = self.latest_save.as_ref() {
+                if let Some(pending) = self.saving.latest.as_ref() {
                     generation = pending.generation;
                     continue;
                 }
@@ -504,12 +563,12 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.quit_guard, QuitGuard::Bypass | QuitGuard::Saving | QuitGuard::SavingCopy) {
+        if matches!(self.saving.quit_guard, QuitGuard::Bypass | QuitGuard::Saving | QuitGuard::SavingCopy) {
             return;
         }
         self.sync_active_note_draft(cx);
-        self.quit_guard = QuitGuard::Saving;
-        self.quit_veil = false;
+        self.saving.quit_guard = QuitGuard::Saving;
+        self.saving.quit_veil = false;
         window.focus(&self.quit_focus, cx);
         // LAW 2: quit's resolution boundary is broader than any gesture's — the
         // composer AND every single-line field (link, cold-read reaction) must
@@ -536,7 +595,7 @@ impl Editor {
     pub(super) fn settle_quit(&mut self, cx: &mut Context<Self>) {
         if self.quit_close_clean() {
             self.record_exit_state();
-            self.quit_guard = QuitGuard::Bypass;
+            self.saving.quit_guard = QuitGuard::Bypass;
             cx.quit();
             return;
         }
@@ -551,7 +610,7 @@ impl Editor {
     /// milliseconds; only a genuinely slow write (network mount, spun-down
     /// drive) earns the "Saving before closing" chrome.
     pub(super) fn arm_quit_veil(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.quit_guard, QuitGuard::Saving) {
+        if !matches!(self.saving.quit_guard, QuitGuard::Saving) {
             return; // already closed — or Failed, which renders regardless
         }
         cx.spawn(async move |this, cx| {
@@ -570,9 +629,9 @@ impl Editor {
     /// testable fact: the veil shows only while a save is still holding the
     /// window open. Returns whether anything changed.
     pub(super) fn reveal_quit_veil(&mut self) -> bool {
-        let saving = matches!(self.quit_guard, QuitGuard::Saving | QuitGuard::SavingCopy);
-        if saving && !self.quit_veil {
-            self.quit_veil = true;
+        let saving = matches!(self.saving.quit_guard, QuitGuard::Saving | QuitGuard::SavingCopy);
+        if saving && !self.saving.quit_veil {
+            self.saving.quit_veil = true;
             true
         } else {
             false
@@ -580,36 +639,36 @@ impl Editor {
     }
 
     pub(super) fn finish_quit_if_ready(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.quit_guard, QuitGuard::Saving) || self.latest_save.is_some() {
+        if !matches!(self.saving.quit_guard, QuitGuard::Saving) || self.saving.latest.is_some() {
             return;
         }
         // A background result can legitimately mutate the document while the
         // save is in flight. Chase that newer revision instead of either
         // closing over stale bytes or making the writer press Retry.
-        if self.store_dirty && self.save_error.is_none() {
+        if self.saving.dirty && self.saving.error.is_none() {
             let _ = self.save_now();
             return;
         }
         // The file moved on, and the writer did nothing here: all we hold
         // is our own bookkeeping (a session seal). Their version stands; an
         // idle window is no reason to stop anyone at the door.
-        if self.file_changed && !self.store_dirty {
-            self.file_released = true;
-            self.save_error = None;
+        if self.saving.file_changed && !self.saving.dirty {
+            self.saving.file_released = true;
+            self.saving.error = None;
         }
         self.merge_changed_file(true);
-        if self.latest_save.is_some() {
+        if self.saving.latest.is_some() {
             return; // merged: the completion of that save brings us back
         }
-        if self.store_dirty || self.save_error.is_some() {
-            self.quit_guard = QuitGuard::Failed(
-                self.save_error.clone().unwrap_or_else(|| "The newest changes have not reached disk.".into()),
+        if self.saving.dirty || self.saving.error.is_some() {
+            self.saving.quit_guard = QuitGuard::Failed(
+                self.saving.error.clone().unwrap_or_else(|| "The newest changes have not reached disk.".into()),
             );
             cx.notify();
             return;
         }
         self.record_exit_state();
-        self.quit_guard = QuitGuard::Bypass;
+        self.saving.quit_guard = QuitGuard::Bypass;
         cx.quit();
     }
 
@@ -622,7 +681,7 @@ impl Editor {
     /// window is closing it also waits for the writer to be back at the
     /// present, with nothing half-typed.
     pub(super) fn merge_changed_file(&mut self, closing: bool) {
-        if !self.file_changed || self.file_released || self.latest_save.is_some() {
+        if !self.saving.file_changed || self.saving.file_released || self.saving.latest.is_some() {
             return;
         }
         let elsewhere = self.cold_read.is_some()
@@ -640,7 +699,7 @@ impl Editor {
                 let caret = |byte| merged.follow(self.doc.rope().byte_to_char(byte));
                 let (start, end) = (caret(self.selected_range.start), caret(self.selected_range.end));
                 if !merged.ops.is_empty() {
-                    self.file_news = Some(FileNews::Merged { both: merged.both });
+                    self.saving.file_news = Some(FileNews::Merged { both: merged.both });
                 }
                 self.doc.adopt(*merged);
                 self.selected_range = self.doc.char_to_byte(start)..self.doc.char_to_byte(end);
@@ -661,10 +720,10 @@ impl Editor {
                 if let Err(e) = self.go_on_beside() {
                     // Still unsaved, still said so; the retry comes back here.
                     eprintln!("strop: could not save beside the changed file: {e}");
-                    self.save_error = Some(format!("Not saved: {e}"));
+                    self.saving.error = Some(format!("Not saved: {e}"));
                     return;
                 }
-                self.file_news = Some(FileNews::Beside);
+                self.saving.file_news = Some(FileNews::Beside);
             }
             Ok(Joined::Unchanged) => {}
             Err(e) => {
@@ -672,8 +731,8 @@ impl Editor {
                 return;
             }
         }
-        self.file_changed = false;
-        self.save_error = None;
+        self.saving.file_changed = false;
+        self.saving.error = None;
         self.mark_dirty();
         let _ = self.save_now();
     }
@@ -712,16 +771,16 @@ impl Editor {
     }
 
     pub(super) fn cancel_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.quit_guard, QuitGuard::Failed(_)) {
-            self.quit_guard = QuitGuard::Idle;
-            self.quit_veil = false;
+        if matches!(self.saving.quit_guard, QuitGuard::Failed(_)) {
+            self.saving.quit_guard = QuitGuard::Idle;
+            self.saving.quit_veil = false;
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
     }
 
     pub(super) fn quit_anyway(&mut self, cx: &mut Context<Self>) {
-        self.quit_guard = QuitGuard::Bypass;
+        self.saving.quit_guard = QuitGuard::Bypass;
         cx.quit();
     }
 
@@ -745,7 +804,7 @@ impl Editor {
     }
 
     pub(super) fn save_quit_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let QuitGuard::Failed(previous_error) = &self.quit_guard else { return };
+        let QuitGuard::Failed(previous_error) = &self.saving.quit_guard else { return };
         let previous_error = previous_error.clone();
         let Some(store) = &self.store else { return };
         // Same host-directory law as save_copy_as: never seed the picker
@@ -755,17 +814,17 @@ impl Editor {
             "{} recovery.strop",
             store.path().file_stem().and_then(|s| s.to_str()).unwrap_or("document")
         );
-        self.quit_guard = QuitGuard::SavingCopy;
+        self.saving.quit_guard = QuitGuard::SavingCopy;
         // The copy flow holds a path dialog open — deliberate, slow, and
         // exactly what today's veil narrates. No 200ms grace here.
-        self.quit_veil = true;
+        self.saving.quit_veil = true;
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let path = match rx.await {
                 Ok(Ok(Some(path))) => path,
                 _ => {
                     this.update(cx, |editor: &mut Editor, cx| {
-                        editor.quit_guard = QuitGuard::Failed(previous_error);
+                        editor.saving.quit_guard = QuitGuard::Failed(previous_error);
                         cx.notify();
                     }).ok();
                     return;
@@ -783,11 +842,11 @@ impl Editor {
             };
             this.update(cx, |editor: &mut Editor, cx| match result {
                 Ok(()) => {
-                    editor.quit_guard = QuitGuard::Bypass;
+                    editor.saving.quit_guard = QuitGuard::Bypass;
                     cx.quit();
                 }
                 Err(e) => {
-                    editor.quit_guard = QuitGuard::Failed(format!("Could not save the copy: {e}"));
+                    editor.saving.quit_guard = QuitGuard::Failed(format!("Could not save the copy: {e}"));
                     cx.notify();
                 }
             }).ok();
@@ -797,12 +856,12 @@ impl Editor {
     }
 
     pub(super) fn render_quit_guard(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let (title, detail, working) = match &self.quit_guard {
+        let (title, detail, working) = match &self.saving.quit_guard {
             QuitGuard::Idle | QuitGuard::Bypass => return None,
             // Quit guard c: within QUIT_VEIL_DELAY of the close the save is
             // almost always already done — no chrome for a fast goodbye.
             // Failed below renders regardless: errors never hide.
-            QuitGuard::Saving if !self.quit_veil => return None,
+            QuitGuard::Saving if !self.saving.quit_veil => return None,
             QuitGuard::Saving => ("Saving before closing", "The window will close as soon as the newest changes are safely on disk.".into(), true),
             QuitGuard::SavingCopy => ("Saving a recovery copy", "The original file is unchanged. The window will close when the copy is safe.".into(), true),
             QuitGuard::Failed(message) => ("Your changes could not be saved", message.clone(), false),

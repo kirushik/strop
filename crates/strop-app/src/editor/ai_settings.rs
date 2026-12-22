@@ -21,10 +21,10 @@ impl Editor {
             this.update(cx, |editor: &mut Editor, cx| {
                 // Only if the writer is still looking at the same unfulfilled
                 // setup card (not cancelled, not already configured/running).
-                if editor.ai_generation == generation
-                    && matches!(editor.ai_status, Some(AiStatus::NeedsSetup { .. }))
+                if editor.ai.generation == generation
+                    && matches!(editor.ai.status, Some(AiStatus::NeedsSetup { .. }))
                 {
-                    editor.ai_status = Some(AiStatus::NeedsSetup {
+                    editor.ai.status = Some(AiStatus::NeedsSetup {
                         local_model: Some(model),
                     });
                     cx.notify();
@@ -42,11 +42,11 @@ impl Editor {
         match crate::config::save_ai(LOCAL_OLLAMA_URL, None, &model) {
             Ok(_) => {
                 self.config = crate::config::load();
-                self.ai_status = None;
+                self.ai.status = None;
                 self.run_pending_pass(cx);
             }
             Err(e) => {
-                self.ai_status = Some(AiStatus::Error {
+                self.ai.status = Some(AiStatus::Error {
                     title: "Couldn't save the local provider".to_owned(),
                     detail: e,
                     recovery: AiRecovery::RetryLocal(model),
@@ -378,14 +378,14 @@ impl Editor {
             Ok(_) => {
                 self.config = crate::config::load();
                 self.close_ai_settings(window, cx);
-                self.ai_generation += 1;
+                self.ai.generation += 1;
                 // The whole point of setup was to run a pass — so if one was
                 // queued (the writer pressed ctrl-shift-d, hit the wall, and
                 // came here), answer it now instead of making them re-ask.
-                if self.config.ai.configured() && self.pending_pass.is_some() {
+                if self.config.ai.configured() && self.ai.pending.is_some() {
                     self.run_pending_pass(cx);
                 } else {
-                    self.ai_status = None;
+                    self.ai.status = None;
                 }
             }
             Err(e) => {
@@ -699,7 +699,7 @@ impl Editor {
                             .child(
                                 button(
                                     "ai-settings-save",
-                                    if self.pending_pass.is_some() { "Save & run" } else { "Save" },
+                                    if self.ai.pending.is_some() { "Save & run" } else { "Save" },
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,

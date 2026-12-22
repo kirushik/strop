@@ -944,8 +944,8 @@ impl Element for EditorElement {
                 .map(|m| (m.start, m.end)),
             find_query: if in_history {
                 None
-            } else if editor.palette_input.is_some() {
-                match omni_mode(&editor.palette_query) {
+            } else if editor.omni.input.is_some() {
+                match omni_mode(&editor.omni.query) {
                     (OmniMode::Find, rest) => Some(rest.to_string()),
                     _ => None,
                 }
@@ -1129,10 +1129,10 @@ impl Element for EditorElement {
         };
         let find_matches: Vec<Range<usize>> = if in_history {
             diff_inserts.clone() // inserts reuse the sage tint
-        } else if editor.palette_input.is_some() {
+        } else if editor.omni.input.is_some() {
             // Tint every match while the omnibox is in find mode — the live
             // preview the old bottom strip never gave.
-            match omni_mode(&editor.palette_query) {
+            match omni_mode(&editor.omni.query) {
                 (OmniMode::Find, rest) => editor.find_matches(rest),
                 _ => Vec::new(),
             }
@@ -1652,7 +1652,7 @@ impl Element for EditorElement {
         // page (every exit clears it; this keeps the worst case impossible).
         let reveal = {
             let editor = self.editor.read(cx);
-            editor.history_preview.is_some().then_some(editor.strip_reveal_byte).flatten()
+            editor.history_preview.is_some().then_some(editor.strip_ui.reveal_byte).flatten()
         };
         if let Some(byte) = reveal
             && let Some(par) = paragraphs.iter().find(|p| byte <= p.range.end)
@@ -1668,7 +1668,7 @@ impl Element for EditorElement {
         self.editor.update_in_draw(cx, |editor| {
             editor.scroll_top = scroll_top;
             editor.autoscroll_request = false;
-            editor.strip_reveal_byte = None;
+            editor.strip_ui.reveal_byte = None;
         });
 
         let cursor = cursor_pos.and_then(|(pos, cursor_lh)| {

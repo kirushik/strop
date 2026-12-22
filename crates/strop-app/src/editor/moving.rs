@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// The scroll rail under the pointer.
+pub(super) struct SpaceRail {
+    /// Pointer-owned space-rail state. The offset keeps a thumb press under
+    /// the hand; a track press uses half the thumb and therefore warps and
+    /// grabs in the same synchronous gesture.
+    pub(super) drag_offset: Option<f32>,
+    pub(super) hover: bool,
+    pub(super) hover_mark: Option<usize>,
+    pub(super) readout_fade: Option<u64>,
+    pub(super) readout_seq: u64,
+}
+
+impl SpaceRail {
+    pub(super) fn new() -> Self {
+        Self {
+            drag_offset: None,
+            hover: false,
+            hover_mark: None,
+            readout_fade: None,
+            readout_seq: 0,
+        }
+    }
+}
+
 pub(super) const SPACE_RAIL_W: f32 = 14.;
 pub(super) const SPACE_THUMB_W: f32 = 6.;
 pub(super) const SPACE_THUMB_MIN_H: f32 = 32.;
@@ -110,14 +134,14 @@ impl Editor {
                             .prov_rest
                             .is_some_and(|(cur, s)| cur == id && s.elapsed() >= PROV_REST_DELAY)
                         {
-                            editor.appearing.insert(PROV_ID_FLAG | id);
+                            editor.lane.appearing.insert(PROV_ID_FLAG | id);
                             cx.notify();
                             cx.spawn(async move |this, cx| {
                                 cx.background_executor()
                                     .timer(CARD_APPEAR + Duration::from_millis(150))
                                     .await;
                                 this.update(cx, |editor: &mut Editor, cx| {
-                                    editor.appearing.remove(&(PROV_ID_FLAG | id));
+                                    editor.lane.appearing.remove(&(PROV_ID_FLAG | id));
                                     cx.notify();
                                 })
                                 .ok();
@@ -138,7 +162,7 @@ impl Editor {
                         .into_iter()
                         .find(|c| c.provenance == Some(id))
                 {
-                    self.departing.push((card, Instant::now()));
+                    self.lane.departing.push((card, Instant::now()));
                     self.schedule_departing_clear(cx);
                 }
                 self.prov_rest = None;
@@ -568,7 +592,7 @@ impl Editor {
     }
 
     pub(super) fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.compare_preview.is_some() {
+        if self.compare.preview.is_some() {
             self.compare_page_by(-1., cx);
             return;
         }
@@ -576,7 +600,7 @@ impl Editor {
     }
 
     pub(super) fn page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.compare_preview.is_some() {
+        if self.compare.preview.is_some() {
             self.compare_page_by(1., cx);
             return;
         }
@@ -604,7 +628,7 @@ impl Editor {
         // §0.6 law 1, second line of defense: while a blocking overlay is
         // up, the document never scrolls — even if a wheel event slips
         // past the overlay's own stop_propagation.
-        if self.palette_input.is_some() || self.ai_settings.is_some() {
+        if self.omni.input.is_some() || self.ai_settings.is_some() {
             return;
         }
         // Scrolling may end the typing reveal clock only while the fan is
@@ -614,7 +638,7 @@ impl Editor {
         }
         // Exit-fade ghosts are viewport-frozen snapshots: once the text
         // moves under them they'd hang mid-air, so a scroll just drops them.
-        self.departing.clear();
+        self.lane.departing.clear();
         let Some(frame) = self.last_frame.as_ref() else {
             return;
         };
@@ -848,7 +872,7 @@ impl Editor {
     /// the window root — the layers themselves stop propagation, so only
     /// genuinely-outside clicks arrive here.
     pub(super) fn light_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.strip_name_input.is_some() {
+        if self.strip_ui.name_input.is_some() {
             self.resolve_strip_name(window, cx);
         }
         // LAW 2 / C4 — no dead zones ANYWHERE: the margin lane, the titlebar
@@ -867,7 +891,7 @@ impl Editor {
             self.apply_composer_return(composer_return, cx);
         }
         self.commit_transient_fields_on_gesture(cx);
-        if self.palette_input.is_some() {
+        if self.omni.input.is_some() {
             self.close_palette(window, cx);
         }
         // A click outside the flank commits its open link argument-field before
@@ -877,8 +901,8 @@ impl Editor {
         }
         // A light-dismiss click is a gesture on chrome outside the flank; latch
         // the offer down (LAW 1) — a later selection change lifts the latch.
-        if self.flank_risen && !self.flank_latched {
-            self.flank_latched = true;
+        if self.flanks.risen && !self.flanks.latched {
+            self.flanks.latched = true;
             cx.notify();
         }
         if self.narrow_notes_open {
@@ -1077,7 +1101,7 @@ impl Editor {
         let settled_selection = self.is_selecting && !self.selected_range.is_empty();
         self.is_selecting = false;
         self.drag_point = None;
-        if settled_selection && !self.flank_risen && !self.flank_latched {
+        if settled_selection && !self.flanks.risen && !self.flanks.latched {
             self.arm_flank_settle(cx);
         }
     }
@@ -1098,21 +1122,21 @@ impl Editor {
     }
 
     pub(super) fn finish_space_drag(&mut self, cx: &mut Context<Self>) {
-        self.space_drag_offset = None;
+        self.space.drag_offset = None;
         if self.config.reduce_motion {
-            self.space_readout_fade = None;
+            self.space.readout_fade = None;
             cx.notify();
             return;
         }
-        self.space_readout_seq = self.space_readout_seq.wrapping_add(1);
-        let seq = self.space_readout_seq;
-        self.space_readout_fade = Some(seq);
+        self.space.readout_seq = self.space.readout_seq.wrapping_add(1);
+        let seq = self.space.readout_seq;
+        self.space.readout_fade = Some(seq);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(120)).await;
             this.update(cx, |editor, cx| {
-                if editor.space_readout_fade == Some(seq) {
-                    editor.space_readout_fade = None;
+                if editor.space.readout_fade == Some(seq) {
+                    editor.space.readout_fade = None;
                     cx.notify();
                 }
             }).ok();
@@ -1198,7 +1222,7 @@ impl Editor {
         // bar is at the window, not the page).
         let content_w = self.content_width(window);
         let rail_left = content_w - SPACE_RAIL_W;
-        let dragging = self.space_drag_offset.is_some();
+        let dragging = self.space.drag_offset.is_some();
         // A held drag follows the hand anywhere (P7): the hit surface grows
         // to the whole content surface for the drag's lifetime. Maximized,
         // the column touches the screen edge — throw-right lands by geometry.
@@ -1207,27 +1231,27 @@ impl Editor {
         } else {
             (rail_left, SPACE_RAIL_W)
         };
-        let bright = self.space_hover || dragging;
+        let bright = self.space.hover || dragging;
         let rail = div().id("space-rail").absolute().left(px(hit_left)).top(px(BAR_HEIGHT))
             .w(px(hit_w)).h(px(track_h)).cursor(CursorStyle::PointingHand)
             .on_hover(cx.listener(|editor, hover: &bool, _, cx| {
-                editor.space_hover = *hover;
+                editor.space.hover = *hover;
                 if !*hover {
-                    editor.space_hover_mark = None;
+                    editor.space.hover_mark = None;
                 }
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |editor, ev: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                editor.space_readout_fade = None;
+                editor.space.readout_fade = None;
                 // A rail jump moves the text under any exit-fade ghosts,
                 // exactly like a wheel scroll — drop them (fleet finding).
-                editor.departing.clear();
+                editor.lane.departing.clear();
                 let local = f32::from(ev.position.y) - track_top;
                 if let Some(ix) = space_mark_hit(&mark_ys_down, local) {
                     let target = mark_hits_down[ix].1;
                     editor.scroll_top = px(target);
-                    editor.space_drag_offset = Some(thumb_h / 2.);
+                    editor.space.drag_offset = Some(thumb_h / 2.);
                     cx.notify();
                     return;
                 }
@@ -1236,20 +1260,20 @@ impl Editor {
                 } else {
                     thumb_h / 2.
                 };
-                editor.space_drag_offset = Some(offset);
+                editor.space.drag_offset = Some(offset);
                 editor.scroll_top = px(space_scroll_at(local - offset + thumb_h / 2., track_h,
                     thumb_h, max_scroll));
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(move |editor, ev: &MouseMoveEvent, _, cx| {
                 let local = f32::from(ev.position.y) - track_top;
-                if editor.space_drag_offset.is_none() {
-                    editor.space_hover_mark = space_mark_hit(&mark_ys, local);
+                if editor.space.drag_offset.is_none() {
+                    editor.space.hover_mark = space_mark_hit(&mark_ys, local);
                     cx.notify();
                     return;
                 }
-                let offset = editor.space_drag_offset.expect("checked above");
-                editor.departing.clear();
+                let offset = editor.space.drag_offset.expect("checked above");
+                editor.lane.departing.clear();
                 editor.scroll_top = px(((local - offset) / (track_h - thumb_h).max(1.))
                     .clamp(0., 1.) * max_scroll);
                 cx.notify();
@@ -1265,7 +1289,7 @@ impl Editor {
         let mut paint = div().absolute().left(px(rail_left - hit_left)).top_0()
             .w(px(SPACE_RAIL_W)).h(px(track_h));
         for (mark_ix, (_, y, w, dot)) in marks.into_iter().enumerate() {
-            let hovered = self.space_hover_mark == Some(mark_ix);
+            let hovered = self.space.hover_mark == Some(mark_ix);
             paint = paint.child(div().absolute().top(px(y - if dot { 1. } else { 0.5 }))
                 .right(px(0.)).w(px(w)).h(px(if dot { 2. } else { 1. }))
                 .bg(rgba(alpha_ink(MUTED_COLOR, if hovered { 0xBF } else { 0x8C }))));
@@ -1290,13 +1314,13 @@ impl Editor {
                 .on_mouse_down(MouseButton::Left, cx.listener(|editor, _: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     editor.autoscroll_request = true;
-                    editor.space_drag_offset = None;
+                    editor.space.drag_offset = None;
                     cx.notify();
                 })));
         }
         let rail = rail.child(paint);
         let mut out = div().absolute().inset_0().child(rail);
-        if (self.space_drag_offset.is_some() || self.space_readout_fade.is_some())
+        if (self.space.drag_offset.is_some() || self.space.readout_fade.is_some())
             && let Some(label) = governing.filter(|s| !s.is_empty())
         {
             let readout = div().absolute().top(px(self.margin_floor())).right(px(
@@ -1304,7 +1328,7 @@ impl Editor {
                 .max_w(px(248.)).overflow_hidden().whitespace_nowrap()
                 .font_family("PT Serif").text_size(px(13.))
                 .text_color(rgba(alpha_ink(TEXT_COLOR, 0xBF))).child(label.to_owned());
-            out = out.child(if let Some(seq) = self.space_readout_fade {
+            out = out.child(if let Some(seq) = self.space.readout_fade {
                 readout.with_animation(
                     ("space-readout-exit", seq as usize),
                     Animation::new(Duration::from_millis(120)),

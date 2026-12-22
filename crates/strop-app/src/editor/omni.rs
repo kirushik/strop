@@ -2,6 +2,58 @@
 
 use super::*;
 
+/// The one field while it is open, and what it remembers between openings.
+pub(super) struct Omni {
+    /// The omnibox (DESIGN §2-omnibox, PLAN.md E1): one summoned-not-mounted
+    /// top-centre field that finds (plain), runs commands (`>`) or jumps to
+    /// headings (`@`). `palette_*` is its backing state across all modes.
+    pub(super) input: Option<Entity<TextField>>,
+    pub(super) selected: usize,
+    /// The omni-list's scroll state (`render_omni`'s "omni-list" div),
+    /// persisted across frames so it survives the per-frame rebuild. Mouse
+    /// wheel scrolling drives it directly (GPUI's normal `track_scroll`
+    /// wiring); keyboard navigation additionally nudges it via
+    /// `omni_scroll_into_view` so the selected row can't wander past the
+    /// visible window — a `scroll_to_item` request is a no-op when the row
+    /// is already on-screen, so it never fights a manual wheel scroll.
+    pub(super) scroll: ScrollHandle,
+    /// Mirror of the palette query (debug_cursor has no `cx` to read the
+    /// input entity); maintained by the palette's observe hook.
+    pub(super) query: String,
+    /// The selection the omnibar opened on (06 §1, critique S3/P13): the
+    /// find preview walks `selected_range` across matches as you type, so
+    /// Esc must walk it home — cancel restores this, Enter-executed jumps
+    /// don't (travel was the point), and click-away doesn't either (the
+    /// click placed a new caret on purpose).
+    pub(super) came_from: Option<Range<usize>>,
+    /// Per-command execution counts (DESIGN §3.3, hit-frequency
+    /// ordering): loaded from disk at palette open, written through on
+    /// every palette execution — the palette becomes *your* instrument.
+    pub(super) freq: HashMap<String, u32>,
+    /// Replace field (ctrl-h adds it under the omnibox query): Enter on it
+    /// replaces the current match; the All button replaces every match (one
+    /// undo). The current-match index is `omni.selected` (find mode).
+    pub(super) replace_input: Option<Entity<TextField>>,
+    /// Replace All's result data, kept in the initiating omnibar until the
+    /// query/replacement changes or the surface closes.
+    pub(super) replace_result: Option<String>,
+}
+
+impl Omni {
+    pub(super) fn new() -> Self {
+        Self {
+            input: None,
+            selected: 0,
+            scroll: ScrollHandle::new(),
+            query: String::new(),
+            came_from: None,
+            freq: HashMap::new(),
+            replace_input: None,
+            replace_result: None,
+        }
+    }
+}
+
 /// The omnibar's widest width (06 §1, S4): the empty runway IS the type-here
 /// affordance. ONE width for the field and its dropdown — equal boxes, equal
 /// centres, so all four edges agree (the width-coherence papercut) — computed
@@ -25,7 +77,7 @@ pub(super) fn omni_field_width(window: &Window) -> f32 {
 impl Editor {
     /// The omnibox (DESIGN §2-omnibox): one top-centre field, prefix-
     /// dispatched — plain text finds, `>` runs a command, `@` jumps to a
-    /// heading. `palette_input` is its field; the `palette_*` machinery is
+    /// heading. `omni.input` is its field; the `palette_*` machinery is
     /// shared across all three modes. `initial` seeds the query (and so the
     /// mode): "" = find, ">" = command, "@" = heading.
     pub(super) fn open_omni(&mut self, initial: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -37,9 +89,9 @@ impl Editor {
         let input = cx.new(|cx| TextField::palette(cx, initial.clone()));
         cx.observe(&input, |editor, input, cx| {
             let q = input.read(cx).content.clone();
-            editor.palette_query = q.clone();
-            editor.replace_result = None;
-            editor.palette_selected = 0; // query changed: selection restarts
+            editor.omni.query = q.clone();
+            editor.omni.replace_result = None;
+            editor.omni.selected = 0; // query changed: selection restarts
             // Find previews live — the match scrolls into view as you type,
             // behind the omnibox (this is what dissolves the old bottom-strip
             // "match hidden under the find field" bug).
@@ -50,7 +102,7 @@ impl Editor {
                 // follow it back to the top, not stay scrolled wherever the
                 // previous query's browsing left it.
                 editor.omni_scroll_into_view(0);
-                if let Some(sel) = editor.omni_return.clone() {
+                if let Some(sel) = editor.omni.came_from.clone() {
                     // Leaving find mode (a `>` or `@` prefix) would park the
                     // preview selection on the last match — and a command
                     // executed next would act on it (the cross-mode selection
@@ -75,7 +127,7 @@ impl Editor {
                     if matches!(omni_mode(&q).0, OmniMode::Find) {
                         editor.omni_find_next(cx);
                     } else {
-                        editor.execute_palette_entry(&q, editor.palette_selected, window, cx);
+                        editor.execute_palette_entry(&q, editor.omni.selected, window, cx);
                     }
                 }
                 TextFieldEvent::Cancel => {
@@ -89,7 +141,7 @@ impl Editor {
                     if editor.excursion.take().is_some() && editor.caret_in_scraps() {
                         editor.pile_end = Some(editor.cursor_offset());
                     }
-                    if let Some(sel) = editor.omni_return.take() {
+                    if let Some(sel) = editor.omni.came_from.take() {
                         let max = editor.doc.len_bytes();
                         editor.selected_range = sel.start.min(max)..sel.end.min(max);
                         editor.selection_reversed = false;
@@ -102,19 +154,19 @@ impl Editor {
         .detach();
         let input_focus = input.read(cx).focus_handle.clone();
         window.focus(&input_focus, cx);
-        self.omni_return = Some(self.selected_range.clone());
-        self.palette_input = Some(input);
-        self.replace_input = None;
-        self.replace_result = None;
-        self.palette_selected = 0;
-        self.palette_query = initial.clone();
+        self.omni.came_from = Some(self.selected_range.clone());
+        self.omni.input = Some(input);
+        self.omni.replace_input = None;
+        self.omni.replace_result = None;
+        self.omni.selected = 0;
+        self.omni.query = initial.clone();
         // The handle outlives any one open/close cycle (it lives on the
         // Editor); a fresh open must not inherit wherever the last session
         // left the list scrolled.
         self.omni_scroll_into_view(0);
         // Read once per open, not per keystroke; executions write through to
         // disk AND to this copy, so the session stays self-consistent.
-        self.palette_freq = crate::files::load_palette_freq();
+        self.omni.freq = crate::files::load_palette_freq();
         if !initial.is_empty() && matches!(omni_mode(&initial).0, OmniMode::Find) {
             self.omni_apply_match(0, cx);
         }
@@ -141,7 +193,7 @@ impl Editor {
     /// Case-insensitive (first-lowercase-char folding — exact for RU/EN,
     /// approximate for ß-class expansions).
     pub(super) fn omni_match_ranges(&self) -> Vec<Range<usize>> {
-        match omni_mode(&self.palette_query) {
+        match omni_mode(&self.omni.query) {
             (OmniMode::Find, rest) => self.find_matches(rest),
             _ => Vec::new(),
         }
@@ -170,11 +222,11 @@ impl Editor {
             return;
         }
         let ix = ix.min(matches.len() - 1);
-        self.palette_selected = ix;
+        self.omni.selected = ix;
         self.omni_scroll_into_view(ix);
         // A find jump landing below the seam is a TRAVEL: it arms the
         // excursion latch (scopes-search 1) with home = the pre-find caret
-        // (omni_return) and the scroll before this jump — so Esc-Esc
+        // (omni.came_from) and the scroll before this jump — so Esc-Esc
         // habituation works: Esc closes find, Esc travels home.
         let scroll_before = f32::from(self.scroll_top);
         self.selected_range = matches[ix].clone();
@@ -187,7 +239,7 @@ impl Editor {
             && self.doc.region_of_char(start_ch) == strop_core::document::Region::Scraps
         {
             let home = self
-                .omni_return
+                .omni.came_from
                 .as_ref()
                 .map(|r| r.end)
                 .unwrap_or(self.last_manuscript_caret);
@@ -203,7 +255,7 @@ impl Editor {
         if matches.is_empty() {
             return;
         }
-        let next = (self.palette_selected + 1) % matches.len();
+        let next = (self.omni.selected + 1) % matches.len();
         self.omni_apply_match(next, cx);
     }
 
@@ -215,8 +267,8 @@ impl Editor {
         if self.cr_guard(cx) {
             return; // the reading room refuses with the pulse (F4 belt 2)
         }
-        if self.palette_input.is_some()
-            && matches!(omni_mode(&self.palette_query).0, OmniMode::Command)
+        if self.omni.input.is_some()
+            && matches!(omni_mode(&self.omni.query).0, OmniMode::Command)
         {
             self.close_palette(window, cx);
             return;
@@ -225,10 +277,10 @@ impl Editor {
     }
 
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette_input = None;
-        self.replace_input = None;
-        self.replace_result = None;
-        self.omni_return = None;
+        self.omni.input = None;
+        self.omni.replace_input = None;
+        self.omni.replace_result = None;
+        self.omni.came_from = None;
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -274,13 +326,13 @@ impl Editor {
                 let mut rows: Vec<OmniRow> = Vec::new();
                 if rest.trim().is_empty() {
                     rows.extend(
-                        crate::commands::frequent(&self.palette_freq)
+                        crate::commands::frequent(&self.omni.freq)
                             .into_iter()
                             .map(OmniRow::Frequent),
                     );
                 }
                 rows.extend(
-                    crate::commands::ranked_with_freq(rest, &self.palette_freq)
+                    crate::commands::ranked_with_freq(rest, &self.omni.freq)
                         .into_iter()
                         .map(OmniRow::Cmd),
                 );
@@ -334,7 +386,7 @@ impl Editor {
                 // Frequency writes through on every execution (DESIGN
                 // §3.3) — disk and the session's in-memory copy together.
                 let count = crate::files::bump_palette_freq(cmd.label);
-                self.palette_freq.insert(cmd.label.to_owned(), count);
+                self.omni.freq.insert(cmd.label.to_owned(), count);
                 // Close first: focus returns to the document, so the action
                 // lands exactly as if its chord had been pressed there.
                 self.close_palette(window, cx);
@@ -368,13 +420,13 @@ impl Editor {
     }
 
     pub(super) fn palette_up(&mut self, _: &PaletteUp, _: &mut Window, cx: &mut Context<Self>) {
-        let sel = self.palette_selected.saturating_sub(1);
+        let sel = self.omni.selected.saturating_sub(1);
         // Find mode previews the row live (selection + scroll); the others
         // just move the highlight.
-        if matches!(omni_mode(&self.palette_query).0, OmniMode::Find) {
+        if matches!(omni_mode(&self.omni.query).0, OmniMode::Find) {
             self.omni_apply_match(sel, cx);
         } else {
-            self.palette_selected = sel;
+            self.omni.selected = sel;
             self.omni_scroll_into_view(sel);
             cx.notify();
         }
@@ -382,17 +434,17 @@ impl Editor {
 
     pub(super) fn palette_down(&mut self, _: &PaletteDown, _: &mut Window, cx: &mut Context<Self>) {
         let len = self
-            .palette_input
+            .omni.input
             .as_ref()
             .map_or(0, |i| self.omni_rows(&i.read(cx).content).len());
         if len == 0 {
             return;
         }
-        let sel = (self.palette_selected + 1).min(len - 1);
-        if matches!(omni_mode(&self.palette_query).0, OmniMode::Find) {
+        let sel = (self.omni.selected + 1).min(len - 1);
+        if matches!(omni_mode(&self.omni.query).0, OmniMode::Find) {
             self.omni_apply_match(sel, cx);
         } else {
-            self.palette_selected = sel;
+            self.omni.selected = sel;
             self.omni_scroll_into_view(sel);
             cx.notify();
         }
@@ -406,7 +458,7 @@ impl Editor {
     /// so this never fights a manual mouse-wheel scroll that hasn't been
     /// invalidated by a fresh selection.
     pub(super) fn omni_scroll_into_view(&self, ix: usize) {
-        let rows = self.omni_rows(&self.palette_query);
+        let rows = self.omni_rows(&self.omni.query);
         if rows.is_empty() {
             return;
         }
@@ -420,28 +472,28 @@ impl Editor {
             // straight to zero sidesteps that — and also reaches row 0's
             // section header in grouped mode (bare `>`), which `scroll_to_
             // item(0)` alone would only promise is "somewhere visible".
-            self.omni_scroll.set_offset(point(px(0.), px(0.)));
+            self.omni.scroll.set_offset(point(px(0.), px(0.)));
             return;
         }
-        let (mode, rest) = omni_mode(&self.palette_query);
+        let (mode, rest) = omni_mode(&self.omni.query);
         let grouped = mode == OmniMode::Command && rest.trim().is_empty();
-        self.omni_scroll.scroll_to_item(omni_child_index(&rows, grouped, ix));
+        self.omni.scroll.scroll_to_item(omni_child_index(&rows, grouped, ix));
     }
 
     pub(super) fn render_omni(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let field_w = omni_field_width(window);
-        let input = self.palette_input.clone().expect("omnibox open");
+        let input = self.omni.input.clone().expect("omnibox open");
         let query = input.read(cx).content.clone();
         let (mode, rest) = omni_mode(&query);
         let rows = self.omni_rows(&query);
-        let selected = self.palette_selected.min(rows.len().saturating_sub(1));
+        let selected = self.omni.selected.min(rows.len().saturating_sub(1));
         // Sections group only the command empty-state (Frequent / File / …);
         // find and heading rows are flat.
         let grouped = mode == OmniMode::Command && rest.trim().is_empty();
         let home = crate::paths::home_dir().to_string_lossy().into_owned();
         let mut list = div()
             .id("omni-list")
-            .track_scroll(&self.omni_scroll)
+            .track_scroll(&self.omni.scroll)
             .max_h(px(420.))
             .overflow_y_scroll()
             .flex()
@@ -519,7 +571,7 @@ impl Editor {
                         cx.listener(move |editor, _: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             let q = editor
-                                .palette_input
+                                .omni.input
                                 .as_ref()
                                 .map(|i| i.read(cx).content.clone())
                                 .unwrap_or_default();
@@ -644,7 +696,7 @@ impl Editor {
                             window.focus(&query_focus, cx);
                         })
                         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-                        .when_some(self.replace_input.clone(), |d, rep| {
+                        .when_some(self.omni.replace_input.clone(), |d, rep| {
                             d.child(
                                 div()
                                     .p(px(8.))
@@ -705,7 +757,7 @@ impl Editor {
                                                     .child(label)
                                             }),
                                     )
-                                    .when_some(self.replace_result.clone(), |d, result| {
+                                    .when_some(self.omni.replace_result.clone(), |d, result| {
                                         d.child(
                                             div()
                                                 .pl(px(58.))
@@ -727,17 +779,17 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
-        let in_find = self.palette_input.is_some()
-            && matches!(omni_mode(&self.palette_query).0, OmniMode::Find);
+        let in_find = self.omni.input.is_some()
+            && matches!(omni_mode(&self.omni.query).0, OmniMode::Find);
         if !in_find {
             self.find(&Find, window, cx);
         }
-        if self.replace_input.is_some() {
+        if self.omni.replace_input.is_some() {
             return;
         }
         let input = cx.new(|cx| TextField::single(cx, String::new()));
         cx.observe(&input, |editor, _, cx| {
-            editor.replace_result = None;
+            editor.omni.replace_result = None;
             cx.notify();
         })
         .detach();
@@ -759,7 +811,7 @@ impl Editor {
             let h = input.read(cx).focus_handle.clone();
             window.focus(&h, cx);
         }
-        self.replace_input = Some(input);
+        self.omni.replace_input = Some(input);
         cx.notify();
     }
 
@@ -768,8 +820,8 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
-        self.replace_result = None;
-        let (OmniMode::Find, query) = omni_mode(&self.palette_query) else {
+        self.omni.replace_result = None;
+        let (OmniMode::Find, query) = omni_mode(&self.omni.query) else {
             return;
         };
         let query = query.to_owned();
@@ -777,7 +829,7 @@ impl Editor {
         if matches.is_empty() {
             return;
         }
-        let ix = self.palette_selected % matches.len();
+        let ix = self.omni.selected % matches.len();
         let target = matches[ix].clone();
         self.doc.replace_each(std::slice::from_ref(&target), &replacement);
         let cursor = target.start + replacement.len();
@@ -788,9 +840,9 @@ impl Editor {
         // Land on what is now the match at the same index.
         let matches = self.find_matches(&query);
         if !matches.is_empty() {
-            self.palette_selected = ix % matches.len();
-            self.omni_scroll_into_view(self.palette_selected);
-            self.selected_range = matches[self.palette_selected].clone();
+            self.omni.selected = ix % matches.len();
+            self.omni_scroll_into_view(self.omni.selected);
+            self.selected_range = matches[self.omni.selected].clone();
         }
         self.bump_activity();
         cx.notify();
@@ -801,10 +853,10 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
-        let Some(rep) = self.replace_input.clone() else {
+        let Some(rep) = self.omni.replace_input.clone() else {
             return;
         };
-        let (OmniMode::Find, query) = omni_mode(&self.palette_query) else {
+        let (OmniMode::Find, query) = omni_mode(&self.omni.query) else {
             return;
         };
         let query = query.to_owned();
@@ -833,11 +885,11 @@ impl Editor {
         self.selection_reversed = false;
         self.sync_mutations();
         self.mark_dirty();
-        self.palette_selected = 0;
+        self.omni.selected = 0;
         self.omni_scroll_into_view(0);
         // The refusal IS the result data (scopes-search 2), retained beside
         // the initiating Replace controls rather than broadcast globally.
-        self.replace_result = Some(if skipped > 0 {
+        self.omni.replace_result = Some(if skipped > 0 {
             format!("Replaced {count} in the piece · {skipped} in scraps untouched")
         } else {
             format!("Replaced {count} in the piece")

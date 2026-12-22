@@ -3,17 +3,79 @@
 
 use super::*;
 
+/// The AI's side of the desk: the pass in flight, the ones waiting, and what
+/// the last one said. Nothing here is the writer's, and none of it is saved.
+pub(super) struct AiRun {
+    /// AI pass lifecycle. Running state lives on the editor control/menu;
+    /// only setup and actionable failures render outside that anchor in 0.2.
+    pub(super) status: Option<AiStatus>,
+    /// The last valid empty result. Its button marker remains until the
+    /// attached menu closes; the menu's quiet data row remains until the next
+    /// read supersedes it. "Acknowledged" is interaction, never gaze tracking.
+    pub(super) empty_result: Option<AiEmptyResult>,
+    /// Whole-manuscript language resolution is provider-independent and shared
+    /// by every selection until either the document or [ai].language changes.
+    pub(super) language_cache: Option<AiLanguageCache>,
+    /// Bumped on every run and on cancel: an in-flight response from an
+    /// older generation is silently dropped.
+    pub(super) generation: u64,
+    /// The blocking ureq worker outlives UI cancellation. Keep its slot until
+    /// it really returns so cancel/re-ask cannot stack background requests.
+    pub(super) worker_active: bool,
+    /// At most one replacement read waits for that unabortable worker.
+    pub(super) queued: Option<PassKind>,
+    /// Monotonic review-pass counter; each successful diagnosis pass bumps it
+    /// and stamps its new cards' `pass_id`, so a later pass can rest older ones.
+    pub(super) diagnosis_pass: u64,
+    /// What the last pass was, so an error card's Retry can repeat it exactly
+    /// (believing / doubting / a diagnosis at its pinned depth).
+    pub(super) last_pass: PassKind,
+    /// A pass the writer asked for before a provider existed. Finishing setup —
+    /// the panel's Save, or the one-click local-model path — consumes it and
+    /// runs THIS pass, so the request that *triggered* setup is the request
+    /// that gets answered (no "now press ctrl-shift-d again" dead end). Carries
+    /// the full `PassKind`, so a doubting/menu request survives the detour.
+    pub(super) pending: Option<PassKind>,
+    /// A completed pass whose results arrived MID-TYPING-BURST: integrating
+    /// would pop squiggles into the very sentence being typed and re-pack the
+    /// lane — an involuntary peripheral onset (attention-motion.md §2). Held
+    /// un-anchored (raw `Diagnosis` quotes, so anchoring runs against the
+    /// text as it stands at reveal, not at arrival) until the burst ends
+    /// (`TYPING_LULL`) or the writer turns away (scroll, door). This is the
+    /// WHOLE reveal clock: one rule, no gaze tracking, no idle timers.
+    pub(super) deferred: Option<DeferredPass>,
+}
+
+impl AiRun {
+    pub(super) fn new() -> Self {
+        Self {
+            status: None,
+            empty_result: None,
+            language_cache: None,
+            generation: 0,
+            worker_active: false,
+            queued: None,
+            diagnosis_pass: 0,
+            // Never read before the first pass sets it (Retry only exists after
+            // a pass ran); a plain line diagnosis is the sensible default.
+            last_pass: PassKind::Diagnostic("line".to_owned()),
+            pending: None,
+            deferred: None,
+        }
+    }
+}
+
 /// The lull that ends a typing burst: once the prose has been still this long,
-/// a pass that completed mid-burst may land (deferred_pass). ~1s sits inside
+/// a pass that completed mid-burst may land (ai.deferred). ~1s sits inside
 /// the natural pause a writer takes at a sentence boundary, so in practice the
 /// hold is a breath, not a wait — and the research's caveat applies: these are
 /// SELF-requested cards, so err eager, never build a longer artificial hold
 /// (attention-motion.md §2, the two-clock verdict pared to its one real rule).
 pub(super) const TYPING_LULL: Duration = Duration::from_millis(1000);
 
-/// A completed pass parked until the typing lull (see `Editor::deferred_pass`).
+/// A completed pass parked until the typing lull (see `ai.deferred`).
 /// Carries the RAW diagnoses (quotes not yet anchored) and the generation that
-/// produced them — a cancel or a newer run bumps `ai_generation`, and a stale
+/// produced them — a cancel or a newer run bumps `ai.generation`, and a stale
 /// deferral is dropped at flush by that check alone (one place, by construction).
 pub(super) struct DeferredPass {
     pub(super) diagnoses: Vec<strop_core::diagnose::Diagnosis>,
@@ -65,7 +127,7 @@ pub(super) const AI_RECOVERY_GAP: f32 = 8.;
 /// could name only believing-vs-diagnosis; the doubting read is neither, and a
 /// `"doubting"` *mode string* silently produced the LINE prompt (`system_prompt`
 /// maps every unknown mode to line). A bool also can't survive the
-/// deferred/pending round-trips — `pending_pass`/`last_pass` collapse doubting
+/// deferred/pending round-trips — `ai.pending`/`ai.last_pass` collapse doubting
 /// onto believing. So the pass identity is an enum, threaded end to end.
 ///
 /// `Diagnostic` carries its levels-of-edit mode WITH it: a menu row pins its
@@ -266,7 +328,7 @@ impl Editor {
                 .filter(|card| card.kind == NoteKind::Diagnosis)
                 .collect();
             if !closing.is_empty() {
-                self.departing.extend(closing.into_iter().map(|card| (card, Instant::now())));
+                self.lane.departing.extend(closing.into_iter().map(|card| (card, Instant::now())));
                 self.schedule_departing_clear(cx);
             }
             self.focus = CardFocus::Idle;
@@ -337,18 +399,18 @@ impl Editor {
     }
 
     /// The editor button's live face inputs (impl 04 §0). `configured` gates
-    /// NeedsSetup even before any pass runs (ai_status is None until one does),
+    /// NeedsSetup even before any pass runs (ai.status is None until one does),
     /// so an unconfigured provider is announced on the button, not just when a
     /// pass is attempted.
     pub(super) fn face_inputs(&self) -> FaceInputs {
         FaceInputs {
             needs_setup: !self.config.ai.configured()
-                || matches!(self.ai_status, Some(AiStatus::NeedsSetup { .. })),
-            error: matches!(self.ai_status, Some(AiStatus::Error { .. })),
-            cooking: matches!(self.ai_status, Some(AiStatus::Running { .. })),
-            ready: self.deferred_pass.is_some(),
+                || matches!(self.ai.status, Some(AiStatus::NeedsSetup { .. })),
+            error: matches!(self.ai.status, Some(AiStatus::Error { .. })),
+            cooking: matches!(self.ai.status, Some(AiStatus::Running { .. })),
+            ready: self.ai.deferred.is_some(),
             empty: self
-                .ai_empty_result
+                .ai.empty_result
                 .as_ref()
                 .is_some_and(|result| result.unacknowledged),
             door_open: !self.drafting,
@@ -377,7 +439,7 @@ impl Editor {
     }
 
     pub(super) fn acknowledge_empty_result(&mut self) {
-        if let Some(result) = &mut self.ai_empty_result {
+        if let Some(result) = &mut self.ai.empty_result {
             result.unacknowledged = false;
         }
     }
@@ -388,14 +450,14 @@ impl Editor {
     ) -> strop_core::language::ResolvedLanguage {
         let revision = self.doc.revision();
         let configured = self.config.ai.language.trim().to_owned();
-        if let Some(cache) = &self.ai_language_cache
+        if let Some(cache) = &self.ai.language_cache
             && cache.revision == revision
             && cache.configured == configured
         {
             return cache.resolved.clone();
         }
         let resolved = strop_core::language::resolve(manuscript, &configured);
-        self.ai_language_cache = Some(AiLanguageCache {
+        self.ai.language_cache = Some(AiLanguageCache {
             revision,
             configured,
             resolved: resolved.clone(),
@@ -404,19 +466,19 @@ impl Editor {
     }
 
     pub(super) fn run_pass(&mut self, kind: PassKind, cx: &mut Context<Self>) {
-        if self.ai_worker_active {
-            self.queued_ai_pass = Some(kind);
-            self.ai_status = Some(AiStatus::Running {
+        if self.ai.worker_active {
+            self.ai.queued = Some(kind);
+            self.ai.status = Some(AiStatus::Running {
                 label: "waiting for the previous read to finish".into(),
             });
             cx.notify();
             return;
         }
-        if matches!(self.ai_status, Some(AiStatus::Running { .. })) {
+        if matches!(self.ai.status, Some(AiStatus::Running { .. })) {
             return;
         }
         // A new request supersedes the attached menu's last-result record.
-        self.ai_empty_result = None;
+        self.ai.empty_result = None;
         // Re-read the config: edit → save → retry must work without a
         // restart (the guided config-file flow's contract).
         if let Ok(config) = crate::config::try_load() {
@@ -426,14 +488,14 @@ impl Editor {
         if !ai.configured() {
             // Remember what was asked: once a provider exists, THIS exact
             // pass (believing/doubting/depth) runs without the writer re-issuing.
-            self.pending_pass = Some(kind);
-            self.ai_generation += 1;
-            self.ai_status = Some(AiStatus::NeedsSetup { local_model: None });
-            self.probe_local_model(self.ai_generation, cx);
+            self.ai.pending = Some(kind);
+            self.ai.generation += 1;
+            self.ai.status = Some(AiStatus::NeedsSetup { local_model: None });
+            self.probe_local_model(self.ai.generation, cx);
             cx.notify();
             return;
         }
-        self.last_pass = kind.clone();
+        self.ai.last_pass = kind.clone();
         // You asked to evaluate — open the door, so results land in a margin
         // the writer is actually looking at (and any earlier resting cards
         // come back into view alongside them). Asking again is also the most
@@ -459,7 +521,7 @@ impl Editor {
             (start < end).then(|| (start - mrange.start)..(end - mrange.start))
         };
         if had_selection && selection.is_none() {
-            self.ai_status = Some(AiStatus::Error {
+            self.ai.status = Some(AiStatus::Error {
                 title: "The editor reads manuscript passages".into(),
                 detail: "Select text in the manuscript and ask again.".into(),
                 recovery: AiRecovery::ManuscriptSelection,
@@ -470,7 +532,7 @@ impl Editor {
         let scope = match strop_core::diagnose::prompt_scope(&manuscript, selection) {
             Ok(scope) => scope,
             Err(error) => {
-                self.ai_status = Some(AiStatus::Error {
+                self.ai.status = Some(AiStatus::Error {
                     title: "This is too long for one editor read".into(),
                     detail: format!("{error}. Select a shorter passage for now."),
                     recovery: AiRecovery::DismissOnly,
@@ -485,10 +547,10 @@ impl Editor {
         // Integration compares it to the revision THEN — a "draft changed"
         // verdict without an actual change in between is a fabrication.
         let base_revision = self.doc.revision();
-        self.ai_generation += 1;
-        let generation = self.ai_generation;
-        self.ai_worker_active = true;
-        self.ai_status = Some(AiStatus::Running {
+        self.ai.generation += 1;
+        let generation = self.ai.generation;
+        self.ai.worker_active = true;
+        self.ai.status = Some(AiStatus::Running {
             label: format!("{} · {}", kind.run_label(), ai.model),
         });
         cx.notify();
@@ -588,9 +650,9 @@ impl Editor {
                 })
                 .await;
             this.update(cx, |editor: &mut Editor, cx| {
-                editor.ai_worker_active = false;
-                if editor.ai_generation != generation {
-                    if let Some(queued) = editor.queued_ai_pass.take() {
+                editor.ai.worker_active = false;
+                if editor.ai.generation != generation {
+                    if let Some(queued) = editor.ai.queued.take() {
                         editor.run_pass(queued, cx);
                     } else {
                         cx.notify();
@@ -616,16 +678,16 @@ impl Editor {
                                 &editor.config.ai.base_url,
                             ),
                             model: &editor.config.ai.model,
-                            pass: editor.last_pass.mode_str(),
+                            pass: editor.ai.last_pass.mode_str(),
                             failure: failure.kind(),
                         });
-                        editor.ai_status = Some(failure.into_status(
+                        editor.ai.status = Some(failure.into_status(
                             &editor.config.ai.base_url,
                             &editor.config.ai.model,
                         ));
                     }
                 }
-                if let Some(queued) = editor.queued_ai_pass.take() {
+                if let Some(queued) = editor.ai.queued.take() {
                     editor.run_pass(queued, cx);
                 }
                 cx.notify();
@@ -647,12 +709,12 @@ impl Editor {
         // ignored when it lands (no need to abort the request itself).
         // A parked deferral dies with its generation too (flush checks it),
         // but drop it eagerly so nothing lingers.
-        self.ai_generation += 1;
-        self.ai_status = None;
-        self.ai_empty_result = None;
-        self.pending_pass = None;
-        self.deferred_pass = None;
-        self.queued_ai_pass = None;
+        self.ai.generation += 1;
+        self.ai.status = None;
+        self.ai.empty_result = None;
+        self.ai.pending = None;
+        self.ai.deferred = None;
+        self.ai.queued = None;
         cx.notify();
     }
 
@@ -690,8 +752,8 @@ impl Editor {
         let doc_changed = self.doc.revision() != base_revision;
         // Anchor against the text as it is NOW — quotes
         // that no longer match are dropped.
-        self.diagnosis_pass += 1;
-        let pass_id = self.diagnosis_pass;
+        self.ai.diagnosis_pass += 1;
+        let pass_id = self.ai.diagnosis_pass;
         let grounded = ground_diagnoses(&self.doc, diagnoses, scope.as_ref(), now, pass_id);
         let groundable = grounded.groundable;
         let context_grounded = grounded.context_grounded;
@@ -704,7 +766,7 @@ impl Editor {
             .journal_mut()
             .record_event(strop_core::journal::JournalEvent::Pass {
                 t: strop_core::journal::now_ms(),
-                mode: self.last_pass.mode_str().to_owned(),
+                mode: self.ai.last_pass.mode_str().to_owned(),
                 cards: kept as u32,
             });
         self.mark_dirty();
@@ -712,7 +774,7 @@ impl Editor {
         // clear right after it finishes so nothing ever re-fades. Their ids
         // are exactly the open notes stamped with this pass.
         if kept > 0 {
-            self.appearing = self
+            self.lane.appearing = self
                 .doc
                 .notes()
                 .open()
@@ -724,7 +786,7 @@ impl Editor {
                     .timer(CARD_APPEAR + Duration::from_millis(150))
                     .await;
                 this.update(cx, |editor: &mut Editor, cx| {
-                    editor.appearing.clear();
+                    editor.lane.appearing.clear();
                     cx.notify();
                 })
                 .ok();
@@ -743,12 +805,12 @@ impl Editor {
             AiLanding::Cards => {
                 // The cards are the result. Malformed/stale sibling counts
                 // remain in diagnostics; backend maintenance is not writer work.
-                self.ai_status = None;
-                self.ai_empty_result = None;
+                self.ai.status = None;
+                self.ai.empty_result = None;
             }
             AiLanding::Invalid => {
-                self.ai_empty_result = None;
-                self.ai_status = Some(AiStatus::Error {
+                self.ai.empty_result = None;
+                self.ai.status = Some(AiStatus::Error {
                     title: "The editor's reply could not be read".into(),
                     detail: "Try the read again. Operational details are in the AI diagnostics log."
                         .into(),
@@ -756,8 +818,8 @@ impl Editor {
                 });
             }
             AiLanding::Stale => {
-                self.ai_empty_result = None;
-                self.ai_status = Some(AiStatus::Error {
+                self.ai.empty_result = None;
+                self.ai.status = Some(AiStatus::Error {
                     title: "The draft changed before the read landed".into(),
                     detail: "The old quotes were not attached to different text.".into(),
                     recovery: AiRecovery::ReadAgain,
@@ -767,8 +829,8 @@ impl Editor {
                 // Verdict honesty: the revision did NOT change (or the
                 // quotes only match context) — the failed grounding is the
                 // read's, never the draft's. Short and factual; no advice.
-                self.ai_empty_result = None;
-                self.ai_status = Some(AiStatus::Error {
+                self.ai.empty_result = None;
+                self.ai.status = Some(AiStatus::Error {
                     title: "The read did not land".into(),
                     detail: "The reply quoted text that is not in the passage it read.".into(),
                     recovery: AiRecovery::Retry,
@@ -777,9 +839,9 @@ impl Editor {
             AiLanding::Empty => {
                 // Structurally valid, normally completed, no rejected or
                 // stale items, and no NEW cards. The control carries receipt.
-                self.ai_status = None;
-                self.ai_empty_result = Some(AiEmptyResult {
-                    kind: self.last_pass.clone(),
+                self.ai.status = None;
+                self.ai.empty_result = Some(AiEmptyResult {
+                    kind: self.ai.last_pass.clone(),
                     unacknowledged: true,
                 });
             }
@@ -819,7 +881,7 @@ impl Editor {
             // F7: the reveal clock holds in the reading room — a pass
             // completing mid-read parks; exit flushes it after the
             // suppressed surfaces restore.
-            self.deferred_pass = Some(DeferredPass {
+            self.ai.deferred = Some(DeferredPass {
                 diagnoses,
                 rejected,
                 scope,
@@ -830,7 +892,7 @@ impl Editor {
             // worker nor an error, so clear Running before the button derives
             // its face; this also removes Cancel from a result that is already
             // safely parked for reveal.
-            self.ai_status = None;
+            self.ai.status = None;
             self.watch_for_lull(cx);
         } else {
             self.integrate_pass(diagnoses, rejected, scope, base_revision, generation, cx);
@@ -841,10 +903,10 @@ impl Editor {
     /// lull watcher and by the explicit attention shifts (scroll, the door) —
     /// any of them may fire first; the `take()` makes the flush idempotent.
     pub(super) fn flush_deferred_pass(&mut self, cx: &mut Context<Self>) {
-        let Some(d) = self.deferred_pass.take() else {
+        let Some(d) = self.ai.deferred.take() else {
             return;
         };
-        if d.generation != self.ai_generation {
+        if d.generation != self.ai.generation {
             return; // cancelled or superseded while parked
         }
         self.integrate_pass(d.diagnoses, d.rejected, d.scope, d.base_revision, d.generation, cx);
@@ -861,7 +923,7 @@ impl Editor {
                     .timer(Duration::from_millis(250))
                     .await;
                 let done = this.update(cx, |editor: &mut Editor, cx| {
-                    if editor.deferred_pass.is_none() {
+                    if editor.ai.deferred.is_none() {
                         return true;
                     }
                     // F7: the room holds results parked like a live burst
@@ -889,7 +951,7 @@ impl Editor {
     /// setup some other way — running the core feature is the right guess).
     pub(super) fn run_pending_pass(&mut self, cx: &mut Context<Self>) {
         let kind = self
-            .pending_pass
+            .ai.pending
             .take()
             .unwrap_or_else(|| PassKind::Diagnostic(self.effective_mode()));
         self.run_pass(kind, cx);
@@ -1216,7 +1278,7 @@ pub(super) fn copy_gate_active<'a>(open_notes: impl Iterator<Item = (NoteKind, &
 
 impl Editor {
     pub(super) fn ai_recovery_visible(&self) -> bool {
-        matches!(self.ai_status, Some(AiStatus::NeedsSetup { .. } | AiStatus::Error { .. }))
+        matches!(self.ai.status, Some(AiStatus::NeedsSetup { .. } | AiStatus::Error { .. }))
     }
 
     /// The conservative 0.2 setup/recovery exception. Running, successful,
@@ -1227,7 +1289,7 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !matches!(self.ai_status, Some(AiStatus::NeedsSetup { .. } | AiStatus::Error { .. })) {
+        if !matches!(self.ai.status, Some(AiStatus::NeedsSetup { .. } | AiStatus::Error { .. })) {
             return None;
         }
         let fits = self.margin_fits(window);
@@ -1295,7 +1357,7 @@ impl Editor {
                 .text_size(px(11.))
                 .child(label)
         };
-        Some(match self.ai_status.as_ref() {
+        Some(match self.ai.status.as_ref() {
             Some(AiStatus::NeedsSetup { local_model }) => {
                 let base = card(CARD_BG);
                 match local_model.clone() {
@@ -1381,7 +1443,7 @@ impl Editor {
                                 MouseButton::Left,
                                 cx.listener(|editor, _: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
-                                    editor.pending_pass = Some(editor.last_pass.clone());
+                                    editor.ai.pending = Some(editor.ai.last_pass.clone());
                                     editor.open_ai_settings(&OpenAiSettings, window, cx);
                                 }),
                             ),
@@ -1390,8 +1452,8 @@ impl Editor {
                                 MouseButton::Left,
                                 cx.listener(|editor, _: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    editor.ai_status = None;
-                                    let kind = editor.last_pass.clone();
+                                    editor.ai.status = None;
+                                    let kind = editor.ai.last_pass.clone();
                                     editor.run_pass(kind, cx);
                                 }),
                             ),
@@ -1400,8 +1462,8 @@ impl Editor {
                                 MouseButton::Left,
                                 cx.listener(|editor, _: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    editor.ai_status = None;
-                                    let kind = editor.last_pass.clone();
+                                    editor.ai.status = None;
+                                    let kind = editor.ai.last_pass.clone();
                                     editor.run_pass(kind, cx);
                                 }),
                             ),
@@ -1425,7 +1487,7 @@ impl Editor {
                                     cx.listener(
                                         |editor, _: &MouseDownEvent, window, cx| {
                                             cx.stop_propagation();
-                                            editor.ai_status = None;
+                                            editor.ai.status = None;
                                             editor.scraps_travel(&ScrapsTravel, window, cx);
                                         },
                                     ),

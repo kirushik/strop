@@ -2,6 +2,54 @@
 
 use super::*;
 
+/// The tools that rise beside a settled selection.
+pub(super) struct Flanks {
+    /// The raised flank's own keyboard focus (A1, the ctrl-. deliberate path):
+    /// focus lands here so arrows navigate cells and Enter fires. Passive raise
+    /// never touches it — it claims no focus and reroutes no keystroke.
+    pub(super) focus_handle: FocusHandle,
+    /// Is focus currently INSIDE the flank (ctrl-. entered)? Drives the cell
+    /// focus ring and the on-key navigation; Escape (`exit_flank`) clears it.
+    pub(super) focused: bool,
+    /// The focused cell index within the flank grid's flat cell order
+    /// (`flank_cells`) while `flanks.focused`.
+    pub(super) focus_cell: usize,
+    /// LAW 1 (papercuts-2026-07 §1): flank visibility is a DERIVED predicate
+    /// (`flanks_visible`), never a mouse-up-only flag. These three facts feed it:
+    ///
+    /// `flanks.risen` — the settle latch: true once a non-empty selection has sat
+    /// still for one `FLANK_SETTLE_MS` beat (`arm_flank_settle`). Sticky: it
+    /// gates only the FIRST rise, so once up the flanks track growth without
+    /// re-gating; it drops only when the selection collapses to empty.
+    pub(super) risen: bool,
+    /// The LATCH: set by focus-/text-moving verbs (annotate, aside, exile) and by
+    /// Escape/collapse; cleared ONLY when the selection genuinely CHANGES (an
+    /// unchanged restored selection keeps it — no post-commit re-offer). Style
+    /// toggles never set it, so the flanks stay up over a styled selection.
+    pub(super) latched: bool,
+    /// The pending settle beat: `Some(t)` while a fresh non-empty selection is
+    /// waiting out its 250 ms. Only the timer whose captured `t` still matches
+    /// flips `flanks.risen`, so a later extension's beat supersedes a stale one.
+    pub(super) settle: Option<Instant>,
+    /// The selection range last seen by the flank logic — the change detector for
+    /// the latch (a restore to the identical range is not a change).
+    pub(super) sel: Range<usize>,
+}
+
+impl Flanks {
+    pub(super) fn new(cx: &mut Context<Editor>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            focused: false,
+            focus_cell: 0,
+            risen: false,
+            latched: false,
+            settle: None,
+            sel: 0..0,
+        }
+    }
+}
+
 /// LAW 1 (papercuts-2026-07 §1): the flanks rise one settle beat — 250 ms since
 /// the last selection extension — after a non-empty selection settles. One
 /// constant for mouse and keyboard alike (no dialect the hand must learn); it
@@ -273,7 +321,7 @@ impl Editor {
         self.commit_field_on_blur(&input, window, cx, |e| {
             e.link_input.as_ref().map(|(_, f)| f.clone())
         });
-        if self.flank_focused {
+        if self.flanks.focused {
             self.exit_flank(window, cx);
         }
         let handle = input.read(cx).focus_handle.clone();
@@ -313,7 +361,7 @@ impl Editor {
     /// unchanged restored selection keeps it (no post-commit re-offer, P2). Also
     /// drops a half-typed link argument.
     pub(super) fn dismiss_flanks(&mut self, cx: &mut Context<Self>) {
-        self.flank_latched = true;
+        self.flanks.latched = true;
         self.link_input = None;
         cx.notify();
     }
@@ -328,8 +376,8 @@ impl Editor {
         flanks_visible_pred(
             self.selected_range.is_empty(),
             self.is_selecting,
-            self.flank_risen,
-            self.flank_latched,
+            self.flanks.risen,
+            self.flanks.latched,
             self.transient_field_open(),
         )
     }
@@ -345,8 +393,8 @@ impl Editor {
             || self.goal_input.is_some()
             || self.rename_input.is_some()
             || self.alt_input.is_some()
-            || self.replace_input.is_some()
-            || self.palette_input.is_some()
+            || self.omni.replace_input.is_some()
+            || self.omni.input.is_some()
     }
 
     /// Arm the settle beat (LAW 1): after `FLANK_SETTLE_MS` of no further
@@ -355,18 +403,18 @@ impl Editor {
     /// extension re-armed the beat.
     pub(super) fn arm_flank_settle(&mut self, cx: &mut Context<Self>) {
         let at = Instant::now();
-        self.flank_settle = Some(at);
+        self.flanks.settle = Some(at);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(FLANK_SETTLE_MS))
                 .await;
             this.update(cx, |editor: &mut Editor, cx| {
-                if editor.flank_settle == Some(at)
+                if editor.flanks.settle == Some(at)
                     && !editor.selected_range.is_empty()
                     && !editor.is_selecting
                 {
-                    editor.flank_risen = true;
-                    editor.flank_settle = None;
+                    editor.flanks.risen = true;
+                    editor.flanks.settle = None;
                     cx.notify();
                 }
             })
@@ -384,14 +432,14 @@ impl Editor {
         if self.selected_range.is_empty() {
             return;
         }
-        self.flank_latched = false;
-        self.flank_risen = true;
-        self.flank_settle = None;
-        self.flank_sel = self.selected_range.clone();
+        self.flanks.latched = false;
+        self.flanks.risen = true;
+        self.flanks.settle = None;
+        self.flanks.sel = self.selected_range.clone();
         // Only ENTER the flank when the grid form actually paints in a real
         // gutter (finding 2). The horizontal fallback is formatting-only display
         // with no cell navigation, and the link field owns the flank when open —
-        // focusing `flank_focus_handle` in either case would strand the keyboard
+        // focusing `flanks.focus_handle` in either case would strand the keyboard
         // on an unpainted target. Where there's no grid, raise the flank as pure
         // display and keep prose focus.
         let grid = self.link_input.is_none()
@@ -409,9 +457,9 @@ impl Editor {
     /// The saved caret is the selection's own live range, restored by
     /// `exit_flank`. Passive raise never calls this — it claims no focus.
     pub(super) fn enter_flank(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flank_focus_cell = 0;
-        self.flank_focused = true;
-        window.focus(&self.flank_focus_handle, cx);
+        self.flanks.focus_cell = 0;
+        self.flanks.focused = true;
+        window.focus(&self.flanks.focus_handle, cx);
         cx.notify();
     }
 
@@ -419,7 +467,7 @@ impl Editor {
     /// flank). The selection was never disturbed, so the caret lands where it
     /// left off.
     pub(super) fn exit_flank(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flank_focused = false;
+        self.flanks.focused = false;
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -749,7 +797,7 @@ impl Editor {
         let seam = || div().h(px(1.)).w_full().my(px(3.)).bg(rgb(RULE_COLOR));
         // The keyboard-focused cell (ctrl-. deliberate path): a ring marks it so
         // a surface summoned for the keyboard is operable BY it (A1 / WAI-ARIA).
-        let focused = self.flank_focused.then_some(self.flank_focus_cell);
+        let focused = self.flanks.focused.then_some(self.flanks.focus_cell);
         // Fixed cells so the two columns align regardless of glyph width; `ix`
         // gives the cell its place in the flat navigation order (`flank_cells`).
         let cell = move |ix: usize, el: gpui::AnyElement| {
@@ -841,7 +889,7 @@ impl Editor {
     }
 
     /// The flat cell order of the format grid (A1 keyboard navigation): the ctrl-.
-    /// entry moves `flank_focus_cell` through these and Enter fires one. Kept in
+    /// entry moves `flanks.focus_cell` through these and Enter fires one. Kept in
     /// lockstep with `format_grid`'s indices.
     const FLANK_CELL_COUNT: usize = 11;
 
@@ -874,16 +922,16 @@ impl Editor {
                 true
             }
             "enter" => {
-                self.fire_flank_cell(self.flank_focus_cell, window, cx);
+                self.fire_flank_cell(self.flanks.focus_cell, window, cx);
                 true
             }
             "right" | "down" | "tab" => {
-                self.flank_focus_cell = (self.flank_focus_cell + 1) % n;
+                self.flanks.focus_cell = (self.flanks.focus_cell + 1) % n;
                 cx.notify();
                 true
             }
             "left" | "up" => {
-                self.flank_focus_cell = (self.flank_focus_cell + n - 1) % n;
+                self.flanks.focus_cell = (self.flanks.focus_cell + n - 1) % n;
                 cx.notify();
                 true
             }
@@ -1044,9 +1092,9 @@ impl Editor {
             // The ctrl-. deliberate path focuses this handle; on_key_down then
             // roams the cells and fires (A1). Passive raise never focuses it, so
             // arrow keys keep meaning caret motion in the prose.
-            .track_focus(&self.flank_focus_handle)
+            .track_focus(&self.flanks.focus_handle)
             .on_key_down(cx.listener(|editor, ev: &KeyDownEvent, window, cx| {
-                if editor.flank_focused && editor.flank_key(&ev.keystroke.key, window, cx) {
+                if editor.flanks.focused && editor.flank_key(&ev.keystroke.key, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -1153,7 +1201,7 @@ impl Editor {
             return None;
         }
         // Never cover the lane-top furniture the writer needs (the door rail /
-        // ai_status band): clamp below it when present (finding 60), else just
+        // ai.status band): clamp below it when present (finding 60), else just
         // below the titlebar — the same floor the cards clear.
         let floor = self.margin_card_floor();
         const MENU_H_EST: f32 = 132.; // four carrier rows

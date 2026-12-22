@@ -393,10 +393,10 @@ impl Editor {
         // One situational popup at a time (§0.6 layer discipline): the
         // editor menu and the omnibar dropdown never stand together.
         if self.editor_menu_open {
-            self.palette_input = None;
-            self.replace_input = None;
-            self.replace_result = None;
-            self.omni_return = None;
+            self.omni.input = None;
+            self.omni.replace_input = None;
+            self.omni.replace_result = None;
+            self.omni.came_from = None;
         } else {
             self.acknowledge_empty_result();
         }
@@ -729,7 +729,7 @@ impl Editor {
                 .when_some(cr_mode_label, |bar, label| {
                     bar.child(div().ml(px(6.)).text_color(rgb(MUTED_COLOR)).child(label))
                 })
-                .when_some(self.save_error.clone(), |bar, message| {
+                .when_some(self.saving.error.clone(), |bar, message| {
                     bar.child(
                         div()
                             .id("save-error")
@@ -741,7 +741,7 @@ impl Editor {
                             .child("Not saved · retrying"),
                     )
                 })
-                .when_some(self.file_news.as_ref(), |bar, news| {
+                .when_some(self.saving.file_news.as_ref(), |bar, news| {
                     let (label, more) = match news {
                         FileNews::Merged { both: true } => (
                             "Merged with changes from elsewhere",
@@ -770,7 +770,7 @@ impl Editor {
                                 MouseButton::Left,
                                 cx.listener(|editor, _: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();
-                                    let news = editor.file_news.take();
+                                    let news = editor.saving.file_news.take();
                                     if matches!(news, Some(FileNews::Merged { both: true })) {
                                         editor.show_other_version(window, cx);
                                     }
@@ -873,8 +873,8 @@ impl Editor {
                 // Lit exactly while the palette (the ">" mode) is up — the
                 // control wears the mode it toggles (P12); find mode is the
                 // field's own state, not this button's.
-                let palette_up = self.palette_input.is_some()
-                    && matches!(omni_mode(&self.palette_query).0, OmniMode::Command);
+                let palette_up = self.omni.input.is_some()
+                    && matches!(omni_mode(&self.omni.query).0, OmniMode::Command);
                 div()
                     .id("palette-toggle")
                     .occlude()
@@ -912,7 +912,7 @@ impl Editor {
                         if palette_up { TEXT_COLOR } else { MUTED_COLOR },
                     ))
             })
-            .child(match &self.palette_input {
+            .child(match &self.omni.input {
                 Some(input) => {
                     // The find-mode match counter rides right of the query —
                     // where the eye reads it (S7); the ranges are already
@@ -920,14 +920,14 @@ impl Editor {
                     // its SPLIT — "7 in the piece · 2 in scraps" — both
                     // counts data, the scraps half muted (scopes-search 2);
                     // at the cap it degrades to "500+", never an exact lie.
-                    let counter: Option<String> = match omni_mode(&self.palette_query) {
+                    let counter: Option<String> = match omni_mode(&self.omni.query) {
                         (OmniMode::Find, rest) if !rest.trim().is_empty() => {
                             let matches = self.omni_match_ranges();
                             let n = matches.len();
                             if n == 0 {
                                 Some("0".to_owned())
                             } else {
-                                let k = self.palette_selected.min(n - 1) + 1;
+                                let k = self.omni.selected.min(n - 1) + 1;
                                 let (piece, scraps, capped) = self.find_split(&matches);
                                 if capped {
                                     Some(format!("{k}/500+"))
@@ -1114,7 +1114,7 @@ impl Editor {
                     };
                     // Hover expands what the control already shows; failure
                     // meaning remains on the persistent recovery card.
-                    let tip_label: SharedString = match (face, self.ai_status.as_ref()) {
+                    let tip_label: SharedString = match (face, self.ai.status.as_ref()) {
                         (EditorFace::Cooking, Some(AiStatus::Running { label })) => {
                             format!("Running: {label}").into()
                         }
@@ -1673,9 +1673,9 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let disabled = inert || gate.is_some();
-        let held = self.last_pass == kind
-            && (matches!(self.ai_status, Some(AiStatus::Running { .. }))
-                || self.deferred_pass.is_some());
+        let held = self.ai.last_pass == kind
+            && (matches!(self.ai.status, Some(AiStatus::Running { .. }))
+                || self.ai.deferred.is_some());
         let chord = match &kind {
             PassKind::Believing => Some("ctrl-shift-b"),
             PassKind::Diagnostic(mode) if *mode == self.effective_mode() => Some("ctrl-shift-d"),
@@ -1796,7 +1796,7 @@ impl Editor {
         // disable them — clicking routes through run_pass's pending-pass path,
         // so the request that triggers setup is the one that gets answered.
         let inert = self.history_preview.is_some()
-            || matches!(self.ai_status, Some(AiStatus::Running { .. }));
+            || matches!(self.ai.status, Some(AiStatus::Running { .. }));
         // The copy gate is DATA: while a developmental query is open, the copy
         // row wears its reason as a `when` line and stands down (the altitude
         // order). Releases with no pass re-run when the last one closes.
@@ -1822,7 +1822,7 @@ impl Editor {
         // believing read's qualifier beside its ctrl-shift-b chip). A window
         // too narrow for that cedes width, never the button's edge.
         let menu_w = 430f32.min(vw - menu_right - 8.);
-        let active_read = match &self.ai_status {
+        let active_read = match &self.ai.status {
             Some(AiStatus::Running { .. }) => Some(
                 div()
                     .px(px(12.))

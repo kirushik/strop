@@ -2,6 +2,40 @@
 
 use super::*;
 
+/// Two versions side by side: what Compare holds besides the preview.
+pub(super) struct CompareRoom {
+    /// Compare's immutable A state. B remains `history_preview`, preserving
+    /// the established incremental scrub path and its frozen bake.
+    pub(super) preview: Option<PreviewDoc>,
+    pub(super) show_b: bool,
+    pub(super) active_b: bool,
+    pub(super) scroll_a: ScrollHandle,
+    pub(super) scroll_b: ScrollHandle,
+    /// (A's pin ms, B's scrub ms, baked marks) — a cache slot the draw
+    /// pass shares, not an API type worth an alias.
+    #[allow(clippy::type_complexity)]
+    pub(super) alignment: std::rc::Rc<std::cell::RefCell<Option<(
+        i64, i64, Vec<strop_core::diff::ParagraphMark>)>>>,
+    pub(super) hover_mark: Option<usize>,
+    /// Quotable-past selection in the reading room: side B?, byte range.
+    pub(super) selection: Option<(bool, Range<usize>)>,
+}
+
+impl CompareRoom {
+    pub(super) fn new() -> Self {
+        Self {
+            preview: None,
+            show_b: false,
+            active_b: false,
+            scroll_a: ScrollHandle::new(),
+            scroll_b: ScrollHandle::new(),
+            alignment: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            hover_mark: None,
+            selection: None,
+        }
+    }
+}
+
 /// History side panel (DESIGN §2-history): push, not overlay. The panel
 /// shrinks before the document does — prose keeps DOC_MIN_WIDTH.
 pub(super) const HISTORY_PANEL_WIDTH: f32 = 320.;
@@ -522,13 +556,13 @@ impl Editor {
             self.strip.parked = false;
             self.strip.scrubbing = false;
             self.strip.pin_ms = None;
-            self.compare_preview = None;
-            self.compare_selection = None;
+            self.compare.preview = None;
+            self.compare.selection = None;
             self.strip.pos_ms = now;
             self.strip.scratch = None;
             self.strip.view_offset = f32::MAX; // back to the tail with the new data
             self.history_preview = None;
-            self.strip_reveal_byte = None;
+            self.strip_ui.reveal_byte = None;
             self.strip_bake(now);
             cx.notify();
         }
@@ -548,10 +582,10 @@ impl Editor {
     }
 
     pub(super) fn compare_page_by(&mut self, direction: f32, cx: &mut Context<Self>) {
-        let handle = if self.compare_active_b {
-            &self.compare_scroll_b
+        let handle = if self.compare.active_b {
+            &self.compare.scroll_b
         } else {
-            &self.compare_scroll_a
+            &self.compare.scroll_a
         };
         let page = (handle.bounds().size.height - px(30.)).max(px(30.));
         let max = handle.max_offset().y;
@@ -1338,7 +1372,7 @@ impl Editor {
                 .bg(rgb(if card.unverified { STALE_BG } else if machine {
                     DIAGNOSIS_CARD_BG
                 } else { NOTE_CARD_BG }))
-                .border_1().border_color(rgb(if self.strip_hover_thread == Some(id)
+                .border_1().border_color(rgb(if self.strip_ui.hover_thread == Some(id)
                     || self.past_card_focus.is_some_and(|(focus, _)| focus == id)
                 { 0x7C8791 } else { RULE_COLOR }))
                 .cursor(CursorStyle::PointingHand)
@@ -1385,7 +1419,7 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let a = self.compare_preview.as_ref()?;
+        let a = self.compare.preview.as_ref()?;
         let b = self.history_preview.as_ref()?;
         let pin = self.strip.pin_ms?;
         let now = self.strip.bake.as_ref()?.now_ms;
@@ -1399,7 +1433,7 @@ impl Editor {
                 .child(format!("{letter} · {}", strip::format_readout(ms, words, now)))
         };
         let marks = {
-            let cached = self.compare_alignment.borrow();
+            let cached = self.compare.alignment.borrow();
             if cached.as_ref().is_some_and(|(a_ms, b_ms, _)| {
                 *a_ms == pin && *b_ms == self.strip.pos_ms
             }) {
@@ -1407,7 +1441,7 @@ impl Editor {
             } else {
                 drop(cached);
                 let marks = strop_core::diff::paragraph_marks(&a.text, &b.text);
-                *self.compare_alignment.borrow_mut() =
+                *self.compare.alignment.borrow_mut() =
                     Some((pin, self.strip.pos_ms, marks.clone()));
                 marks
             }
@@ -1446,11 +1480,11 @@ impl Editor {
             } else {
                 (pin, self.strip.pin_words)
             };
-            let active = self.compare_active_b == is_b;
+            let active = self.compare.active_b == is_b;
             let side_marks = marks.clone();
             let margin_cards = if is_b { cards_b.clone() } else { cards_a.clone() };
-            let scroll_a = self.compare_scroll_a.clone();
-            let scroll_b = self.compare_scroll_b.clone();
+            let scroll_a = self.compare.scroll_a.clone();
+            let scroll_b = self.compare.scroll_b.clone();
             div().id(if is_b { "compare-column-b" } else { "compare-column-a" })
                 .flex_1().h_full().min_w(px(DOC_MIN_WIDTH)).max_w(px(COL_MAX_WIDTH))
                 .px(px(16.)).py(px(24.)).flex().flex_col()
@@ -1461,12 +1495,12 @@ impl Editor {
                 // slices that side, never the live document or the other side.
                 .on_mouse_down(MouseButton::Left,
                     cx.listener(move |editor, _: &MouseDownEvent, _, cx| {
-                        editor.compare_selection = Some((is_b, 0..text_len));
-                        editor.compare_active_b = is_b;
+                        editor.compare.selection = Some((is_b, 0..text_len));
+                        editor.compare.active_b = is_b;
                         cx.notify();
                     }))
                 .on_scroll_wheel(cx.listener(move |editor, _: &ScrollWheelEvent, _, cx| {
-                    editor.compare_active_b = is_b;
+                    editor.compare.active_b = is_b;
                     cx.notify();
                 }))
                 .children(strop_core::lines::split(&text).enumerate().map(|(par_ix, line)| {
@@ -1497,7 +1531,7 @@ impl Editor {
                             let absent = if is_b { mark.new_par.is_none() } else {
                                 mark.old_par.is_none()
                             };
-                            let hovered = self.compare_hover_mark == Some(mark_ix);
+                            let hovered = self.compare.hover_mark == Some(mark_ix);
                             let target_a = mark.old_par.unwrap_or(mark.old_boundary);
                             let target_b = mark.new_par.unwrap_or(mark.new_boundary);
                             div().id((if is_b { "compare-mark-b" } else {
@@ -1510,7 +1544,7 @@ impl Editor {
                                 .bg(rgb(if hovered { 0xA87824 } else { 0xB89554 }))
                                 .cursor(CursorStyle::PointingHand)
                                 .on_hover(cx.listener(move |editor, hover: &bool, _, cx| {
-                                    editor.compare_hover_mark = hover.then_some(mark_ix);
+                                    editor.compare.hover_mark = hover.then_some(mark_ix);
                                     cx.notify();
                                 }))
                                 .on_mouse_down(MouseButton::Left,
@@ -1561,25 +1595,25 @@ impl Editor {
                 .child(div().id("compare-a").cursor(CursorStyle::PointingHand).child("A")
                     .on_mouse_down(MouseButton::Left,
                         cx.listener(|editor, _: &MouseDownEvent, _, cx| {
-                            editor.compare_show_b = false;
-                            editor.compare_active_b = false; cx.notify();
+                            editor.compare.show_b = false;
+                            editor.compare.active_b = false; cx.notify();
                         })))
                 .child(div().id("compare-b").cursor(CursorStyle::PointingHand).child("B")
                     .on_mouse_down(MouseButton::Left,
                         cx.listener(|editor, _: &MouseDownEvent, _, cx| {
-                            editor.compare_show_b = true;
-                            editor.compare_active_b = true; cx.notify();
+                            editor.compare.show_b = true;
+                            editor.compare.active_b = true; cx.notify();
                         }))));
         Some(div().id("compare-room").absolute().top(px(BAR_HEIGHT)).bottom(px(strip::STRIP_H))
             .left_0().right_0().occlude().bg(rgb(0xF7F5EF)).overflow_hidden()
             .flex().justify_center().gap(px(24.))
             .when(wide, |d| d.child(column("A", false, a.text.clone(),
-                    self.compare_scroll_a.clone()))
-                .child(column("B", true, b.text.clone(), self.compare_scroll_b.clone())))
-            .when(!wide && !self.compare_show_b,
-                |d| d.child(column("A", false, a.text.clone(), self.compare_scroll_a.clone())))
-            .when(!wide && self.compare_show_b,
-                |d| d.child(column("B", true, b.text.clone(), self.compare_scroll_b.clone())))
+                    self.compare.scroll_a.clone()))
+                .child(column("B", true, b.text.clone(), self.compare.scroll_b.clone())))
+            .when(!wide && !self.compare.show_b,
+                |d| d.child(column("A", false, a.text.clone(), self.compare.scroll_a.clone())))
+            .when(!wide && self.compare.show_b,
+                |d| d.child(column("B", true, b.text.clone(), self.compare.scroll_b.clone())))
             .child(controls).into_any_element())
     }
 }

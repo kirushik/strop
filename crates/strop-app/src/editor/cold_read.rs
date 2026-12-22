@@ -603,18 +603,18 @@ impl Editor {
             self.close_strip(cx);
         }
         // The entry surfaces close (spec §4.6); suppression handles the rest.
-        if self.palette_input.is_some() {
+        if self.omni.input.is_some() {
             self.close_palette(window, cx);
         }
         self.editor_menu_open = false;
-        self.flank_risen = false; // the reading room suppresses the flanks; reset on exit
+        self.flanks.risen = false; // the reading room suppresses the flanks; reset on exit
         // L3: entry quietly checkpoints — fingerprint-guarded, reflex tier.
         // (On a legacy file mid-backfill the store defers silently —
         // accepted and named, regions 13.) An unborn import skips it too:
         // reading is not a mutation, the seal would snapshot an unseeded
         // (empty) store, and lazy birth forbids creating a record before
         // the first edit — the .md itself still holds this exact state.
-        if self.pending_birth.is_none()
+        if self.saving.pending_birth.is_none()
             && let Some(store) = &self.store
         {
             store.add_checkpoint_if_changed("Cold read", false);

@@ -126,8 +126,8 @@ fn replacing_leaves_the_present_alone(cx: &mut gpui::TestAppContext) {
     let editor = editor(cx, "cat cat");
     cx.update_entity(&editor, |editor, cx| {
         park(editor, "past");
-        editor.palette_query = "cat".into();
-        editor.replace_input = Some(cx.new(|cx| TextField::single(cx, "dog".to_owned())));
+        editor.omni.query = "cat".into();
+        editor.omni.replace_input = Some(cx.new(|cx| TextField::single(cx, "dog".to_owned())));
         editor.replace_all(cx);
         assert_eq!(editor.doc.text(), "cat cat");
         editor.replace_current("dog".into(), cx);
@@ -192,11 +192,11 @@ fn replace_all_means_all_and_undoes_as_one(cx: &mut gpui::TestAppContext) {
     cx.update_entity(&editor, |editor, cx| {
         let bold = editor.doc.rope().byte_to_char(0)..3;
         editor.doc.toggle_format(bold, InlineAttr::Strong);
-        editor.palette_query = "cat".into();
-        editor.replace_input = Some(cx.new(|cx| TextField::single(cx, "horse".to_owned())));
+        editor.omni.query = "cat".into();
+        editor.omni.replace_input = Some(cx.new(|cx| TextField::single(cx, "horse".to_owned())));
         editor.replace_all(cx);
         assert_eq!(editor.doc.text(), "horse and ".repeat(1200));
-        assert_eq!(editor.replace_result.as_deref(), Some("Replaced 1200 in the piece"));
+        assert_eq!(editor.omni.replace_result.as_deref(), Some("Replaced 1200 in the piece"));
         assert_eq!(editor.doc.spans().spans()[0].range, 0..5, "a bold word stays bold");
         editor.doc.undo();
         assert_eq!(editor.doc.text(), text);
@@ -377,9 +377,9 @@ fn text_at(path: &std::path::Path) -> String {
 }
 
 fn wait_out_the_save(editor: &mut Editor) {
-    if let Some(pending) = editor.latest_save.as_ref() {
+    if let Some(pending) = editor.saving.latest.as_ref() {
         let generation = pending.generation;
-        let completion = editor.save_worker.as_ref().unwrap().wait_for(generation);
+        let completion = editor.saving.worker.as_ref().unwrap().wait_for(generation);
         editor.apply_save_completion(completion);
     }
 }
@@ -391,11 +391,11 @@ fn an_idle_window_yields_to_the_changed_file(cx: &mut gpui::TestAppContext) {
     let before = std::fs::read(&path).unwrap();
     cx.update_entity(&editor, |editor, cx| {
         editor.store.as_ref().unwrap().add_checkpoint("Session start", false);
-        editor.quit_guard = QuitGuard::Saving;
+        editor.saving.quit_guard = QuitGuard::Saving;
         editor.settle_quit(cx);
         wait_out_the_save(editor);
         editor.finish_quit_if_ready(cx);
-        assert!(matches!(editor.quit_guard, QuitGuard::Bypass));
+        assert!(matches!(editor.saving.quit_guard, QuitGuard::Bypass));
         // main.rs flushes once more on the way out, and salvages on error.
         editor.flush_saves().unwrap();
     });
@@ -413,8 +413,8 @@ fn words_from_both_sides_end_up_in_one_document(cx: &mut gpui::TestAppContext) {
         editor.flush_saves().unwrap();
         assert_eq!(editor.doc.text(), "theirs base ours");
         assert_eq!(editor.selected_range.start, editor.doc.len_bytes(), "the caret stays put");
-        assert!(editor.save_error.is_none());
-        assert!(!editor.store_dirty);
+        assert!(editor.saving.error.is_none());
+        assert!(!editor.saving.dirty);
     });
     assert_eq!(text_at(&path), "theirs base ours");
     // Nothing was put beside it: there is one document, as before.
@@ -448,13 +448,13 @@ fn a_changed_file_does_not_stop_the_quit(cx: &mut gpui::TestAppContext) {
     let (path, editor) = conflicted(cx, "merge-quit");
     cx.update_entity(&editor, |editor, cx| {
         editor.doc.edit_bytes(4..4, " ours");
-        editor.quit_guard = QuitGuard::Saving;
+        editor.saving.quit_guard = QuitGuard::Saving;
         editor.settle_quit(cx);
         for _ in 0..3 {
             wait_out_the_save(editor);
             editor.finish_quit_if_ready(cx);
         }
-        assert!(matches!(editor.quit_guard, QuitGuard::Bypass));
+        assert!(matches!(editor.saving.quit_guard, QuitGuard::Bypass));
     });
     assert_eq!(text_at(&path), "theirs base ours");
 }
@@ -498,7 +498,7 @@ fn the_other_version_is_one_click_away(cx: &mut gpui::TestAppContext) {
         let end = editor.doc.len_bytes();
         editor.doc.edit_bytes(end..end, " and much more of ours");
         editor.flush_saves().unwrap();
-        assert!(matches!(editor.file_news, Some(FileNews::Merged { both: true })));
+        assert!(matches!(editor.saving.file_news, Some(FileNews::Merged { both: true })));
         editor.show_other_version(window, cx);
         assert!(editor.strip.is_parked());
         assert_eq!(editor.history_preview.as_ref().unwrap().text, "theirs base");
@@ -582,7 +582,7 @@ fn escape_leaves_the_failed_quit(cx: &mut gpui::TestAppContext) {
     window.update(|window, cx| {
         bind_keys(cx);
         editor.update_checked(cx, |editor, cx| {
-            editor.quit_guard = QuitGuard::Failed("disk full".into());
+            editor.saving.quit_guard = QuitGuard::Failed("disk full".into());
             window.focus(&editor.quit_focus, cx);
             cx.notify();
         });
@@ -590,6 +590,6 @@ fn escape_leaves_the_failed_quit(cx: &mut gpui::TestAppContext) {
     window.run_until_parked();
     window.simulate_keystrokes("escape");
     editor.update_checked(window, |editor, _| {
-        assert!(matches!(editor.quit_guard, QuitGuard::Idle));
+        assert!(matches!(editor.saving.quit_guard, QuitGuard::Idle));
     });
 }

@@ -165,7 +165,7 @@ fn parked_compare_caches_a_and_done_returns_to_the_same_park(
         editor.strip_begin_compare(cx);
         assert_eq!(editor.strip.pin_ms, Some(20));
         editor.history_preview = Some(plain_preview("B keeps scrubbing"));
-        assert_eq!(editor.compare_preview.as_ref().unwrap().text, "A stays put");
+        assert_eq!(editor.compare.preview.as_ref().unwrap().text, "A stays put");
         editor.strip_done_comparing(cx);
         assert!(editor.strip.parked);
         assert!(editor.strip.pin_ms.is_none());
@@ -413,15 +413,15 @@ fn completed_mid_burst_read_is_ready_not_running(
         editor.config.ai.base_url = "http://rig.invalid/v1".into();
         editor.config.ai.model = "model".into();
         editor.last_text_edit = Some(Instant::now());
-        editor.ai_status = Some(AiStatus::Running {
+        editor.ai.status = Some(AiStatus::Running {
             label: "line read · model".into(),
         });
 
         let base_revision = editor.doc.revision();
-        editor.deliver_pass_report(Vec::new(), 0, None, base_revision, editor.ai_generation, cx);
+        editor.deliver_pass_report(Vec::new(), 0, None, base_revision, editor.ai.generation, cx);
 
-        assert!(editor.deferred_pass.is_some());
-        assert!(!matches!(editor.ai_status, Some(AiStatus::Running { .. })));
+        assert!(editor.ai.deferred.is_some());
+        assert!(!matches!(editor.ai.status, Some(AiStatus::Running { .. })));
         assert_eq!(editor.editor_face(), EditorFace::Ready);
     });
 }
@@ -442,9 +442,9 @@ fn completed_read_parks_while_closed_and_open_lands_it(
             query: "Which light is particular?".into(),
             level: "line".into(),
         };
-        editor.deliver_pass(vec![diagnosis], editor.ai_generation, cx);
+        editor.deliver_pass(vec![diagnosis], editor.ai.generation, cx);
         assert!(editor.drafting);
-        assert!(editor.deferred_pass.is_some());
+        assert!(editor.ai.deferred.is_some());
         assert_eq!(editor.resting_diagnoses(), 0);
         assert_eq!(editor.editor_face(), EditorFace::Ready);
 
@@ -452,7 +452,7 @@ fn completed_read_parks_while_closed_and_open_lands_it(
         // opening transition consumes the parked pass.
         editor.toggle_door(cx);
         assert!(!editor.drafting);
-        assert!(editor.deferred_pass.is_none());
+        assert!(editor.ai.deferred.is_none());
         assert_eq!(editor.resting_diagnoses(), 1);
     });
 }
@@ -465,19 +465,19 @@ fn cancel_drops_running_and_parked_read_without_landing_a_card(
         Editor::new(cx, "A sentence.", SpanSet::default(), BlockMap::default())
     });
     cx.update_entity(&editor, |editor, cx| {
-        editor.ai_status = Some(AiStatus::Running { label: "line read".into() });
+        editor.ai.status = Some(AiStatus::Running { label: "line read".into() });
         editor.deliver_pass(vec![strop_core::diagnose::Diagnosis {
             quote: "sentence".into(),
             problem: "Problem".into(),
             query: "Question?".into(),
             level: "line".into(),
-        }], editor.ai_generation, cx);
-        let generation = editor.ai_generation;
-        assert!(editor.deferred_pass.is_some());
+        }], editor.ai.generation, cx);
+        let generation = editor.ai.generation;
+        assert!(editor.ai.deferred.is_some());
         editor.cancel_ai_run_inner(cx);
-        assert_eq!(editor.ai_generation, generation + 1);
-        assert!(editor.deferred_pass.is_none());
-        assert!(editor.ai_status.is_none());
+        assert_eq!(editor.ai.generation, generation + 1);
+        assert!(editor.ai.deferred.is_none());
+        assert!(editor.ai.status.is_none());
         assert_eq!(editor.resting_diagnoses(), 0);
     });
 }
@@ -495,12 +495,12 @@ fn closing_never_flushes_a_typing_parked_read(cx: &mut gpui::TestAppContext) {
             problem: "Problem".into(),
             query: "Question?".into(),
             level: "line".into(),
-        }], editor.ai_generation, cx);
-        assert!(editor.deferred_pass.is_some());
+        }], editor.ai.generation, cx);
+        assert!(editor.ai.deferred.is_some());
 
         editor.toggle_door(cx);
         assert!(editor.drafting);
-        assert!(editor.deferred_pass.is_some());
+        assert!(editor.ai.deferred.is_some());
         assert_eq!(editor.resting_diagnoses(), 0);
     });
 }
@@ -513,13 +513,13 @@ fn replacement_read_queues_behind_cancelled_blocking_worker(
         Editor::new(cx, "text", SpanSet::default(), BlockMap::default())
     });
     cx.update_entity(&editor, |editor, cx| {
-        editor.ai_worker_active = true;
-        editor.ai_status = None;
+        editor.ai.worker_active = true;
+        editor.ai.status = None;
 
         editor.run_pass(PassKind::Doubting, cx);
 
-        assert_eq!(editor.queued_ai_pass, Some(PassKind::Doubting));
-        assert!(matches!(editor.ai_status, Some(AiStatus::Running { .. })));
+        assert_eq!(editor.ai.queued, Some(PassKind::Doubting));
+        assert!(matches!(editor.ai.status, Some(AiStatus::Running { .. })));
     });
 }
 
@@ -2228,14 +2228,14 @@ fn clean_close_bypasses_instantly_and_writes_nothing(cx: &mut gpui::TestAppConte
     let loaded = loaded.unwrap();
     let editor = editor_with_store(cx, &loaded.text, store, false);
     cx.update_entity(&editor, |editor, cx| {
-        editor.quit_guard = QuitGuard::Saving; // as request_quit sets before deferring
+        editor.saving.quit_guard = QuitGuard::Saving; // as request_quit sets before deferring
         editor.settle_quit(cx);
         assert!(
-            matches!(editor.quit_guard, QuitGuard::Bypass),
+            matches!(editor.saving.quit_guard, QuitGuard::Bypass),
             "a clean close bypasses immediately — no save, no wait"
         );
-        assert!(!editor.quit_veil, "no frame of veil for a fast goodbye");
-        assert!(editor.latest_save.is_none(), "a clean close queues nothing");
+        assert!(!editor.saving.quit_veil, "no frame of veil for a fast goodbye");
+        assert!(editor.saving.latest.is_none(), "a clean close queues nothing");
     });
     assert_eq!(std::fs::read(&path).unwrap(), before, "a clean close rewrote the file");
     let _ = std::fs::remove_file(&path);
@@ -2249,11 +2249,11 @@ fn dirty_close_flushes_before_the_window_closes(cx: &mut gpui::TestAppContext) {
     let editor = editor_with_store(cx, "", store, false);
     cx.update_entity(&editor, |editor, cx| {
         editor.doc.edit_bytes(0..0, "dirty bytes");
-        editor.quit_guard = QuitGuard::Saving;
+        editor.saving.quit_guard = QuitGuard::Saving;
         editor.settle_quit(cx);
         // LAW 2 (papercuts): dirty bytes in flight — no bypass yet.
-        assert!(matches!(editor.quit_guard, QuitGuard::Saving));
-        assert!(editor.latest_save.is_some(), "the final save is in flight");
+        assert!(matches!(editor.saving.quit_guard, QuitGuard::Saving));
+        assert!(editor.saving.latest.is_some(), "the final save is in flight");
     });
     // Drain the way the doorbell/heartbeat would, until the worker lands.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2261,7 +2261,7 @@ fn dirty_close_flushes_before_the_window_closes(cx: &mut gpui::TestAppContext) {
         let closed = cx.update_entity(&editor, |editor, cx| {
             editor.drain_save_completions();
             editor.finish_quit_if_ready(cx);
-            matches!(editor.quit_guard, QuitGuard::Bypass)
+            matches!(editor.saving.quit_guard, QuitGuard::Bypass)
         });
         if closed {
             break;
@@ -2284,20 +2284,20 @@ fn quit_never_bypasses_a_pending_dirty_save(cx: &mut gpui::TestAppContext) {
         editor.doc.edit_bytes(0..0, "unflushed");
         editor.sync_mutations();
         let _ = editor.save_now();
-        editor.quit_guard = QuitGuard::Saving;
+        editor.saving.quit_guard = QuitGuard::Saving;
         // The completion has not been drained: the guard must hold.
         editor.finish_quit_if_ready(cx);
         assert!(
-            matches!(editor.quit_guard, QuitGuard::Saving),
+            matches!(editor.saving.quit_guard, QuitGuard::Saving),
             "a generation in flight can never be bypassed"
         );
         // Dirty bytes with a FAILED save must surface, never exit.
-        let _ = editor.latest_save.take();
-        editor.store_dirty = true;
-        editor.save_error = Some("simulated: disk full".into());
+        let _ = editor.saving.latest.take();
+        editor.saving.dirty = true;
+        editor.saving.error = Some("simulated: disk full".into());
         editor.finish_quit_if_ready(cx);
         assert!(
-            matches!(editor.quit_guard, QuitGuard::Failed(_)),
+            matches!(editor.saving.quit_guard, QuitGuard::Failed(_)),
             "dirty + failed must reach the recovery dialog"
         );
         // And the clean-close shortcut may not call this clean either.
@@ -2312,17 +2312,17 @@ fn the_veil_shows_only_while_a_close_is_still_saving(cx: &mut gpui::TestAppConte
         Editor::new(cx, "text", SpanSet::default(), BlockMap::default())
     });
     cx.update_entity(&editor, |editor, _| {
-        assert!(!editor.quit_veil, "the veil starts down");
-        editor.quit_guard = QuitGuard::Saving;
+        assert!(!editor.saving.quit_veil, "the veil starts down");
+        editor.saving.quit_guard = QuitGuard::Saving;
         assert!(
             editor.reveal_quit_veil(),
             "still saving at the threshold: the veil earns its pixels"
         );
-        assert!(editor.quit_veil);
-        editor.quit_veil = false;
-        editor.quit_guard = QuitGuard::Bypass;
+        assert!(editor.saving.quit_veil);
+        editor.saving.quit_veil = false;
+        editor.saving.quit_guard = QuitGuard::Bypass;
         assert!(!editor.reveal_quit_veil(), "already closing: nothing to show");
-        editor.quit_guard = QuitGuard::Idle;
+        editor.saving.quit_guard = QuitGuard::Idle;
         assert!(!editor.reveal_quit_veil(), "not quitting: nothing to show");
     });
 }
@@ -2338,7 +2338,7 @@ fn a_failed_final_write_reaches_the_failed_dialog(cx: &mut gpui::TestAppContext)
     let editor = editor_with_store(cx, "", store, false);
     cx.update_entity(&editor, |editor, cx| {
         editor.doc.edit_bytes(0..0, "doomed");
-        editor.quit_guard = QuitGuard::Saving;
+        editor.saving.quit_guard = QuitGuard::Saving;
         editor.settle_quit(cx);
     });
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2347,10 +2347,10 @@ fn a_failed_final_write_reaches_the_failed_dialog(cx: &mut gpui::TestAppContext)
             editor.drain_save_completions();
             editor.finish_quit_if_ready(cx);
             assert!(
-                !matches!(editor.quit_guard, QuitGuard::Bypass),
+                !matches!(editor.saving.quit_guard, QuitGuard::Bypass),
                 "a failed write must never let the process exit"
             );
-            matches!(editor.quit_guard, QuitGuard::Failed(_))
+            matches!(editor.saving.quit_guard, QuitGuard::Failed(_))
         });
         if failed {
             break;
@@ -2376,9 +2376,9 @@ fn an_unborn_import_quits_without_creating_the_strop(cx: &mut gpui::TestAppConte
             "an unborn import never queues a save"
         );
         editor.flush_saves().unwrap();
-        editor.quit_guard = QuitGuard::Saving;
+        editor.saving.quit_guard = QuitGuard::Saving;
         editor.settle_quit(cx);
-        assert!(matches!(editor.quit_guard, QuitGuard::Bypass));
+        assert!(matches!(editor.saving.quit_guard, QuitGuard::Bypass));
     });
     assert!(!path.exists(), "glancing at a .md must not litter a .strop");
 }
