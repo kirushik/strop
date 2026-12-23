@@ -116,6 +116,9 @@ versions may still break things).
 - A copy can be saved even when the document itself cannot be.
 - Saving follows a symlinked document and keeps its file permissions.
 - Escape closes the "could not be saved" dialog.
+- **Pictures take their place at once.** The text no longer jumps while a
+  document full of them opens, and only the ones near the page are kept
+  unpacked in memory: forty large photos need some 700 MB less.
 
 ### Changed
 - **Strop is built on the published GPUI 0.3**, no longer on a fork of Zed. The

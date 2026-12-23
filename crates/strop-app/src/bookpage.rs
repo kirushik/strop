@@ -87,7 +87,7 @@ pub const LAST_LINE_PENALTY: f32 = 2_000.0;
 /// Heading air is independent of the body paragraph grid (impl 16 §1).
 pub const HEAD_AIR_BELOW: f32 = 8.0;
 /// The deterministic box for an image whose dimensions are unknown — the
-/// editor's own decoding/missing placeholder height (editor.rs); regions 12
+/// editor's own height for a missing picture (editor/page.rs); regions 12
 /// wants the same input to paginate identically every time.
 pub const IMAGE_PLACEHOLDER_HEIGHT: f32 = 56.0;
 
@@ -461,7 +461,7 @@ pub fn paginate(
         match &kind {
             BlockKind::Image { src, .. } => {
                 // Deterministic box: natural size when the measurer knows
-                // it, the editor's decoding placeholder otherwise
+                // it, the editor's missing-picture box otherwise
                 // (regions 12). Scale to the measure; move-or-scale onto a
                 // page is the assembler's call. The caption is the block's
                 // OWN line (inline-images §10), rendered as one dead line

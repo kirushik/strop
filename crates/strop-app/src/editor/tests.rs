@@ -2490,3 +2490,82 @@ fn diagnosis_band_edge_is_the_gpui_underline_wave() {
     assert!((diagnosis_wave_y(6.75, underline_y)
         - (center - DIAGNOSIS_WAVE_AMPLITUDE)).abs() < 0.0001);
 }
+
+/// Twelve pictures with a line of prose between them, saved and reopened.
+fn a_picture_book(cx: &mut gpui::TestAppContext, name: &str) -> (Store, Document, Vec<String>) {
+    let path = quit_test_path(name);
+    let _ = std::fs::remove_file(&path);
+    let (store, _) = Store::open(&path).unwrap();
+    let mut doc = Document::new("The first line.", SpanSet::default(), BlockMap::default());
+    let mut srcs = Vec::new();
+    for shade in 0..12u8 {
+        let src = store.put_asset(debug_png(600, 400, |_, _| [shade, 0, 0]), "png");
+        let end = doc.len_bytes();
+        doc.insert_image_block(end, src.clone());
+        srcs.push(src);
+    }
+    cx.run_until_parked();
+    (store, doc, srcs)
+}
+
+/// The test's own handle: GPUI's cache goes by the bytes, not the handle.
+fn decoded(srcs: &[String], cx: &App, editor: &Entity<Editor>) -> Vec<usize> {
+    let editor = editor.read(cx);
+    let store = editor.store.as_ref().unwrap();
+    (0..srcs.len())
+        .filter(|&ix| {
+            Arc::new(gpui::Image::from_bytes(
+                image_format_for_src(&srcs[ix]),
+                store.get_asset(&srcs[ix]).unwrap(),
+            ))
+            .is_asset_cached(cx)
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn only_the_pictures_near_the_eye_are_in_memory(cx: &mut gpui::TestAppContext) {
+    let (store, doc, srcs) = a_picture_book(cx, "picture-memory");
+    let (editor, window) = cx.add_window_view(|_, cx| {
+        let mut editor = Editor::new(cx, "", SpanSet::default(), BlockMap::default());
+        editor.doc = doc;
+        editor.attach_store(store, cx);
+        editor
+    });
+    window.run_until_parked();
+    let at_the_top = window.update(|_, cx| decoded(&srcs, cx, &editor));
+    assert!(at_the_top.contains(&0), "the first picture is up: {at_the_top:?}");
+    assert!(at_the_top.len() < 8, "and the far ones are not: {at_the_top:?}");
+
+    window.update(|_, cx| {
+        editor.update_checked(cx, |editor, cx| {
+            editor.scroll_top = px(1_000_000.);
+            cx.notify();
+        });
+    });
+    window.run_until_parked();
+    let at_the_end = window.update(|_, cx| decoded(&srcs, cx, &editor));
+    assert!(at_the_end.contains(&11), "the last picture came up: {at_the_end:?}");
+    assert!(!at_the_end.contains(&0), "and the first was let go: {at_the_end:?}");
+}
+
+#[gpui::test]
+fn a_picture_has_its_height_before_it_is_decoded(cx: &mut gpui::TestAppContext) {
+    let (store, doc, srcs) = a_picture_book(cx, "picture-height");
+    let (editor, window) = cx.add_window_view(|_, cx| {
+        let mut editor = Editor::new(cx, "", SpanSet::default(), BlockMap::default());
+        editor.doc = doc;
+        editor.attach_store(store, cx);
+        editor
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        assert!(!decoded(&srcs, cx, &editor).contains(&11), "the last one is still far off");
+        let frame = editor.read(cx).last_frame.as_ref().unwrap();
+        let sizes: Vec<_> =
+            frame.paragraphs.iter().filter_map(|par| par.image.as_ref()).map(|i| i.1).collect();
+        assert_eq!(sizes.len(), 12);
+        assert!(sizes.iter().all(|size| *size == sizes[0] && size.height > px(100.)),
+            "so the text below never moves as pictures arrive: {sizes:?}");
+    });
+}

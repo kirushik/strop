@@ -443,9 +443,12 @@ pub struct Editor {
     history_backfill_running: bool,
     /// Edits since the last checkpoint — idle-gap session sealing.
     dirty_since_checkpoint: bool,
-    /// Encoded image assets by id; Arc<gpui::Image> handles feed GPUI's
-    /// decode-once cache via use_render_image.
-    image_assets: HashMap<String, Arc<gpui::Image>>,
+    /// Every picture's size in its own pixels, by asset id, read from the
+    /// file's header: layout never waits for a decode. `None` is a file
+    /// nothing here can read.
+    picture_sizes: HashMap<String, Option<(u32, u32)>>,
+    /// The few pictures decoded right now (pictures.rs).
+    held_pictures: HeldPictures,
     /// User settings (config.toml), loaded at startup.
     pub config: Config,
     /// The writer's current engagement with the margin: nothing, a selected
@@ -717,7 +720,8 @@ impl Editor {
             history_preview: None,
             history_backfill_running: false,
             dirty_since_checkpoint: false,
-            image_assets: HashMap::new(),
+            picture_sizes: HashMap::new(),
+            held_pictures: HeldPictures::default(),
             config: Config::default(),
             focus: CardFocus::Idle,
             space: SpaceRail::new(),

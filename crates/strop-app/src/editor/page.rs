@@ -67,8 +67,8 @@ pub(super) struct ParagraphLayout {
     pub(super) fn_marks: Vec<(usize, gpui::ShapedLine)>,
     /// The block's font size — superior figures scale from it.
     pub(super) font_size: Pixels,
-    /// Decoded image for Image blocks, with its display size.
-    pub(super) image: Option<(Arc<RenderImage>, gpui::Size<Pixels>)>,
+    /// The picture of an Image block, by asset id, with its display size.
+    pub(super) image: Option<(String, gpui::Size<Pixels>)>,
     /// Y offset from `top` to the block's first text line. Zero for prose;
     /// an Image block reserves the picture + a small gap above its caption
     /// line (inline-images §11: the picture paints first, the caption lays
@@ -335,10 +335,7 @@ pub(super) struct LayoutKey {
     /// cap), so a document holding pictures keys on the viewport height too
     /// — or a vertical-only resize would carry stale image sizes. Kept at a
     /// flat 0 for prose documents, whose layout is height-independent, so
-    /// their reuse still survives vertical resizes untouched. (Image
-    /// documents currently opt out of the fast-path wholesale — decode is
-    /// async and outside `revision`; see `can_reuse` — but the key stays
-    /// honest for when that loosens.)
+    /// their reuse still survives vertical resizes untouched.
     pub(super) viewport_bits: u32,
     pub(super) font_scale_bits: u32,
     /// Non-empty selection only: an empty selection paints no highlight, so a
@@ -360,10 +357,10 @@ pub(super) struct LayoutKey {
     /// and the counter live outside `revision` too (a bar flash, an entry
     /// expand). Keying on a coarse fingerprint rebuilds when they change.
     pub(super) grave_fingerprint: u64,
-    /// Resolved image geometry. Async decode changes `None` to a device-pixel
-    /// size and invalidates layout exactly once; thereafter an image document
-    /// can use the same scroll/blink/caret fast path as plain prose.
-    pub(super) image_sizes: Vec<(String, Option<(i32, i32)>)>,
+    /// The pictures and their own sizes; `None` until a missing file turns
+    /// up. Decoding is no part of it, so an image document uses the same
+    /// scroll/blink/caret fast path as plain prose.
+    pub(super) image_sizes: Vec<(String, Option<(u32, u32)>)>,
     /// A history preview lays out PREVIEW text, which `revision` knows
     /// nothing about — a preview frame stored under the live key would be
     /// reused as the live document after the strip closes (the stale-page
@@ -383,6 +380,8 @@ pub(super) struct PrepaintState {
     pub(super) scroll_top: Pixels,
     pub(super) content_height: Pixels,
     pub(super) layout_key: LayoutKey,
+    /// The pictures in and near the viewport that are ready to paint.
+    pub(super) pictures: HashMap<String, Arc<RenderImage>>,
 }
 
 /// Per-kind block metrics and decorations, per the PT-pairings research:
@@ -783,6 +782,35 @@ pub(super) fn runs_for_paragraph(
         .collect()
 }
 
+/// The pictures ready to paint in and around the viewport: decoded from one
+/// screenful away, so ordinary scrolling meets them ready, and let go at two,
+/// so a small move back and forth over the edge decodes nothing twice.
+fn pictures_in_reach(
+    editor: &Entity<Editor>,
+    paragraphs: &[ParagraphLayout],
+    scroll_top: Pixels,
+    viewport: Pixels,
+    has_images: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> HashMap<String, Arc<RenderImage>> {
+    if !has_images && editor.read(cx).holds_no_pictures() {
+        return HashMap::new();
+    }
+    let within = |reach: Pixels| -> HashSet<String> {
+        paragraphs
+            .iter()
+            .filter(|par| {
+                par.top + par.height > scroll_top - reach
+                    && par.top < scroll_top + viewport + reach
+            })
+            .filter_map(|par| par.image.as_ref().map(|(src, _)| src.clone()))
+            .collect()
+    };
+    let (want, keep) = (within(viewport), within(viewport * 2.));
+    pictures_to_paint(editor, HeldFor::Page, &want, &keep, window, cx)
+}
+
 impl Element for EditorElement {
     type RequestLayoutState = ();
     type PrepaintState = PrepaintState;
@@ -820,65 +848,22 @@ impl Element for EditorElement {
     ) -> Self::PrepaintState {
         let _guard = DrawGuard::enter();
         let perf_start = std::env::var_os("STROP_PERF").map(|_| Instant::now());
-        // Ensure encoded-image handles exist for every Image block (the
-        // actual decode is async inside GPUI's asset cache).
-        let (image_ids, needed): (Vec<String>, Vec<String>) = {
-            let editor = self.editor.read(cx);
-            let mut ids = Vec::new();
-            let mut missing = Vec::new();
-            for kind in editor.doc.blocks().kinds() {
-                if let BlockKind::Image { src, .. } = kind {
-                    ids.push(src.clone());
-                    if !editor.image_assets.contains_key(src) {
-                        missing.push(src.clone());
-                    }
-                }
-            }
-            (ids, missing)
-        };
-        if !needed.is_empty() {
+        // Every picture's size, from its header: the layout below is final
+        // whether or not a pixel has been decoded.
+        let image_sizes: Vec<(String, Option<(u32, u32)>)> =
             self.editor.update_in_draw(cx, |editor| {
-                for id in needed {
-                    let Some(store) = &editor.store else { continue };
-                    let Some(bytes) = store.get_asset(&id) else { continue };
-                    let format = if id.ends_with(".png") {
-                        gpui::ImageFormat::Png
-                    } else if id.ends_with(".webp") {
-                        gpui::ImageFormat::Webp
-                    } else {
-                        gpui::ImageFormat::Jpeg
-                    };
-                    editor
-                        .image_assets
-                        .insert(id, Arc::new(gpui::Image::from_bytes(format, bytes)));
-                }
+                let srcs = picture_srcs(match &editor.history_preview {
+                    Some(preview) => &preview.kinds,
+                    None => editor.doc.blocks().kinds(),
+                });
+                editor.learn_picture_sizes(&srcs);
+                srcs.into_iter()
+                    .map(|src| {
+                        let size = editor.picture_size(&src);
+                        (src, size)
+                    })
+                    .collect()
             });
-        }
-
-        // Clone handles out of the entity borrow before asking GPUI for their
-        // async render state (`use_render_image` itself needs mutable `cx`).
-        let keyed_images: Vec<(String, Option<Arc<gpui::Image>>)> = {
-            let editor = self.editor.read(cx);
-            image_ids
-                .into_iter()
-                .map(|src| {
-                    let handle = editor.image_assets.get(&src).cloned();
-                    (src, handle)
-                })
-                .collect()
-        };
-        let image_sizes = keyed_images
-            .into_iter()
-            .map(|(src, handle)| {
-                let size = handle
-                    .and_then(|image| image.use_render_image(window, cx))
-                    .map(|render| {
-                        let size = render.size(0);
-                        (size.width.0, size.height.0)
-                    });
-                (src, size)
-            })
-            .collect();
 
         let editor = self.editor.read(cx);
         let style = window.text_style();
@@ -900,14 +885,9 @@ impl Element for EditorElement {
         // the carried-forward paragraphs. History preview opts out: its preview
         // text is not captured by the document revision. An image document does
         // NOT opt out — the two things `revision` misses about a picture are
-        // both keyed instead: the async decode (`image_sizes`) and the §11
+        // both keyed instead: its own size (`image_sizes`) and the §11
         // two-thirds-viewport height cap (`viewport_bits`).
-        let has_images = editor
-            .doc
-            .blocks()
-            .kinds()
-            .iter()
-            .any(|k| matches!(k, BlockKind::Image { .. }));
+        let has_images = !image_sizes.is_empty();
         let layout_key = LayoutKey {
             revision: editor.doc.revision(),
             width_bits: f32::from(wrap_width).to_bits(),
@@ -1019,7 +999,11 @@ impl Element for EditorElement {
                     paragraphs.len()
                 );
             }
+            let pictures = pictures_in_reach(
+                &self.editor, &paragraphs, scroll_top, viewport, has_images, window, cx,
+            );
             return PrepaintState {
+                pictures,
                 paragraphs,
                 grave_lines,
                 grave_section_top,
@@ -1150,10 +1134,10 @@ impl Element for EditorElement {
                 })
                 .collect()
         };
-        let image_handles: Vec<Option<Arc<gpui::Image>>> = kinds
+        let picture_sizes: Vec<Option<(u32, u32)>> = kinds
             .iter()
             .map(|k| match k {
-                BlockKind::Image { src, .. } => editor.image_assets.get(src).cloned(),
+                BlockKind::Image { src, .. } => editor.picture_size(src),
                 _ => None,
             })
             .collect();
@@ -1487,19 +1471,18 @@ impl Element for EditorElement {
                 top += px(24.);
             }
             let text_height = line.size(bstyle.line_height).height;
-            let image = image_handles[block_ix].clone().and_then(|handle| {
-                let render = handle.use_render_image(window, cx)?;
-                let dev = render.size(0);
+            let image = picture_sizes[block_ix].and_then(|(dev_w, dev_h)| {
+                let BlockKind::Image { src, .. } = &kind else { return None };
                 // Crisp at this DPI; the §11 law caps to the column width
                 // AND to two-thirds of the viewport, proportional — which
                 // is why image documents key their layout on the viewport
                 // height (`LayoutKey::viewport_bits`).
                 let (w, h) = image_display_size(
-                    (dev.width.0 as f32 / scale, dev.height.0 as f32 / scale),
+                    (dev_w as f32 / scale, dev_h as f32 / scale),
                     f32::from(wrap_width),
                     f32::from(viewport),
                 );
-                Some((render, gpui::size(px(w), px(h))))
+                Some((src.clone(), gpui::size(px(w), px(h))))
             });
             let is_image = matches!(kind, BlockKind::Image { .. });
             // The image block's vertical anatomy (inline-images §11): the
@@ -1512,7 +1495,7 @@ impl Element for EditorElement {
                 let picture_h = image
                     .as_ref()
                     .map(|(_, sz)| sz.height)
-                    .unwrap_or(px(56.)); // decoding placeholder
+                    .unwrap_or(px(56.)); // a file missing or unreadable
                 let text_top = picture_h + px(IMAGE_CAPTION_GAP);
                 if par_text.is_empty() {
                     (text_top, picture_h)
@@ -1682,7 +1665,11 @@ impl Element for EditorElement {
             );
         }
 
+        let pictures = pictures_in_reach(
+            &self.editor, &paragraphs, scroll_top, viewport, has_images, window, cx,
+        );
         PrepaintState {
+            pictures,
             paragraphs,
             grave_lines,
             grave_section_top,
@@ -1852,7 +1839,9 @@ impl Element for EditorElement {
             // §11: under, never on; the old shared-origin paint was the
             // typover). An empty caption paints nothing: no chrome, no
             // placeholder (§3).
-            if let Some((render, sz)) = &par.image {
+            if let Some((src, sz)) = &par.image
+                && let Some(render) = prepaint.pictures.get(src)
+            {
                 let img_x =
                     par.indent + ((bounds.size.width - par.indent - sz.width) / 2.).max(px(0.));
                 let at = Bounds::new(bounds.origin + point(img_x, y), *sz);

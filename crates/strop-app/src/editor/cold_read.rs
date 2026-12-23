@@ -731,19 +731,15 @@ impl Editor {
         // Natural image sizes, resolved once — same input, same pagination,
         // every time (regions 12).
         let scale_f = window.scale_factor();
-        let mut image_sizes: HashMap<String, (f32, f32)> = HashMap::new();
-        for k in blocks.kinds() {
-            if let BlockKind::Image { src, .. } = k
-                && let Some(handle) = self.image_assets.get(src)
-                && let Some(render) = handle.clone().use_render_image(window, cx)
-            {
-                let d = render.size(0);
-                image_sizes.insert(
-                    src.clone(),
-                    (d.width.0 as f32 / scale_f, d.height.0 as f32 / scale_f),
-                );
-            }
-        }
+        let srcs = picture_srcs(blocks.kinds());
+        self.learn_picture_sizes(&srcs);
+        let image_sizes: HashMap<String, (f32, f32)> = srcs
+            .into_iter()
+            .filter_map(|src| {
+                let (w, h) = self.picture_size(&src)?;
+                Some((src, (w as f32 / scale_f, h as f32 / scale_f)))
+            })
+            .collect();
         // Footnote refs in slice order — the superscript numbering source
         // (regions 11).
         let slice_len = text.chars().count();
@@ -2154,26 +2150,24 @@ impl Element for BookElement {
         let folio_line = shape_small(folio_text, crate::bookpage::Style::default(), head_size);
         let folio_x = (g.page_w - f32::from(folio_line.width)) / 2.;
         let folio_y = g.page_h - 26. * g.scale - f32::from(folio_line.ascent);
-        // Decode handles are collected first: `use_render_image` needs the
-        // App borrow the `editor` read above still holds.
+        // The names are collected first: decoding needs the App borrow the
+        // `editor` read above still holds. This page's pictures and its
+        // neighbours', so a flip lands on a finished page.
         let paper_img = cr.paper.clone();
-        let image_handles: Vec<(String, Arc<gpui::Image>)> = ops
+        let pages = &cr.book.pages;
+        let around = cr.page.saturating_sub(1)..(cr.page + 2).min(pages.len());
+        let want: HashSet<String> = pages[around]
             .iter()
-            .filter_map(|op| match op {
-                CrOp::Image { src, .. } => {
-                    editor.image_assets.get(src).map(|h| (src.clone(), h.clone()))
-                }
+            .flat_map(|page| &page.items)
+            .filter_map(|item| match item {
+                crate::bookpage::PageItem::Image { src, .. } => Some(src.clone()),
                 _ => None,
             })
             .collect();
         let zone = cr.hover_zone;
         let paper = paper_img.and_then(|img| img.use_render_image(window, cx));
-        let mut images = HashMap::new();
-        for (src, handle) in image_handles {
-            if let Some(render) = handle.use_render_image(window, cx) {
-                images.insert(src, render);
-            }
-        }
+        let images =
+            pictures_to_paint(&self.editor, HeldFor::Book, &want, &want, window, cx);
         BookPrepaint {
             ops,
             tints,

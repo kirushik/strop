@@ -357,7 +357,7 @@ impl Editor {
         if !matches!(self.doc.blocks().kinds().get(par_ix), Some(BlockKind::Image { .. })) {
             return None;
         }
-        let (_, sz) = par.image.as_ref()?; // still decoding: no pixels to hit
+        let (_, sz) = par.image.as_ref()?; // unreadable: no pixels to hit
         let img_x = par.indent + ((frame.bounds.size.width - par.indent - sz.width) / 2.).max(px(0.));
         (p.x >= img_x && p.x < img_x + sz.width).then_some(par_ix)
     }
@@ -950,6 +950,121 @@ pub(super) fn caption_enter_opens_above(at_start: bool, caption_empty: bool) -> 
 /// `put_asset` ids end ".png" / ".jpg" / ".webp" — the §5b import's whole
 /// output alphabet. Anything else (a legacy id) claims PNG and lets the
 /// paster's own sniffer disagree.
+/// The pictures whose pixels are in memory, and for whom. GPUI keeps a
+/// decoded picture until it is told to drop it, and a page-sized one is some
+/// 15 MB — so a surface asks for the pictures near the eye, and whatever
+/// neither surface wants any more is let go.
+#[derive(Default)]
+pub(super) struct HeldPictures {
+    page: HashMap<String, Arc<gpui::Image>>,
+    book: HashMap<String, Arc<gpui::Image>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeldFor {
+    Page,
+    /// The reading room.
+    Book,
+}
+
+/// The pictures among `kinds`, by asset id, in document order.
+pub(super) fn picture_srcs(kinds: &[BlockKind]) -> Vec<String> {
+    kinds
+        .iter()
+        .filter_map(|kind| match kind {
+            BlockKind::Image { src, .. } => Some(src.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+impl Editor {
+    /// Read the size of every picture in `srcs` not met before. One whose
+    /// bytes are missing is asked for again next time.
+    pub(super) fn learn_picture_sizes(&mut self, srcs: &[String]) {
+        let Some(store) = &self.store else { return };
+        for src in srcs {
+            if !self.picture_sizes.contains_key(src)
+                && let Some(size) = store.with_asset(src, strop_core::images::drawn_size)
+            {
+                self.picture_sizes.insert(src.clone(), size);
+            }
+        }
+    }
+
+    pub(super) fn picture_size(&self, src: &str) -> Option<(u32, u32)> {
+        self.picture_sizes.get(src).copied().flatten()
+    }
+
+    /// Settle what one surface holds: take up `want`, keep whatever of
+    /// `keep` it already had, let go of the rest. Returns the wanted
+    /// pictures, and those nobody holds any more.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn hold_pictures(
+        &mut self,
+        surface: HeldFor,
+        want: &HashSet<String>,
+        keep: &HashSet<String>,
+    ) -> (Vec<(String, Arc<gpui::Image>)>, Vec<Arc<gpui::Image>>) {
+        let HeldPictures { page, book } = &mut self.held_pictures;
+        let mut gone = HashMap::new();
+        // The room is closed: its pages are nobody's.
+        if self.cold_read.is_none() {
+            gone.extend(book.drain());
+        }
+        let (ours, theirs) = match surface {
+            HeldFor::Page => (page, book),
+            HeldFor::Book => (book, page),
+        };
+        gone.extend(ours.extract_if(|src, _| !want.contains(src) && !keep.contains(src)));
+        for src in want {
+            if ours.contains_key(src) || self.picture_sizes.get(src).is_none_or(Option::is_none) {
+                continue;
+            }
+            let image = gone.remove(src).or_else(|| theirs.get(src).cloned()).or_else(|| {
+                let bytes = self.store.as_ref()?.get_asset(src)?;
+                Some(Arc::new(gpui::Image::from_bytes(image_format_for_src(src), bytes)))
+            });
+            if let Some(image) = image {
+                ours.insert(src.clone(), image);
+            }
+        }
+        gone.retain(|src, _| !ours.contains_key(src) && !theirs.contains_key(src));
+        let wanted = want
+            .iter()
+            .filter_map(|src| Some((src.clone(), ours.get(src)?.clone())))
+            .collect();
+        (wanted, gone.into_values().collect())
+    }
+
+    /// No picture is held, so a page without any has nothing to settle.
+    pub(super) fn holds_no_pictures(&self) -> bool {
+        self.held_pictures.page.is_empty() && self.held_pictures.book.is_empty()
+    }
+}
+
+/// Settle what `surface` holds from inside its prepaint: the pictures ready
+/// to paint, the others on their way (the view is drawn again when one
+/// arrives), the unwanted ones dropped from GPUI's cache.
+pub(super) fn pictures_to_paint(
+    editor: &Entity<Editor>,
+    surface: HeldFor,
+    want: &HashSet<String>,
+    keep: &HashSet<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> HashMap<String, Arc<RenderImage>> {
+    let (wanted, gone) =
+        editor.update_in_draw(cx, |editor| editor.hold_pictures(surface, want, keep));
+    for image in gone {
+        image.remove_asset(cx);
+    }
+    wanted
+        .into_iter()
+        .filter_map(|(src, image)| Some((src, image.use_render_image(window, cx)?)))
+        .collect()
+}
+
 pub(super) fn image_format_for_src(src: &str) -> gpui::ImageFormat {
     match src.rsplit('.').next() {
         Some("jpg") | Some("jpeg") => gpui::ImageFormat::Jpeg,
