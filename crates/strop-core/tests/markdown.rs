@@ -61,6 +61,9 @@ fn nested_lists_keep_their_depth() {
     survives(&long.join("\n"), &kinds);
     // An empty nested bullet must not underline its parent into a heading.
     survives("one\n\nafter", &[item(false, 0), item(false, 1), item(false, 0)]);
+    // Nor may the blank line that prevents it cut an empty parent off.
+    survives("\n\nunder", &[item(true, 0), item(false, 1), item(false, 1)]);
+    survives("\n\nafter", &[item(false, 0), item(true, 1), item(false, 0)]);
 }
 
 #[test]
@@ -92,7 +95,7 @@ fn code_keeps_every_character() {
     survives("```\nin a fence\n````", &[code("md"), code("md"), code("md")]);
     survives("a\nb", &[code("rust"), code("sh")]);
     survives("", &[code("")]);
-    for line in ["a*b_c", "`tick`", "a``b", " spaced ", "\\n", "x == y == z", "<u>"] {
+    for line in ["a*b_c", "`tick`", "a``b", " spaced ", " \t ", "\\n", "x == y == z", "<u>"] {
         let mut spans = SpanSet::default();
         let n = line.chars().count();
         spans.add(1..1 + n, InlineAttr::Code);
@@ -115,6 +118,18 @@ fn links_keep_their_address() {
         assert_eq!(text, "here", "md: {md:?}");
         assert!(spans2.covers(0..4, &InlineAttr::Link(href.into())), "{href:?} md: {md:?}");
     }
+}
+
+/// "[`a]:`](…)" at the head of a paragraph is the definition of an address,
+/// which is never shown.
+#[test]
+fn a_link_that_looks_like_a_definition_is_shown() {
+    let mut spans = SpanSet::default();
+    spans.add(0..4, InlineAttr::Code);
+    spans.add(0..4, InlineAttr::Link("https://e.example/x".into()));
+    let (text, spans2, _, md) = there_and_back("aa]:", &spans, &[P]);
+    assert_eq!(text, "aa]:", "md: {md:?}");
+    assert!(spans2.covers(0..4, &InlineAttr::Code), "md: {md:?}");
 }
 
 #[test]
@@ -266,10 +281,19 @@ proptest! {
         prop_assert_eq!(ropey::Rope::from_str(&text).len_lines(), blocks.kinds().len().max(1));
         let md = to_markdown(&text, &spans, &blocks);
         let (text2, _, blocks2) = from_markdown(&md);
-        // Blank lines and spaces at the end of one have no Markdown.
+        // Blank lines and spaces at the end of one have no Markdown, nor has
+        // an item nested in something that is not an item.
         let said = |text: &str, blocks: &BlockMap| -> Vec<(String, BlockKind)> {
-            text.split(['\n', '\u{2028}']).zip(blocks.kinds())
-                .map(|(l, k)| (l.trim_end().to_owned(), k.clone()))
+            let mut in_list = false;
+            strop_core::lines::split(text).zip(blocks.kinds())
+                .map(|(l, k)| {
+                    let kind = match k {
+                        BlockKind::ListItem { ordered, .. } if !in_list => item(*ordered, 0),
+                        kind => kind.clone(),
+                    };
+                    in_list = matches!(k, BlockKind::ListItem { .. });
+                    (l.trim_end().to_owned(), kind)
+                })
                 .filter(|(l, _)| !l.is_empty()).collect()
         };
         prop_assert_eq!(said(&text2, &blocks2), said(&text, &blocks), "md: {:?}", md);

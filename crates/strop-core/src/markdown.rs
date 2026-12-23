@@ -102,7 +102,7 @@ fn code_span(code: &str) -> String {
         code.split(|c| c != '`').map(str::len).filter(|n| *n > 0).collect();
     let fence = "`".repeat((1..).find(|n| !runs.contains(n)).unwrap_or(1));
     // One space on each side comes off again when both are there.
-    let spaced = code.starts_with(' ') && code.ends_with(' ') && !code.trim().is_empty();
+    let spaced = code.starts_with(' ') && code.ends_with(' ') && code.contains(|c| c != ' ');
     let pad = if spaced || code.starts_with('`') || code.ends_with('`') { " " } else { "" };
     format!("{fence}{pad}{code}{pad}{fence}")
 }
@@ -250,6 +250,11 @@ fn write_steps(steps: &[Step], how: Emphases, place: Place) -> String {
                 i += 1;
                 code.push_str(&steps[i].words);
             }
+            // `[…]:` at the head of a paragraph defines a link's address, and
+            // is never shown. Something of no width before it, and it is text.
+            if place == Place::Line && out.starts_with('[') && code.contains("]:") {
+                out.insert_str(0, "<u></u>");
+            }
             out.push_str(&code_span(&code));
         } else {
             let c = words[i];
@@ -383,6 +388,7 @@ pub fn to_markdown(text: &str, spans: &SpanSet, blocks: &BlockMap) -> String {
     // The open list items around the next one: (ordered, number, width of
     // the marker). A nested item stands under its parent's words.
     let mut lists: Vec<(bool, usize, usize)> = Vec::new();
+    let mut bare = false; // the last list item had no words
     let mut ix = 0;
     while ix < lines.len() {
         let line = &lines[ix];
@@ -436,11 +442,13 @@ pub fn to_markdown(text: &str, spans: &SpanSet, blocks: &BlockMap) -> String {
                 let indent = " ".repeat(lists.iter().map(|(.., width)| width).sum());
                 let under = " ".repeat(indent.len() + marker.len());
                 let words = words(&under, Place::Line);
-                if deeper && words.is_empty() {
+                if deeper && words.is_empty() && !bare {
                     // Right under its parent's words an empty bullet would
-                    // underline them into a heading.
+                    // underline them into a heading. A parent without words
+                    // is safe, and a blank line would end it.
                     out.push('\n');
                 }
+                bare = words.is_empty();
                 out.push_str(format!("{indent}{marker}{words}").trim_end_matches(' '));
                 out.push('\n');
                 lists.push((*ordered, number, marker.len()));
