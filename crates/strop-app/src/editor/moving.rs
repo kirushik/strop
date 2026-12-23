@@ -1223,7 +1223,7 @@ impl Editor {
 
     pub(super) fn finish_space_drag(&mut self, cx: &mut Context<Self>) {
         self.space.drag_offset = None;
-        if self.config.reduce_motion {
+        if self.config.reduces_motion() {
             self.space.readout_fade = None;
             cx.notify();
             return;

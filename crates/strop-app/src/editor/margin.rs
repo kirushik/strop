@@ -1666,7 +1666,7 @@ impl Editor {
         // Stagger top-down by destination, capped so a long train stays one
         // brisk gesture, not a slow wave.
         moves.sort_by(|a, b| a.2.total_cmp(&b.2));
-        let reduce = self.config.reduce_motion;
+        let reduce = self.config.reduces_motion();
         let mut started = false;
         for (i, &(id, from, to)) in moves.iter().enumerate() {
             // The provenance one-liner only FADES, never slides — a re-pack
@@ -2032,7 +2032,7 @@ impl Editor {
                     }),
                 )
         });
-        let reduce_motion = self.config.reduce_motion;
+        let reduce_motion = self.config.reduces_motion();
         let lane_left = col_right + MARGIN_GAP;
         // The wall-clock second, read ONCE for the whole lane (V13c) — every
         // card's caption dates against the same "now", instead of each card
@@ -2460,7 +2460,7 @@ impl Editor {
                         }
                     }),
                 );
-        let animate_ready = ready && !self.config.reduce_motion;
+        let animate_ready = ready && !self.config.reduces_motion();
         Some(chip.with_animation(
             ("door-chip", n ^ if ready { self.ai.generation as usize } else { 0 }),
             Animation::new(Duration::from_millis(550)),

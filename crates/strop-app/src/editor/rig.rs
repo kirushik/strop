@@ -385,7 +385,7 @@ impl Editor {
             // flight on a cold launch.
             "moving": self.lane.moving.len(),
             "moves_started": self.lane.moves_started,
-            "reduce_motion": self.config.reduce_motion,
+            "reduce_motion": self.config.reduces_motion(),
             // The editor button's face + the state it's a priority over, so the
             // rig can assert the transitions (seed:deliver → cooking → ready →
             // reading) and the door law (open menu while drafting rests cards).

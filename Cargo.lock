@@ -6055,6 +6055,7 @@ dependencies = [
  "interprocess",
  "minisign",
  "minisign-verify",
+ "objc2-app-kit 0.3.2",
  "proptest",
  "quick-xml 0.42.0",
  "ropey",

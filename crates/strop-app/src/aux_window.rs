@@ -123,10 +123,28 @@ pub fn titlebar(
     title: &'static str,
     trailing: Option<Div>,
     client: bool,
+    // The close button stands on the side the desktop keeps it.
+    close_on_left: bool,
     close_id: &'static str,
     close_group: &'static str,
     close: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    // Full-height hitbox, but the hover wash is the same 26px
+    // rounded square the editor's window controls wear — in a
+    // 68px header the old edge-to-edge wash was a floor-to-
+    // ceiling sliver that read as a glitch.
+    let close = client.then(|| {
+        div().id(close_id).occlude().w(px(28.)).h_full()
+            .flex().items_center().justify_center().cursor(CursorStyle::PointingHand)
+            .group(close_group)
+            .on_mouse_down(MouseButton::Left, close)
+            .child(div().w(px(26.)).h(px(26.)).rounded(px(5.))
+                .flex().items_center().justify_center()
+                .group_hover(close_group, |d| d.bg(rgba(0x1A1A180A)))
+                .child(icon(icons::WIN_CLOSE, 13., 0x716D66)
+                    .group_hover(close_group, |s| s.text_color(rgb(0x242321)))))
+    });
+    let (left, right) = if close_on_left { (close, None) } else { (None, close) };
     div()
         .h(px(HEADER_HEIGHT))
         .px(px(22.))
@@ -135,25 +153,15 @@ pub fn titlebar(
         .justify_between()
         .border_b_1()
         .border_color(rgb(0xC9C4BA))
-        .child(div().text_size(px(18.)).child(title))
+        .child(
+            div().flex().items_center().h_full()
+                .when_some(left, |d, close| d.child(close.mr(px(14.))))
+                .child(div().text_size(px(18.)).child(title)),
+        )
         .child(
             div().flex().items_center().h_full()
                 .when_some(trailing, |d, trailing| d.child(trailing))
-                .when(client, |d| d.child(
-                    // Full-height hitbox, but the hover wash is the same 26px
-                    // rounded square the editor's window controls wear — in a
-                    // 68px header the old edge-to-edge wash was a floor-to-
-                    // ceiling sliver that read as a glitch.
-                    div().id(close_id).occlude().ml(px(14.)).w(px(28.)).h_full()
-                        .flex().items_center().justify_center().cursor(CursorStyle::PointingHand)
-                        .group(close_group)
-                        .on_mouse_down(MouseButton::Left, close)
-                        .child(div().w(px(26.)).h(px(26.)).rounded(px(5.))
-                            .flex().items_center().justify_center()
-                            .group_hover(close_group, |d| d.bg(rgba(0x1A1A180A)))
-                            .child(icon(icons::WIN_CLOSE, 13., 0x716D66)
-                                .group_hover(close_group, |s| s.text_color(rgb(0x242321)))))
-                )),
+                .when_some(right, |d, close| d.child(close.ml(px(14.)))),
         )
 }
 

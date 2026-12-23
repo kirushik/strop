@@ -264,7 +264,7 @@ impl Render for AboutWindow {
             self.config_pending = false;
             window.request_animation_frame();
         } else {
-            self.reduce_motion = self.editor.read(cx).config.reduce_motion;
+            self.reduce_motion = self.editor.read(cx).config.reduces_motion();
         }
         let reduce_motion = self.reduce_motion;
         {
@@ -291,6 +291,7 @@ impl Render for AboutWindow {
             }
         }
         let metrics = aux_window::metrics(window);
+        let close_on_left = crate::desktop::close_on_left(cx);
         let state = update::status();
         // Inert (dev build, store channel) shows no updater surface at all
         // (§5); Disabled keeps the row so its "checks are off" line can
@@ -409,7 +410,7 @@ impl Render for AboutWindow {
             .on_action(cx.listener(|this, _: &crate::Quit, window, cx| this.request_quit(window, cx)))
             .size_full().bg(rgb(AUX_BG)).font_family("PT Sans").text_color(rgb(TEXT_COLOR))
             .child(aux_window::titlebar(
-                "About Strop", None, metrics.client, "about-close", "about-close",
+                "About Strop", None, metrics.client, close_on_left, "about-close", "about-close",
                 move |_: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     entity.update_checked(cx, |this, cx| this.close(window, cx));

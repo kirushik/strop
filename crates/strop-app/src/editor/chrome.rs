@@ -13,6 +13,43 @@ pub(super) fn titlebar_moat_width(window: &Window) -> f32 {
 
 pub(super) const BAR_HEIGHT: f32 = 36.;
 
+/// What the book and each window control take of the bar: a 28px cell and
+/// the 8px before it.
+const BAR_BUTTON_PITCH: f32 = 36.;
+
+/// How far a press on the bar travels before it is a drag: a hand is never
+/// quite still, and a window that starts moving swallows the second click.
+const BAR_DRAG_SLOP: f64 = 4.;
+
+/// A press on the empty titlebar, until it turns out to be a drag. The window
+/// must not move on the press itself: the compositor takes the pointer over,
+/// and no double-click ever completes.
+#[derive(Default)]
+pub(super) struct BarPress(Option<Point<Pixels>>);
+
+impl BarPress {
+    pub(super) fn begin(&mut self, at: Point<Pixels>) {
+        self.0 = Some(at);
+    }
+
+    pub(super) fn release(&mut self) {
+        self.0 = None;
+    }
+
+    /// Is this the move that starts the drag? Says so once per press.
+    pub(super) fn becomes_drag(&mut self, ev: &MouseMoveEvent) -> bool {
+        // Let go outside the window.
+        if !ev.dragging() {
+            self.0 = None;
+        }
+        let drags = self.0.is_some_and(|from| (ev.position - from).magnitude() >= BAR_DRAG_SLOP);
+        if drags {
+            self.0 = None;
+        }
+        drags
+    }
+}
+
 /// Client-side decorations (H2): thickness of the invisible resize band
 /// laid along each window edge/corner. GNOME Wayland grants no server-side
 /// borders, so without these strips Strop cannot be resized at all. Strips
@@ -606,9 +643,16 @@ impl Editor {
             // hover brightening rides a group.
             .group(icon_path)
             .tooltip(tip(tip_label, chord))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                action(window, cx);
+            .map(|d| {
+                // Windows works its own maximize button once told where it
+                // is: ours could only ever maximize, never go back.
+                if cfg!(windows) && icon_path == icons::WIN_MAXIMIZE {
+                    return d.window_control_area(WindowControlArea::Max);
+                }
+                d.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    action(window, cx);
+                })
             })
             // The hitbox is the whole cell (generous target); the hover wash
             // is a 26px rounded square centred on the mark — an edge-to-edge
@@ -628,6 +672,26 @@ impl Editor {
                             .group_hover(icon_path, |s| s.text_color(rgb(TEXT_COLOR))),
                     ),
             )
+    }
+
+    fn desktop_button(&self, button: WindowButton) -> gpui::AnyElement {
+        match button {
+            WindowButton::Minimize => self
+                .window_button(icons::WIN_MINIMIZE, "Minimize", None, |window, _| {
+                    window.minimize_window()
+                })
+                .into_any_element(),
+            WindowButton::Maximize => self
+                .window_button(icons::WIN_MAXIMIZE, "Maximize", None, |window, _| {
+                    window.zoom_window()
+                })
+                .into_any_element(),
+            WindowButton::Close => self
+                .window_button(icons::WIN_CLOSE, "Close", Some("ctrl-q"), |window, cx| {
+                    window.dispatch_action(Box::new(crate::Quit), cx)
+                })
+                .into_any_element(),
+        }
     }
 
     /// The one piece of chrome: title, word count, history, menu, window
@@ -654,15 +718,63 @@ impl Editor {
         // bar; interactive children opt out below (stop_propagation for the
         // move handler, and `occlude()` so the Windows hit-test resolves to the
         // child, not the caption — otherwise their clicks would start a drag).
-        let drag =
-            |_: &MouseDownEvent, window: &mut Window, _: &mut App| window.start_window_move();
+        // Double-click and the window menu are ours to offer on Linux, and the
+        // double-click on macOS (it does whatever System Settings says);
+        // Windows answers both itself, for the same reason it moves the window.
+        let linux = cfg!(any(target_os = "linux", target_os = "freebsd"));
+        let can = window.window_controls();
+        let buttons = crate::desktop::buttons(window, cx);
         div()
+            .id("titlebar")
             .h(px(BAR_HEIGHT))
             .w_full()
             .flex()
             .items_center()
             .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, drag)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|editor, ev: &MouseDownEvent, _, _| editor.bar_press.begin(ev.position)),
+            )
+            // The rest of the press is watched window-wide: a quick hand has
+            // left a 36px bar by its first move, and may let go anywhere.
+            .child({
+                let editor = cx.entity();
+                capture_canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let released = editor.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture
+                                && editor.update_checked(cx, |ed, _| ed.bar_press.becomes_drag(ev))
+                            {
+                                window.start_window_move();
+                            }
+                        });
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                released.update_checked(cx, |ed, _| ed.bar_press.release());
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0()
+            })
+            .on_click(move |ev, window, _| {
+                if ev.click_count() != 2 {
+                    return;
+                }
+                if cfg!(target_os = "macos") {
+                    window.titlebar_double_click();
+                } else if linux && can.maximize {
+                    window.zoom_window();
+                }
+            })
+            .when(linux && can.window_menu, |bar| {
+                bar.on_mouse_down(MouseButton::Right, |ev, window, _| {
+                    window.show_window_menu(ev.position)
+                })
+            })
             .border_b_1()
             .border_color(rgb(RULE_COLOR))
             .font_family("PT Serif")
@@ -688,6 +800,12 @@ impl Editor {
                 // first — sliding the field under the lights.
                 .when(cfg!(target_os = "macos"), |bar| {
                     bar.child(div().w(px(76.)).h_full().flex_shrink_0())
+                })
+                // The same place on a Linux desktop that keeps its buttons on
+                // the left, with the same moat before the first app verb.
+                .when(!buttons.left.is_empty(), |bar| {
+                    bar.children(buttons.left.iter().map(|b| self.desktop_button(*b)))
+                        .child(div().w(px(24.)).h_full().flex_shrink_0())
                 })
                 // (The compost-rail toggle + its presence dot lived here; the
                 // rail died with the Scraps flip — the footer chip is the
@@ -1247,7 +1365,7 @@ impl Editor {
                 // which also retires the macOS papercut that our "×" quit the whole
                 // app, and sidesteps the fact that the "–"/"×" glyph labels are the
                 // very thing the macOS glyph bug hides (issue #10).
-                .when(!cfg!(target_os = "macos"), |bar| {
+                .when(!buttons.right.is_empty(), |bar| {
                     bar.child(
                         // The moat: pure drag surface between the app verbs
                         // and the OS verbs (no app verb adjacent to window
@@ -1260,18 +1378,7 @@ impl Editor {
                         // the resting "Ask the editor" both fit.
                         div().h_full().flex_shrink_0().w(px(titlebar_moat_width(window))),
                     )
-                    .child(self.window_button(icons::WIN_MINIMIZE, "Minimize", None, |window, _| {
-                        window.minimize_window()
-                    }))
-                    .child(self.window_button(icons::WIN_MAXIMIZE, "Maximize", None, |window, _| {
-                        window.zoom_window()
-                    }))
-                    .child(self.window_button(
-                        icons::WIN_CLOSE,
-                        "Close",
-                        Some("ctrl-q"),
-                        |window, cx| window.dispatch_action(Box::new(crate::Quit), cx),
-                    ))
+                    .children(buttons.right.iter().map(|b| self.desktop_button(*b)))
                 })
             )
     }
@@ -1354,7 +1461,7 @@ impl Editor {
         if !scraps_chip && grave_chip.is_none() {
             return None;
         }
-        let reduce_motion = self.config.reduce_motion;
+        let reduce_motion = self.config.reduces_motion();
         let grave_flashing = self.grave_flash.is_some();
         // The quick "put back" appears only in the flash window right after a
         // cut — the newest entry (last filed). One verb everywhere (P8, P13).
@@ -1830,17 +1937,17 @@ impl Editor {
             .then_some("after the structural queries settle");
         // Anchored flush under the button, right edges aligned. Since the
         // ordering round everything right of the button is shrink-proof
-        // with known widths — the stepped moat plus 3×28 window controls
-        // off macOS; the button IS the cluster's right edge on macOS — so
+        // with known widths — the book, then the stepped moat and the window
+        // controls where this side has any — so
         // the anchor is arithmetic, not a captured paint edge. (The old
         // capture-canvas glue probe is gone: it lagged one frame behind a
         // moving edge, which is exactly when a menu must not drift.)
         let vw = f32::from(window.viewport_size().width);
-        let chrome_right = if cfg!(target_os = "macos") {
-            0.
-        } else {
-            84. + titlebar_moat_width(window)
-        };
+        let chrome_right = BAR_BUTTON_PITCH
+            + match crate::desktop::buttons(window, cx).right.len() {
+                0 => 0.,
+                n => BAR_BUTTON_PITCH * n as f32 + titlebar_moat_width(window),
+            };
         let menu_right = chrome_right.max(8.);
         // The lab's one-line law (392 there, chipless): verb + qualifier +
         // the keycap chip hold ONE line — 430 clears the longest row (the

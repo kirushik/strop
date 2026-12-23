@@ -20,12 +20,18 @@ pub struct Config {
     /// Motion-sensitivity accommodation: margin-card travel becomes an
     /// opacity cross-fade of the same duration (never an instant teleport —
     /// "reduced motion is not no motion"). The entrance/exit fades are
-    /// already opacity-only and stay. GPUI exposes no OS reduce-motion
-    /// query, so this is the writer's own switch.
-    pub reduce_motion: bool,
+    /// already opacity-only and stay. Unset follows the system's own
+    /// setting; ask [`Config::reduces_motion`].
+    pub reduce_motion: Option<bool>,
     pub ai: AiConfig,
     pub voice: VoiceConfig,
     pub update: UpdateConfig,
+}
+
+impl Config {
+    pub fn reduces_motion(&self) -> bool {
+        self.reduce_motion.unwrap_or_else(crate::desktop::reduces_motion)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -96,6 +102,8 @@ const TEMPLATE: &str = r#"# Strop configuration. Edit and save — Strop re-read
 # every AI pass, so no restart is needed.
 
 # Replace margin-card movement with gentle cross-fades (motion sensitivity).
+# Without this line Strop follows your system's setting; true or false here
+# overrules it.
 # reduce_motion = true
 
 [ai]
@@ -213,6 +221,12 @@ mod tests {
         // Empty/missing input is fine too.
         let default: Config = toml_edit::de::from_str("").unwrap();
         assert!(!default.auto_copy_selection);
+        // Motion: the writer's word is final; silence is the system's to fill.
+        assert_eq!(default.reduce_motion, None);
+        let still: Config = toml_edit::de::from_str("reduce_motion = true").unwrap();
+        assert!(still.reduces_motion());
+        let moving: Config = toml_edit::de::from_str("reduce_motion = false").unwrap();
+        assert!(!moving.reduces_motion());
     }
 }
 

@@ -2402,7 +2402,7 @@ impl Element for StripElement {
         let view = prepaint.view;
         let total = bake.timeline.total_work;
         let pos = editor.strip_ui.departure.map_or(editor.strip.pos_ms, |(_, start, from)| {
-            if editor.config.reduce_motion {
+            if editor.config.reduces_motion() {
                 editor.strip.pos_ms
             } else {
                 let a = (start.elapsed().as_secs_f32()

@@ -19,14 +19,14 @@ use std::sync::Arc;
 use gpui::{
     Animation, AnimationExt,
     AnyView, App, Bounds, BoxShadow, ClipboardEntry, ClipboardItem, Context, Corners, CursorStyle,
-    Decorations, DragMoveEvent, Element, ElementId, ElementInputHandler, ExternalPaths,
+    Decorations, DispatchPhase, DragMoveEvent, Element, ElementId, ElementInputHandler, ExternalPaths,
     Hitbox, HitboxBehavior, Hsla, RenderImage,
     Entity, EntityInputHandler, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId,
     KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PaintQuad, PathBuilder,
     Pixels, Point, ResizeEdge, ScrollHandle, ScrollEvent, SharedString, StrikethroughStyle,
-    Style, TextAlign, TextRun, Tiling, UTF16Selection, UnderlineStyle, Window, WindowControlArea,
-    WrappedLine, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    Style, TextAlign, TextRun, Tiling, UTF16Selection, UnderlineStyle, Window, WindowButton,
+    WindowControlArea, WrappedLine, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use strop_core::document::{
     Annotation, Annotations, BlockKind, BlockMap, ClipboardBlock, Document, InlineAttr, NoteKind,
@@ -449,6 +449,8 @@ pub struct Editor {
     picture_sizes: HashMap<String, Option<(u32, u32)>>,
     /// The few pictures decoded right now (pictures.rs).
     held_pictures: HeldPictures,
+    /// A press on the empty titlebar that may still become a drag.
+    bar_press: BarPress,
     /// User settings (config.toml), loaded at startup.
     pub config: Config,
     /// The writer's current engagement with the margin: nothing, a selected
@@ -722,6 +724,7 @@ impl Editor {
             dirty_since_checkpoint: false,
             picture_sizes: HashMap::new(),
             held_pictures: HeldPictures::default(),
+            bar_press: BarPress::default(),
             config: Config::default(),
             focus: CardFocus::Idle,
             space: SpaceRail::new(),

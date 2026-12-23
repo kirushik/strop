@@ -2569,3 +2569,21 @@ fn a_picture_has_its_height_before_it_is_decoded(cx: &mut gpui::TestAppContext) 
             "so the text below never moves as pictures arrive: {sizes:?}");
     });
 }
+
+#[test]
+fn a_press_on_the_bar_drags_only_once_it_travels() {
+    let moved = |x: f32, held: bool| MouseMoveEvent {
+        position: point(px(x), px(10.)),
+        pressed_button: held.then_some(MouseButton::Left),
+        modifiers: Default::default(),
+    };
+    let mut press = BarPress::default();
+    assert!(!press.becomes_drag(&moved(50., true)), "no press on the bar, no drag");
+    press.begin(point(px(10.), px(10.)));
+    assert!(!press.becomes_drag(&moved(12., true)), "a hand is never quite still");
+    assert!(press.becomes_drag(&moved(16., true)));
+    assert!(!press.becomes_drag(&moved(30., true)), "one drag a press");
+    press.begin(point(px(10.), px(10.)));
+    assert!(!press.becomes_drag(&moved(30., false)), "let go out of sight");
+    assert!(!press.becomes_drag(&moved(40., true)), "and that press is over");
+}

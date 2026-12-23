@@ -119,6 +119,13 @@ versions may still break things).
 - **Pictures take their place at once.** The text no longer jumps while a
   document full of them opens, and only the ones near the page are kept
   unpacked in memory: forty large photos need some 700 MB less.
+- On Wayland and Windows a maximized or fullscreen window opens that way
+  again and still remembers its smaller size; on macOS a fullscreen one does.
+- **Windows:** the Maximize button also restores a maximized window.
+- **The titlebar behaves like one.** On Linux and macOS a double-click does
+  what it does in other windows, and on Linux a right-click opens the
+  window menu.
+- The editor menu opens under its button, not to the right of it.
 
 ### Changed
 - **Strop is built on the published GPUI 0.3**, no longer on a fork of Zed. The
@@ -126,6 +133,11 @@ versions may still break things).
   hyphenated word like “кто-то” may break after its hyphen. The download is
   about 5 MB bigger, for picture formats and SVG text that GPUI brings along.
 - **macOS 12 or later** is needed now; GPUI no longer draws on macOS 11.
+- On Linux the window buttons stand where the desktop puts them, and one the
+  desktop does not use is not shown: a stock GNOME shows the close button
+  alone.
+- Strop follows the system's "reduce motion" setting. `reduce_motion` in the
+  settings file, true or false, still has the last word.
 
 ## [0.3.2] — 2026-10-28
 

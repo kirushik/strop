@@ -919,7 +919,7 @@ impl Editor {
     // -- Flips ---------------------------------------------------------------
 
     pub(super) fn cr_flip_to(&mut self, target: usize, cx: &mut Context<Self>) {
-        let reduce = self.config.reduce_motion;
+        let reduce = self.config.reduces_motion();
         let Some(cr) = self.cold_read.as_mut() else { return };
         let last = cr.book.pages.len().saturating_sub(1);
         let target = target.min(last);

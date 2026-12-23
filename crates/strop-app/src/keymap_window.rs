@@ -210,6 +210,7 @@ impl Render for KeymapWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = window.bounds();
         let metrics = aux_window::metrics(window);
+        let close_on_left = crate::desktop::close_on_left(cx);
         let client = metrics.client;
         let vertical_inset = metrics.vertical_inset;
         let layout = allocate_layout(
@@ -234,6 +235,7 @@ impl Render for KeymapWindow {
                     Some(div().text_size(px(10.)).text_color(rgb(0x716D66))
                         .child("PHYSICAL KEYS")),
                     client,
+                    close_on_left,
                     "keymap-close",
                     "keymap-close",
                     move |_: &MouseDownEvent, window, cx| {
