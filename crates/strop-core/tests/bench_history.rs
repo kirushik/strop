@@ -27,8 +27,8 @@ fn bench_history_new_flow() {
     let states = strop_core::Store::materialize_checkpoint_states(&bytes);
     eprintln!("backfill walk: {:?} for {} states", t.elapsed(), states.len());
     let t = Instant::now();
-    for (ix, state) in states {
-        store.set_checkpoint_state(ix, state);
+    for (checkpoint, state) in states {
+        store.set_checkpoint_state(&checkpoint, state);
     }
     eprintln!("write-back: {:?}", t.elapsed());
 

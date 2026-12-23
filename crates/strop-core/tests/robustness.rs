@@ -419,3 +419,46 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// One kind per line, whatever breaks the text holds and wherever an
+    /// edit falls among them — between a CR and its LF included — for the
+    /// live document, its undo, and the replayed past alike.
+    #[test]
+    fn blocks_and_lines_stay_in_step_over_every_break(
+        start in proptest::collection::vec(broken_piece(), 0..8),
+        edits in proptest::collection::vec(
+            (0usize..24, 0usize..24, proptest::collection::vec(broken_piece(), 0..3)), 1..16),
+    ) {
+        let start = start.concat();
+        let lines = |text: &str| strop_core::lines::split(text).count();
+        let mut doc = Document::new(&start, SpanSet::default(), BlockMap::new(lines(&start)));
+        for (a, b, text) in &edits {
+            let len = doc.rope().len_chars();
+            let (a, b) = (*a.min(b), *a.max(b));
+            let (a, b) = (a.min(len), b.min(len));
+            let range = doc.char_to_byte(a)..doc.char_to_byte(b);
+            doc.edit_bytes_coalescing(range, &text.concat());
+            prop_assert_eq!(doc.blocks().len(), doc.rope().len_lines());
+            prop_assert_eq!(doc.blocks().len(), lines(&doc.text()));
+        }
+        let mut past = strop_core::journal::ReplayDoc::new(
+            &start, SpanSet::default(), BlockMap::new(lines(&start)), 0);
+        past.advance(doc.journal(), i64::MAX);
+        prop_assert_eq!(past.text(), doc.text());
+        prop_assert_eq!(past.blocks.len(), past.rope.len_lines());
+        while doc.undo().is_some() {
+            prop_assert_eq!(doc.blocks().len(), doc.rope().len_lines());
+        }
+        prop_assert_eq!(doc.text(), start);
+    }
+}
+
+fn broken_piece() -> impl Strategy<Value = &'static str> {
+    prop_oneof![
+        Just("a"), Just("ж "), Just("\n"), Just("\r"), Just("\r\n"),
+        Just("\u{2028}"), Just("\u{85}"),
+    ]
+}

@@ -7,6 +7,69 @@ versions may still break things).
 
 ## [Unreleased]
 
+### Fixed
+- **A document changed elsewhere is merged, not overwritten.** If a sync
+  service or another computer writes to a document that is open here, the
+  next save brings both sides' words together: text, formatting, notes,
+  Scraps and graveyard. The titlebar says so, and the other version stays
+  whole in History. A file that has nothing in common with this document is
+  left alone, and this one goes on as a "separate copy" beside it. (A
+  "conflicted copy" that the service itself puts beside the document is a
+  file of its own, and stays one.)
+- Two versions that turned the same line into different things (a heading
+  here, a quote there) keep this window's, and the other version is in
+  History.
+- **One window per document holds up**: across a rename, across two launches
+  at the same instant, and before a new document's first save.
+- **Export as Markdown** asks before replacing a file it did not write — most
+  often the very `.md` the document was imported from.
+- Exported pictures never replace a file already in the `.assets` folder, and
+  renaming a document never replaces one that appears under the new name at
+  that moment.
+- An uncaptioned picture no longer vanishes when the words beside it are set
+  aside, put back or moved home, when it is alone in Scraps, or when its
+  caption is given a `# `.
+- Undoing a heading, bold or note change counts as a change: closing right
+  after it could keep the undone version in the file.
+- **Save a Copy** of a Markdown file that has not been edited yet has its
+  text in it; the copy was blank.
+- Saving works on a Mac's network shares and in VirtualBox shared folders,
+  where every save reported a failure. On Windows, documents from the oldest
+  versions of Strop can be saved again.
+- Flatpak before 1.13 threw away undo and recovery copies at quit.
+- Looking at an older version, no command changes the present text any more.
+  Footnote, Send to the Graveyard, Replace, Add Margin Note, Backspace on a
+  heading and composed input (dead keys included) all could.
+- **Insert Footnote** no longer deletes the selected words; the number lands
+  after them. With Scraps in the document, the definition stays with the
+  piece, so it is exported too.
+- **Styles stay on their own paragraphs after a hard line break.** One break
+  from imported Markdown (or text pasted from a PDF or an old Mac) shifted
+  every heading, list and picture below it by a paragraph on the page, in
+  History and in Compare. A hard break now also looks like one: a new line
+  with no paragraph gap.
+- **Documents no longer balloon as you write.** The undo history was written
+  into the file whole on every autosave: a few hours on a short essay could
+  make megabytes. It now waits in Strop's own state folder, so undo after a
+  reopen works as before on this computer, and does not travel with the file.
+- **Replace All** replaces every match, not the first 500, and one undo takes
+  it all back. A bold word stays bold when it is replaced.
+- Deleting a whole heading, quote or list item no longer turns the paragraph
+  below into one.
+- Sending the words just above an uncaptioned picture to the graveyard no
+  longer deletes the picture with them.
+- **Windows: updates install again.** Versions 0.3.0 to 0.3.2 fail while
+  staging every update. The copy you have can't fix itself: download this
+  version by hand once.
+- Typing with an input method or a dead key over a long selection sends the
+  selected words to the graveyard, as plain typing does. The caret inside
+  the text being composed lands where the input method puts it.
+- Moving the caret across a hard line break from imported Markdown no longer
+  crashes, nor does setting that line aside.
+- A copy can be saved even when the document itself cannot be.
+- Saving follows a symlinked document and keeps its file permissions.
+- Escape closes the "could not be saved" dialog.
+
 ## [0.3.2] — 2026-10-28
 
 A hotfix: Strop opens on macOS again, and the dependencies step past this
