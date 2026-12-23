@@ -391,6 +391,38 @@ fn the_longer_timeline_carries_on() {
     assert_eq!(replay.text(), ours.text());
 }
 
+/// The other computer's clock runs an hour ahead, so everything typed here
+/// after the merge falls on one moment. It still comes after the merged
+/// version, and History shows it.
+#[test]
+fn words_typed_after_a_merge_follow_it_whatever_the_clocks_say() {
+    for notes in [false, true] {
+        let (path, mut ours, mut theirs) = two(&format!("clocks-{notes}"), "base", |_| {});
+        theirs.write("base", "a whole day of writing, base");
+        for run in &mut theirs.document.journal_mut().runs {
+            run.t0 += 3_600_000;
+            run.t1 += 3_600_000;
+        }
+        if notes {
+            theirs.document.add_note(0..1, "hers".into(), 3);
+        }
+        theirs.save().unwrap();
+        ours.write("", "!");
+        ours.save_merging();
+        ours.write("", " more");
+        ours.save().unwrap();
+
+        let again = Window::open(&path);
+        let anchor = again.store.checkpoints().pop().unwrap();
+        assert_eq!(anchor.name, MERGED);
+        let (journal, state) = (again.document.journal(), anchor.state.clone().unwrap());
+        let mut replay = crate::journal::ReplayDoc::new(
+            &state.text, state.spans, state.blocks, journal.runs_until(anchor.timestamp_ms()));
+        replay.advance(journal, i64::MAX);
+        assert_eq!(replay.text(), "a whole day of writing, base! more", "notes: {notes}");
+    }
+}
+
 /// Nothing was written here: the window just catches up, and History gets
 /// no entry about it.
 #[test]

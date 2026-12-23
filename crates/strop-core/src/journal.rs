@@ -236,7 +236,10 @@ impl Journal {
         if self.paused || (op.delete == 0 && op.insert.is_empty()) {
             return;
         }
-        let t = self.clamp(t);
+        // Strictly after every event, as events are after every run: a merge
+        // or a restore leaves a version at its event's moment, and replay
+        // from there takes a run of that same moment for already applied.
+        let t = self.clamp(t).max(self.events.last().map_or(i64::MIN, |e| e.t() + 1));
         if self.open
             && let Some(last) = self.runs.last_mut()
         {
@@ -347,7 +350,8 @@ impl Journal {
     /// Two versions became one at `t` (store/merge.rs). `was` is this
     /// timeline's own margin, `now` the merged one, `id` its new numbering:
     /// record what the other version brought, closed or removed, then where
-    /// every card stands in the merged text.
+    /// every card stands in the merged text. That last event is recorded for
+    /// an empty margin too: it keeps what is typed next after the merge.
     pub(crate) fn record_merge(
         &mut self,
         t: i64,
@@ -394,9 +398,7 @@ impl Journal {
                 CardDisposition::Anchored
             },
         }).collect::<Vec<_>>();
-        if !entries.is_empty() {
-            self.record_event(JournalEvent::CardsRebased { t, entries });
-        }
+        self.record_event(JournalEvent::CardsRebased { t, entries });
     }
 
     /// Index of the first run strictly after `t_ms` — `runs[..i]` is the
