@@ -123,7 +123,8 @@ actions!(
         SelectWordLeft, SelectWordRight, SelectParagraphUp, SelectParagraphDown, SelectAll, Home,
         End, SelectToHome, SelectToEnd, DocStart, DocEnd, SelectToDocStart, SelectToDocEnd,
         PageUp, PageDown, SelectPageUp, SelectPageDown, ScrollToStart, ScrollToEnd, ScrollPageUp,
-        ScrollPageDown, Newline, Copy, Cut, Paste, PastePlain,
+        ScrollPageDown, ToParagraphStart, ToParagraphEnd, SelectToParagraphStart,
+        SelectToParagraphEnd, Yank, Newline, Copy, Cut, Paste, PastePlain,
         Undo, Redo,
         ToggleStrong, ToggleEmphasis, ToggleUnderline, ToggleStrikethrough, ToggleHighlight,
         ToggleCode, Heading1, Heading2, Heading3, ToggleQuoteBlock, ToggleCodeBlock,
@@ -349,7 +350,8 @@ fn only_on_a_mac() -> Vec<KeyBinding> {
     vec![
         // One document, one window, one process: closing the one ends the
         // other, by the same door and with the same last save.
-        on("cmd-w", Box::new(Quit), None),
+        // Not in a sheet, which closes alone (aux_window.rs).
+        on("cmd-w", Box::new(Quit), Some("App")),
         on("cmd-m", Box::new(Minimize), None),
         on("cmd-h", Box::new(HideStrop), None),
         on("cmd-alt-h", Box::new(HideOthers), None),
@@ -366,6 +368,16 @@ fn only_on_a_mac() -> Vec<KeyBinding> {
         on("cmd-backspace", Box::new(CrRefuse), Some("ColdRead")),
         on("ctrl-k", Box::new(DeleteToLineEnd), Some("Editor")),
         on("ctrl-k", Box::new(CrRefuse), Some("ColdRead")),
+        on("ctrl-y", Box::new(Yank), Some("Editor")),
+        on("ctrl-y", Box::new(CrRefuse), Some("ColdRead")),
+        on("ctrl-a", Box::new(ToParagraphStart), Some("Editor")),
+        on("ctrl-a", Box::new(CrRefuse), Some("ColdRead")),
+        on("ctrl-e", Box::new(ToParagraphEnd), Some("Editor")),
+        on("ctrl-e", Box::new(CrRefuse), Some("ColdRead")),
+        on("ctrl-shift-a", Box::new(SelectToParagraphStart), Some("Editor")),
+        on("ctrl-shift-a", Box::new(CrRefuse), Some("ColdRead")),
+        on("ctrl-shift-e", Box::new(SelectToParagraphEnd), Some("Editor")),
+        on("ctrl-shift-e", Box::new(CrRefuse), Some("ColdRead")),
     ]
 }
 
@@ -1189,19 +1201,40 @@ impl Editor {
         self.backspace(&Backspace, window, cx);
     }
 
-    /// ctrl-k on a Mac: to the end of the paragraph, or its break.
+    /// ctrl-k on a Mac: to the end of the paragraph, or its break. Ctrl-y
+    /// gives it back.
     fn delete_to_line_end(
         &mut self,
         _: &DeleteToLineEnd,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only(cx) {
+            return;
+        }
         let cursor = self.cursor_offset();
         let (_, end) = self.paragraph_bounds(cursor);
-        if !self.read_only(cx) && self.image_sel.is_none() && self.selected_range.is_empty() && end > cursor {
+        if self.image_sel.is_none() && self.selected_range.is_empty() && end > cursor {
             self.select_to(end, cx);
         }
+        let range = if self.selected_range.is_empty() {
+            cursor..self.next_boundary(cursor)
+        } else {
+            self.selected_range.clone()
+        };
+        let (killed, before) = (self.doc.slice_bytes(range), self.doc.len_bytes());
         self.delete(&Delete, window, cx);
+        if self.doc.len_bytes() < before {
+            cx.set_global(crate::text_field::Killed(killed));
+        }
+    }
+
+    fn yank(&mut self, _: &Yank, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.read_only(cx)
+            && let Some(killed) = cx.try_global::<crate::text_field::Killed>().cloned()
+        {
+            self.apply_replace(None, &killed.0, false, true, cx);
+        }
     }
 
     /// DESIGN §0.6 law 2: Esc dismisses exactly the TOPMOST layer, one per
@@ -2078,6 +2111,11 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::select_to_doc_start))
                     .on_action(cx.listener(Self::select_to_doc_end))
                     .on_action(cx.listener(Self::page_up))
+                    .on_action(cx.listener(Self::paragraph_start))
+                    .on_action(cx.listener(Self::paragraph_end))
+                    .on_action(cx.listener(Self::select_to_paragraph_start))
+                    .on_action(cx.listener(Self::select_to_paragraph_end))
+                    .on_action(cx.listener(Self::yank))
                     .on_action(cx.listener(Self::scroll_to_start))
                     .on_action(cx.listener(Self::scroll_to_end))
                     .on_action(cx.listener(Self::scroll_page_up))

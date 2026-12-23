@@ -211,12 +211,10 @@ impl Editor {
         } else {
             self.selected_range.start
         };
+        let anchor = self.place_on_page(anchor);
         let offset = self.clamp_to_region(anchor, offset);
-        if self.selection_reversed {
-            self.selected_range.start = offset;
-        } else {
-            self.selected_range.end = offset;
-        }
+        self.selected_range =
+            if self.selection_reversed { offset..anchor } else { anchor..offset };
         if self.selected_range.end < self.selected_range.start {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
@@ -252,12 +250,19 @@ impl Editor {
         }
     }
 
+    /// `offset`, or the nearest place before it that the page has: the caret
+    /// comes to a shorter past from where it was in the present.
+    fn place_on_page(&self, offset: usize) -> usize {
+        self.history_preview.as_ref().map_or(offset, |p| p.text.floor_char_boundary(offset))
+    }
+
     pub(super) fn page_len(&self) -> usize {
         self.history_preview.as_ref().map_or_else(|| self.doc.len_bytes(), |p| p.text.len())
     }
 
     /// Start/end of the *paragraph* (rope line) containing `offset`.
     pub(super) fn paragraph_bounds(&self, offset: usize) -> (usize, usize) {
+        let offset = self.place_on_page(offset);
         self.on_page(|doc| paragraph_bounds_in(doc, offset.min(doc.len_bytes())))
     }
 
@@ -279,6 +284,7 @@ impl Editor {
     }
 
     pub(super) fn previous_boundary(&self, offset: usize) -> usize {
+        let offset = self.place_on_page(offset);
         if offset == 0 {
             return 0;
         }
@@ -293,6 +299,7 @@ impl Editor {
     }
 
     pub(super) fn next_boundary(&self, offset: usize) -> usize {
+        let offset = self.place_on_page(offset);
         let len = self.page_len();
         if offset >= len {
             return len;
@@ -308,26 +315,31 @@ impl Editor {
     }
 
     pub(super) fn previous_word_boundary(&self, offset: usize) -> usize {
+        let offset = self.place_on_page(offset);
         self.on_page(|doc| previous_word_boundary(doc, offset))
     }
 
     pub(super) fn next_word_boundary(&self, offset: usize) -> usize {
+        let offset = self.place_on_page(offset);
         self.on_page(|doc| next_word_boundary(doc, offset))
     }
 
     /// GTK/Windows paragraph motion: to start of current paragraph, or of
     /// the previous one when already at a start.
     pub(super) fn previous_paragraph_boundary(&self, offset: usize) -> usize {
+        let offset = self.place_on_page(offset);
         self.on_page(|doc| previous_paragraph_boundary_in(doc, offset))
     }
 
     /// To end of current paragraph, or of the next one when already at an end.
     pub(super) fn next_paragraph_boundary(&self, offset: usize) -> usize {
+        let offset = self.place_on_page(offset);
         self.on_page(|doc| next_paragraph_boundary_in(doc, offset))
     }
 
     /// Word-bound segment containing `offset` (for double-click selection).
     pub(super) fn word_range_at(&self, offset: usize) -> Range<usize> {
+        let offset = self.place_on_page(offset);
         let (start, end) = self.paragraph_bounds(offset);
         if start == end {
             return start..end;
@@ -590,6 +602,33 @@ impl Editor {
         let (_, (end, affinity)) = self.visual_line_bounds(self.cursor_offset());
         self.goal_x = None;
         self.extend_cursor(end, affinity, cx);
+    }
+
+    /// A Mac's ctrl-a and ctrl-e go by the paragraph, however it is wrapped.
+    pub(super) fn paragraph_start(&mut self, _: &ToParagraphStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.paragraph_bounds(self.cursor_offset()).0, cx);
+    }
+
+    pub(super) fn paragraph_end(&mut self, _: &ToParagraphEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.paragraph_bounds(self.cursor_offset()).1, cx);
+    }
+
+    pub(super) fn select_to_paragraph_start(
+        &mut self,
+        _: &SelectToParagraphStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(self.paragraph_bounds(self.cursor_offset()).0, cx);
+    }
+
+    pub(super) fn select_to_paragraph_end(
+        &mut self,
+        _: &SelectToParagraphEnd,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(self.paragraph_bounds(self.cursor_offset()).1, cx);
     }
 
     pub(super) fn doc_start(&mut self, _: &DocStart, _: &mut Window, cx: &mut Context<Self>) {

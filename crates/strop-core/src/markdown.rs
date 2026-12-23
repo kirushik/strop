@@ -127,6 +127,9 @@ struct Step {
     attrs: Vec<InlineAttr>,
 }
 
+/// How many formats `rank` tells apart.
+const FORMATS: usize = 8;
+
 /// Outermost first, when two formats begin and end together.
 fn rank(attr: &InlineAttr) -> u8 {
     match attr {
@@ -177,9 +180,13 @@ fn steps_of(line: &str, base: usize, spans: &SpanSet) -> Vec<Step> {
         });
         if let Some(id) = id {
             step.attrs.retain(|a| *a != InlineAttr::Code);
-            if joined.last().is_some_and(|last| last.attrs == step.attrs) {
+            // One marker, whatever formatting begins or ends inside it.
+            let same = InlineAttr::FootnoteRef(id.clone());
+            if joined.last().is_some_and(|last| last.attrs.contains(&same)) {
                 continue;
             }
+            // A link cannot hold one: it ends before, and goes on after.
+            step.attrs.retain(|a| !matches!(a, InlineAttr::Link(_)));
             step.words = id;
         }
         joined.push(step);
@@ -236,6 +243,10 @@ fn write_steps(steps: &[Step], how: Emphases, place: Place) -> String {
             if open == "[" && out.ends_with('!') {
                 out.insert(out.len() - 1, '\\'); // or it would be a picture
             }
+            // "[^1][" begins a link by name; something of no width between.
+            if open == "[" && out.ends_with(']') && i > 0 && reference(&steps[i - 1]) {
+                out.push_str("<u></u>");
+            }
             out.push_str(&open);
             stack.push(attr.clone());
         }
@@ -264,7 +275,9 @@ fn write_steps(steps: &[Step], how: Emphases, place: Place) -> String {
             } else if out.is_empty() && place != Place::Slot && c == '\t' {
                 out.push_str("&#9;");
             } else {
-                if acts(c, words.get(i + 1).copied()) || opener == Some(i) || last_hash {
+                // "[^1]:" would be the footnote itself, "[^1](…)" a link.
+                let joins = matches!(c, ':' | '(') && i > 0 && reference(&steps[i - 1]);
+                if acts(c, words.get(i + 1).copied()) || opener == Some(i) || last_hash || joins {
                     out.push('\\');
                 }
                 out.push(c);
@@ -533,7 +546,8 @@ impl Pairs {
     fn find(md: &str, events: &[Sourced]) -> Self {
         use pulldown_cmark::{Event, Tag, TagEnd};
         let mut found = Self::default();
-        let mut open_tags: Vec<(usize, InlineAttr)> = Vec::new();
+        // By format, so that a tag nobody closes costs its neighbours nothing.
+        let mut open_tags: [Vec<usize>; FORMATS] = Default::default();
         let mut open_mark: Option<usize> = None;
         let mut raw = 0usize; // inside a picture or a code block
         let mut read_to = 0usize;
@@ -548,15 +562,14 @@ impl Pairs {
                     TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
                 ) => {}
                 Event::Start(_) | Event::End(_) => {
-                    open_tags.clear();
+                    open_tags.iter_mut().for_each(Vec::clear);
                     open_mark = None;
                 }
                 Event::SoftBreak | Event::HardBreak => open_mark = None,
                 Event::InlineHtml(tag) if raw == 0 => match format_of(tag) {
-                    Some((attr, true)) => open_tags.push((ix, attr)),
+                    Some((attr, true)) => open_tags[rank(&attr) as usize].push(ix),
                     Some((attr, false)) => {
-                        if let Some(at) = open_tags.iter().rposition(|(_, a)| *a == attr) {
-                            let (opened, _) = open_tags.remove(at);
+                        if let Some(opened) = open_tags[rank(&attr) as usize].pop() {
                             found.tags.insert(opened, (attr.clone(), true));
                             found.tags.insert(ix, (attr, false));
                         }
@@ -607,8 +620,8 @@ struct Import {
     /// a picture and nothing else is never one of its own; an item, a
     /// heading or a note is, even with no words (`true`).
     pending: Option<(BlockKind, bool)>,
-    /// Formatting begun and not ended, and where.
-    open: Vec<(usize, InlineAttr)>,
+    /// Formatting begun and not ended, and where, by `rank`.
+    open: [Vec<(usize, InlineAttr)>; FORMATS],
 }
 
 impl Import {
@@ -616,8 +629,10 @@ impl Import {
         self.pending = None;
         if !self.kinds.is_empty() {
             // Formatting that has covered nothing yet starts in this block.
-            for (start, _) in self.open.iter_mut().filter(|(start, _)| *start == self.chars) {
-                *start += 1;
+            for open in &mut self.open {
+                for (start, _) in open.iter_mut().rev().take_while(|(at, _)| *at == self.chars) {
+                    *start += 1;
+                }
             }
             self.text.push(separator);
             self.chars += 1;
@@ -674,19 +689,24 @@ impl Import {
         }
     }
 
-    fn end(&mut self, ends: impl Fn(&InlineAttr) -> bool) {
-        if let Some(ix) = self.open.iter().rposition(|(_, attr)| ends(attr)) {
-            let (start, attr) = self.open.remove(ix);
-            if start < self.chars {
-                self.spans.add(start..self.chars, attr);
-            }
+    fn start(&mut self, attr: InlineAttr) {
+        self.open[rank(&attr) as usize].push((self.chars, attr));
+    }
+
+    /// The last format of this one's kind ends here.
+    fn end(&mut self, kind: &InlineAttr) {
+        if let Some((start, attr)) = self.open[rank(kind) as usize].pop()
+            && start < self.chars
+        {
+            self.spans.add(start..self.chars, attr);
         }
     }
 }
 
 /// Markdown -> document state. Lossy where the schema is deliberately
-/// smaller than Markdown; what it has no form for (tables, raw HTML) comes
-/// in as visible literal text — never silently dropped.
+/// smaller than Markdown: a link's title, the number a list starts at and
+/// an address nothing refers to are not kept. What it has no form for
+/// (tables, raw HTML) comes in as visible literal text.
 pub fn from_markdown(md: &str) -> (String, SpanSet, BlockMap) {
     use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -695,6 +715,10 @@ pub fn from_markdown(md: &str) -> (String, SpanSet, BlockMap) {
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_TABLES;
     let events: Vec<Sourced> = Parser::new_ext(md, options).into_offset_iter().collect();
     let pairs = Pairs::find(md, &events);
+    let notes: Vec<String> = events.iter().filter_map(|(event, _)| match event {
+        Event::Start(Tag::FootnoteDefinition(id)) => Some(id.to_string()),
+        _ => None,
+    }).collect();
 
     let mut to = Import::default();
     let mut quote = 0usize;
@@ -818,7 +842,7 @@ pub fn from_markdown(md: &str) -> (String, SpanSet, BlockMap) {
                 // re-parse the inline syntax the exporter flattened into it
                 // onto the image block's own line — the caption IS the line
                 // — so Strop↔Strop round-trips whole.
-                let (caption, spans) = caption_from_title(&title);
+                let (caption, spans) = caption_with_notes(&title, &notes);
                 let base = to.chars;
                 to.words(&caption);
                 for s in spans.spans() {
@@ -827,18 +851,16 @@ pub fn from_markdown(md: &str) -> (String, SpanSet, BlockMap) {
                 to.pending = Some((leaf.clone(), false));
                 after_picture = true;
             }
-            Event::Start(Tag::Emphasis) => to.open.push((to.chars, InlineAttr::Emphasis)),
-            Event::Start(Tag::Strong) => to.open.push((to.chars, InlineAttr::Strong)),
-            Event::Start(Tag::Strikethrough) => {
-                to.open.push((to.chars, InlineAttr::Strikethrough))
-            }
+            Event::Start(Tag::Emphasis) => to.start(InlineAttr::Emphasis),
+            Event::Start(Tag::Strong) => to.start(InlineAttr::Strong),
+            Event::Start(Tag::Strikethrough) => to.start(InlineAttr::Strikethrough),
             Event::Start(Tag::Link { dest_url, .. }) => {
-                to.open.push((to.chars, InlineAttr::Link(dest_url.to_string())))
+                to.start(InlineAttr::Link(dest_url.to_string()))
             }
-            Event::End(TagEnd::Emphasis) => to.end(|a| *a == InlineAttr::Emphasis),
-            Event::End(TagEnd::Strong) => to.end(|a| *a == InlineAttr::Strong),
-            Event::End(TagEnd::Strikethrough) => to.end(|a| *a == InlineAttr::Strikethrough),
-            Event::End(TagEnd::Link) => to.end(|a| matches!(a, InlineAttr::Link(_))),
+            Event::End(TagEnd::Emphasis) => to.end(&InlineAttr::Emphasis),
+            Event::End(TagEnd::Strong) => to.end(&InlineAttr::Strong),
+            Event::End(TagEnd::Strikethrough) => to.end(&InlineAttr::Strikethrough),
+            Event::End(TagEnd::Link) => to.end(&InlineAttr::Link(String::new())),
             Event::Code(code) => {
                 to.settle();
                 let start = to.chars;
@@ -851,9 +873,9 @@ pub fn from_markdown(md: &str) -> (String, SpanSet, BlockMap) {
                     to.words(&words[from..at - range.start]);
                     from = at - range.start + 2;
                     if opens {
-                        to.open.push((to.chars, InlineAttr::Highlight));
+                        to.start(InlineAttr::Highlight);
                     } else {
-                        to.end(|a| *a == InlineAttr::Highlight);
+                        to.end(&InlineAttr::Highlight);
                     }
                 }
                 let rest = &words[from..];
@@ -865,8 +887,8 @@ pub fn from_markdown(md: &str) -> (String, SpanSet, BlockMap) {
                 None => to.words(&source),
             },
             Event::InlineHtml(tag) => match pairs.tags.get(&ix) {
-                Some((attr, true)) => to.open.push((to.chars, attr.clone())),
-                Some((attr, false)) => to.end(|a| a == attr),
+                Some((attr, true)) => to.start(attr.clone()),
+                Some((attr, false)) => to.end(attr),
                 None if is_line_tag(&tag) => to.line('\u{2028}'),
                 None => to.words(&tag),
             },
@@ -900,6 +922,12 @@ pub fn from_markdown(md: &str) -> (String, SpanSet, BlockMap) {
 /// our grammar; a foreign multi-line title soft-wraps to spaces, as does
 /// any block structure a foreign title smuggles in.
 pub fn caption_from_title(title: &str) -> (String, SpanSet) {
+    caption_with_notes(title, &[])
+}
+
+/// `notes` are the footnotes of the document around it: a reference is only
+/// one when something stands at its number.
+fn caption_with_notes(title: &str, notes: &[String]) -> (String, SpanSet) {
     if title.is_empty() {
         return (String::new(), SpanSet::default());
     }
@@ -923,8 +951,17 @@ pub fn caption_from_title(title: &str) -> (String, SpanSet) {
     };
     // Behind a full stop, nothing the title begins with can open a block:
     // "1986. Paris" is a caption, not the item of a list.
-    let oneline = format!(".{}", flatten_breaks(title, true));
-    let (text, spans, _) = from_markdown(&oneline);
+    let mut source = format!(".{}", flatten_breaks(title, true));
+    let called = |id: &&String| title.contains(&format!("[^{id}]"));
+    let mut added = 0;
+    for id in notes.iter().filter(called) {
+        source.push_str(&format!("\n\n[^{id}]: x"));
+        added += 1;
+    }
+    let (mut text, spans, _) = from_markdown(&source);
+    for _ in 0..added {
+        text.truncate(text.rfind('\n').unwrap_or(text.len()));
+    }
     let mut own = SpanSet::default();
     for s in spans.spans().iter().filter(|s| s.range.end > 1) {
         own.add(s.range.start.max(1) - 1..s.range.end - 1, s.attr.clone());
@@ -1325,6 +1362,42 @@ mod tests {
         }]);
         let md = to_markdown("", &SpanSet::default(), &blocks);
         assert_eq!(md, "![plain](asset:abc.png)\n");
+    }
+
+    #[test]
+    fn a_footnote_reference_is_one_whatever_it_wears() {
+        let note = |id: &str| BlockKind::FootnoteDef { id: id.into() };
+        let mut spans = SpanSet::default();
+        spans.add(0..2, InlineAttr::FootnoteRef("10".into()));
+        spans.add(1..2, InlineAttr::Underline);
+        let kinds = BlockMap::from_kinds(vec![BlockKind::Paragraph, note("10")]);
+        let (text, _, _) = from_markdown(&to_markdown("10\nnote", &spans, &kinds));
+        assert_eq!(text, "10\nnote");
+
+        // In a caption too, which is read apart from the rest.
+        let mut spans = SpanSet::default();
+        spans.add(3..4, InlineAttr::FootnoteRef("1".into()));
+        let picture = BlockKind::Image { src: "a.png".into(), alt: String::new() };
+        let kinds = BlockMap::from_kinds(vec![picture, note("1")]);
+        let (text, back, _) = from_markdown(&to_markdown("cap1\nnote", &spans, &kinds));
+        assert_eq!(text, "cap1\nnote");
+        assert!(back.covers(3..4, &InlineAttr::FootnoteRef("1".into())));
+    }
+
+    /// Both of these took the square of their length.
+    #[test]
+    fn tags_nobody_closes_cost_no_more_than_words() {
+        const N: usize = 100_000;
+        let of = |parts: &[&str]| format!("x{}", parts.iter().map(|p| p.repeat(N)).collect::<String>());
+        for md in [
+            of(&["<b>", "</u>"]),
+            of(&["<b>", "<u>", "</b>", "</u>"]),
+        ] {
+            let start = std::time::Instant::now();
+            from_markdown(&md);
+            let took = start.elapsed();
+            assert!(took.as_secs() < 5, "{}…: {took:?}", &md[..20]);
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ fn park(editor: &mut Editor, past: &str) {
         inserts: Vec::new(),
         deletes: Vec::new(),
         spans_bytes: Vec::new(),
-        kinds: vec![BlockKind::default()],
+        kinds: vec![BlockKind::default(); strop_core::lines::split(past).count()],
         boundary: None,
         page: Default::default(),
     });
@@ -57,6 +57,7 @@ fn no_editing_command_reaches_the_live_text_from_the_past(cx: &mut gpui::TestApp
         ("newline", Box::new(Newline)),
         ("cut", Box::new(Cut)),
         ("paste", Box::new(Paste)),
+        ("yank", Box::new(Yank)),
     ]);
     let mut leaks = Vec::new();
     for (label, action) in actions {
@@ -905,6 +906,94 @@ fn a_rename_that_works_takes_the_bad_news_back(cx: &mut gpui::TestAppContext) {
     });
 }
 
+/// Asked of GPUI itself, in the places as they are nested.
+#[test]
+fn on_a_mac_a_sheet_closes_without_the_app() {
+    let keymap = gpui::Keymap::new(bindings(Os::Mac));
+    let does = |chord: &str, places: &[&str]| {
+        let stack: Vec<_> = places.iter().map(|p| gpui::KeyContext::parse(p).unwrap()).collect();
+        let (found, _) = keymap.bindings_for_input(&[gpui::Keystroke::parse(chord).unwrap()], &stack);
+        found.first().map(|b| b.action().name().rsplit("::").next().unwrap().to_owned())
+    };
+    assert_eq!(does("cmd-w", &["AuxWindow"]).as_deref(), Some("EscapeMode"));
+    assert_eq!(does("cmd-w", &["App", "Editor"]).as_deref(), Some("Quit"));
+    assert_eq!(does("cmd-w", &["App", "ColdRead"]).as_deref(), Some("Quit"));
+    assert_eq!(does("ctrl-a", &["App", "Editor"]).as_deref(), Some("ToParagraphStart"));
+    assert_eq!(does("cmd-left", &["App", "Editor"]).as_deref(), Some("Home"));
+}
+
+/// GPUI reports ⇧8 as whatever it types, "(" in Berlin and "*" in Boston.
+#[test]
+fn on_a_mac_no_chord_depends_on_the_digits_signs() {
+    for binding in bindings(Os::Mac) {
+        let key = binding.keystrokes()[0].inner().clone();
+        let digit = key.modifiers.shift && key.key.chars().all(|c| c.is_ascii_digit());
+        assert!(!digit && !"!@#$%^&*()".contains(&key.key), "{}", key.unparse());
+    }
+}
+
+#[gpui::test]
+fn the_caret_walks_a_past_shorter_than_the_present(cx: &mut gpui::TestAppContext) {
+    let walks: Vec<Box<dyn gpui::Action>> = vec![
+        Box::new(Left), Box::new(Right), Box::new(WordLeft), Box::new(WordRight),
+        Box::new(ParagraphUp), Box::new(ParagraphDown), Box::new(SelectLeft),
+        Box::new(SelectWordLeft), Box::new(SelectWordRight), Box::new(SelectParagraphUp),
+        Box::new(SelectParagraphDown), Box::new(Home), Box::new(End), Box::new(Up),
+        Box::new(Down), Box::new(SelectToHome), Box::new(SelectToDocEnd), Box::new(Copy),
+        Box::new(ToParagraphStart), Box::new(SelectToParagraphEnd), Box::new(DeleteToLineEnd),
+    ];
+    for past in ["one", "", "три слова", "a\u{2028}é"] {
+        for walk in &walks {
+            let (editor, window) = cx.add_window_view(|window, cx| {
+                let editor = Editor::new(cx, "one two three", SpanSet::default(), BlockMap::default());
+                window.focus(&editor.focus_handle, cx);
+                editor
+            });
+            window.run_until_parked();
+            editor.update_checked(window, |editor, cx| {
+                editor.move_to(7, cx);
+                park(editor, past);
+                editor.strip.parked = false; // plain arrows walk the text
+                cx.notify();
+            });
+            window.update(|window, cx| window.dispatch_action(walk.boxed_clone(), cx));
+            window.run_until_parked();
+            editor.read_with(window, |editor, _| {
+                let range = editor.selected_range.clone();
+                assert_eq!(editor.doc.text(), "one two three");
+                assert!(
+                    range == (7..7) || past.get(range.clone()).is_some(),
+                    "{} in {past:?}: {range:?}", walk.name()
+                );
+            });
+        }
+    }
+}
+
+/// What ctrl-k takes, ctrl-y gives back, here or in a note.
+#[gpui::test]
+fn what_a_mac_kills_it_can_yank(cx: &mut gpui::TestAppContext) {
+    let dir = home("kill-yank");
+    let editor = stored(cx, &dir.join("essay.strop"));
+    in_window(cx, &editor, |editor, window, cx| {
+        editor.doc.edit_bytes(0..0, "alpha beta\ngamma");
+        editor.move_to(6, cx);
+        editor.delete_to_line_end(&DeleteToLineEnd, window, cx);
+        assert_eq!(editor.doc.text(), "alpha \ngamma");
+        editor.move_to(0, cx);
+        editor.yank(&Yank, window, cx);
+        assert_eq!(editor.doc.text(), "betaalpha \ngamma");
+        // Nothing to take at the very end: the last one stays.
+        editor.move_to(editor.doc.len_bytes(), cx);
+        editor.delete_to_line_end(&DeleteToLineEnd, window, cx);
+        editor.yank(&Yank, window, cx);
+        assert_eq!(editor.doc.text(), "betaalpha \ngammabeta");
+        park(editor, "the past");
+        editor.yank(&Yank, window, cx);
+        assert_eq!(editor.doc.text(), "betaalpha \ngammabeta");
+    });
+}
+
 #[gpui::test]
 fn looking_around_leaves_the_caret(cx: &mut gpui::TestAppContext) {
     let text = "a line\n".repeat(400);
@@ -972,7 +1061,7 @@ fn the_keymap_never_contradicts_itself() {
                 "{os:?}: {chord} in {place}: {before:?} and {action}"
             );
         }
-        let pierce = ["RenameDocument", "NewDocument", "OpenFile", "ReadItCold"];
+        let pierce = ["RenameDocument", "NewDocument", "OpenFile", "ReadItCold", "strop::Quit"];
         for ((chord, place), action) in &does {
             if ["App", "Editor"].contains(&place.as_str())
                 && !pierce.iter().any(|p| action.ends_with(p))

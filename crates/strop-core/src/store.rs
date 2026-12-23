@@ -198,6 +198,16 @@ fn import_failure(error: loro::LoroError) -> io::Error {
     io::Error::new(kind, error.to_string())
 }
 
+/// Is this an unfinished file, or one with nothing `doc` does not have?
+fn adds_nothing(doc: &LoroDoc, bytes: &[u8]) -> bool {
+    let left = LoroDoc::new();
+    left.config_text_style(style_config());
+    match left.import(bytes) {
+        Ok(_) => left.oplog_vv() <= doc.oplog_vv(),
+        Err(e) => import_failure(e).kind() == io::ErrorKind::InvalidData,
+    }
+}
+
 /// Everything a reopened document restores.
 pub struct Loaded {
     pub text: String,
@@ -1110,8 +1120,8 @@ impl Store {
         doc.config_text_style(style_config());
         match DiskCopy::read(&path) {
             Ok((mut disk, bytes)) => {
-                crate::disk::clear_half_written(&path);
                 doc.import(&bytes).map_err(import_failure)?;
+                crate::disk::settle_half_written(&path, |left| adds_nothing(&doc, left));
                 let source_schema = schema_version_of(&doc)?;
                 // The compatibility verdict comes FIRST, before anything can
                 // touch the disk. A refusal that has already written a backup
@@ -2084,6 +2094,32 @@ mod tests {
         assert_eq!(text_on_disk(&path), "two hours of work base");
         assert!(ours.save().is_err(), "and keep refusing on retry");
         assert_eq!(text_on_disk(&path), "two hours of work base");
+    }
+
+    /// The power goes when the new version is whole and not yet in place.
+    #[test]
+    fn a_save_cut_short_keeps_words_the_document_never_got() {
+        let path = born("cut-short", "base");
+        let old_bytes = fs::read(&path).unwrap();
+        let (store, _) = Store::open(&path).unwrap();
+        type_at_start(&store, "the last hour ");
+        store.save().unwrap();
+        let newer = fs::read(&path).unwrap();
+        let date = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        let leave = |id: &str, bytes: &[u8]| {
+            let file = path.with_file_name(format!("essay.strop.{id}.tmp"));
+            fs::write(&file, bytes).unwrap();
+            fs::File::options().write(true).open(&file).unwrap().set_modified(date).unwrap();
+        };
+        fs::write(&path, &old_bytes).unwrap();
+        leave("0123456789abcdef", &newer);
+        leave("1123456789abcdef", &newer[..newer.len() / 2]);
+        leave("2123456789abcdef", &old_bytes);
+        assert_eq!(text_on_disk(&path), "base");
+        assert!(crate::disk::half_written(&path).is_empty());
+        let kept = path.with_file_name("essay (recovered).strop");
+        assert_eq!(text_on_disk(&kept), "the last hour base");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
     }
 
     /// Two windows born on the same not-yet-existing path.

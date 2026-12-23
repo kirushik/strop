@@ -742,8 +742,18 @@ impl TextField {
         let end = line_end(&self.content, self.cursor);
         let to = if end == self.cursor { (end + 1).min(self.content.len()) } else { end };
         let range = if self.has_selection() { self.sel_range() } else { self.cursor..to };
+        // A secret stays where it is; it does not come out in the manuscript.
+        if !self.masked && !range.is_empty() {
+            cx.set_global(Killed(self.content[range.clone()].to_owned()));
+        }
         self.replace(range, "");
         cx.notify();
+    }
+
+    fn yank(&mut self, _: &FieldYank, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(killed) = cx.try_global::<Killed>().cloned() {
+            self.replace_text_in_range(None, &killed.0, window, cx);
+        }
     }
 
     fn copy(&mut self, _: &FieldCopy, _: &mut Window, cx: &mut Context<Self>) {
@@ -785,6 +795,13 @@ impl TextField {
     }
 }
 
+/// What ctrl-k took last, for ctrl-y: a Mac keeps it apart from the
+/// clipboard, one for all its fields (docs/keymap-baseline.md §10.6).
+#[derive(Clone)]
+pub(crate) struct Killed(pub(crate) String);
+
+impl gpui::Global for Killed {}
+
 actions!(
     text_field,
     [
@@ -797,6 +814,7 @@ actions!(
         FieldDeleteWord,
         FieldDeleteToLineStart,
         FieldDeleteToLineEnd,
+        FieldYank,
         FieldTab,
         FieldPaste,
         FieldCopy,
@@ -864,12 +882,18 @@ pub(crate) fn field_editing_bindings(os: Os, ctx: &'static str) -> Vec<KeyBindin
     ]
     .into_iter()
     .flatten()
-    .chain((os == Os::Mac).then(|| line_deletion(ctx)).into_iter().flatten())
+    .chain((os == Os::Mac).then(|| only_on_a_mac(ctx)).into_iter().flatten())
     .collect()
 }
 
-fn line_deletion(ctx: &'static str) -> [KeyBinding; 2] {
+fn only_on_a_mac(ctx: &'static str) -> [KeyBinding; 7] {
+    let to = |motion, select| Box::new(FieldMove { motion, select });
     [
+        keys::exactly("ctrl-a", to(Motion::LineStart, false), Some(ctx)),
+        keys::exactly("ctrl-e", to(Motion::LineEnd, false), Some(ctx)),
+        keys::exactly("ctrl-shift-a", to(Motion::LineStart, true), Some(ctx)),
+        keys::exactly("ctrl-shift-e", to(Motion::LineEnd, true), Some(ctx)),
+        keys::exactly("ctrl-y", Box::new(FieldYank), Some(ctx)),
         keys::exactly("cmd-backspace", Box::new(FieldDeleteToLineStart), Some(ctx)),
         keys::exactly("ctrl-k", Box::new(FieldDeleteToLineEnd), Some(ctx)),
     ]
@@ -1025,6 +1049,7 @@ impl Render for TextField {
             .on_action(cx.listener(Self::delete_word))
             .on_action(cx.listener(Self::delete_to_line_start))
             .on_action(cx.listener(Self::delete_to_line_end))
+            .on_action(cx.listener(Self::yank))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))

@@ -269,6 +269,36 @@ proptest! {
         }
     }
 
+    /// A reference to a footnote, in the middle of anything.
+    #[test]
+    fn a_footnote_reference_comes_back(
+        (before, after) in (prop_oneof![Just(String::new()), line()], prop_oneof![Just(String::new()), line()]),
+        host in kind().prop_filter("raw", |k| !matches!(k, BlockKind::CodeBlock { .. })),
+        seeds in proptest::collection::vec((0usize..14, 1usize..12, attr()), 0..3),
+    ) {
+        let host = match host {
+            BlockKind::ListItem { ordered, .. } => item(ordered, 0),
+            kind => kind,
+        };
+        let text = format!("{before}10{after}\nthe note");
+        let at = before.chars().count();
+        let words = at + 2 + after.chars().count();
+        let reference = InlineAttr::FootnoteRef("10".into());
+        let mut spans = SpanSet::default();
+        for (from, n, attr) in seeds {
+            // Code shows what it holds, a reference's source included.
+            if attr != InlineAttr::Code && from < words {
+                spans.add(from..(from + n).min(words), attr);
+            }
+        }
+        spans.add(at..at + 2, reference.clone());
+        let kinds = [host, BlockKind::FootnoteDef { id: "10".into() }];
+        let (text2, spans2, kinds2, md) = there_and_back(&text, &spans, &kinds);
+        prop_assert_eq!(&text2, &text, "words; md: {:?}", md);
+        prop_assert_eq!(&kinds2[..], &kinds[..], "kinds; md: {:?}", md);
+        prop_assert!(spans2.covers(at..at + 2, &reference), "md: {:?}", md);
+    }
+
     /// Any Markdown at all: once it is a document, it stays that document.
     #[test]
     fn foreign_markdown_settles_at_once(source in proptest::collection::vec(

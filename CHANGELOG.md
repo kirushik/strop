@@ -16,6 +16,8 @@ versions may still break things).
   left alone, and this one goes on as a "separate copy" beside it. (A
   "conflicted copy" that the service itself puts beside the document is a
   file of its own, and stays one.)
+- A save that a crash or a power cut stopped at the last step is kept: a day
+  later, words the document never got appear beside it as “(recovered)”.
 - Two computers saving into one shared folder at the same moment can no longer
   leave a half-written document there.
 - Two versions that turned the same line into different things (a heading
@@ -36,11 +38,11 @@ versions may still break things).
   renaming a document never replaces one that appears under the new name at
   that moment.
 - **macOS shortcuts are a Mac's.** ⌘ instead of ⌃, with ⌥ for words, ⌘ and
-  the arrows for lines and the document, the ⌃A/⌃E/⌃K layer, and ⌘W, ⌘M, ⌘H,
+  the arrows for lines and the document, the ⌃A/⌃E/⌃K/⌃Y layer, and ⌘W, ⌘M, ⌘H,
   ⌘Q and ⌘, as in any other app. Home, End and the page keys scroll and leave
   the caret alone. Where a plain swap would have run into the
   system: find and replace is ⌥⌘F, a margin note ⌥⌘M, history ⌘Y, a footnote
-  ⇧⌘F, a quote ⇧⌘9, the formatting menu ⌘T. Menus, tooltips, the keyboard
+  ⇧⌘F, a quote ⌥⌘B, lists ⌥⌘U and ⌥⌘O, the formatting menu ⌘T. Menus, tooltips, the keyboard
   map and the welcome guide show the shortcuts of the system they run on.
 - The welcome guide no longer describes an outline and an “End Session” that
   are gone.

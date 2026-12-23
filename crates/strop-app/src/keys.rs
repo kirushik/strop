@@ -18,8 +18,8 @@ pub const HERE: Os = if cfg!(target_os = "macos") { Os::Mac } else { Os::Other }
 /// Where a Mac does more than swap ctrl for cmd: the first chord is the one
 /// we show, the rest work too. An empty list is a chord Macs do not have.
 ///
-/// GPUI hands over a shifted digit as the sign it types, without the shift
-/// (`cmd-*`), so those are bound both ways.
+/// Never a shifted digit: GPUI hands it over as the sign it types, and that
+/// is another one on a German or a Spanish keyboard.
 const ON_A_MAC: &[(&str, &[&str])] = &[
     // cmd-h hides the app, and cmd-m minimizes the window.
     ("ctrl-h", &["cmd-alt-f"]),
@@ -27,9 +27,9 @@ const ON_A_MAC: &[(&str, &[&str])] = &[
     ("ctrl-m", &["cmd-alt-m"]),
     ("ctrl-alt-h", &["cmd-y"]),
     // cmd-alt-q quits, and keeps the windows.
-    ("ctrl-alt-q", &["cmd-shift-9", "cmd-("]),
-    ("ctrl-shift-8", &["cmd-shift-8", "cmd-*"]),
-    ("ctrl-shift-7", &["cmd-shift-7", "cmd-&"]),
+    ("ctrl-alt-q", &["cmd-alt-b"]),
+    ("ctrl-shift-8", &["cmd-alt-u"]),
+    ("ctrl-shift-7", &["cmd-alt-o"]),
     // cmd-. is the Mac's other Escape; cmd-t shows the fonts elsewhere.
     ("ctrl-.", &["cmd-t"]),
     ("escape", &["escape", "cmd-."]),
@@ -52,10 +52,10 @@ const ON_A_MAC: &[(&str, &[&str])] = &[
     ("ctrl-shift-up", &["alt-shift-up"]),
     ("ctrl-shift-down", &["alt-shift-down"]),
     // Home and End only scroll there; with shift they select that far.
-    ("home", &["cmd-left", "ctrl-a"]),
-    ("end", &["cmd-right", "ctrl-e"]),
-    ("shift-home", &["cmd-shift-left", "ctrl-shift-a"]),
-    ("shift-end", &["cmd-shift-right", "ctrl-shift-e"]),
+    ("home", &["cmd-left"]),
+    ("end", &["cmd-right"]),
+    ("shift-home", &["cmd-shift-left"]),
+    ("shift-end", &["cmd-shift-right"]),
     ("ctrl-home", &["cmd-up", "cmd-home"]),
     ("ctrl-end", &["cmd-down", "cmd-end"]),
     ("ctrl-shift-home", &["cmd-shift-up", "cmd-shift-home", "shift-home"]),

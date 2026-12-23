@@ -17,3 +17,5 @@ cc 0ebfbfd797db5765c85c95fa1dd2f9b91dc98d1105451a820d98bf853f33566a # shrinks to
 cc 57be66db7427285480e3cd44a515f7b1494d9607eab5d2ad5da7f27916e79de3 # shrinks to model = [(Paragraph, "aaaaaa", false), (Paragraph, "aaaaaaaaaaa", false), (Paragraph, "aaa", false), (Paragraph, "aaaaaa*", false), (Blockquote, "aa]:", false)], seeds = [(27, 8, Link("https://e.example/x")), (24, 11, Code)]
 cc 494d5745a2ec61c368ff45bb8f8424b2f4f161eb5b041f167c908c6eba167313 # shrinks to source = "*\n  #\n  + a"
 cc 5f787b714fab341875a1b272003179dcd173208116dc4a91a120a6975e6e660c # shrinks to source = "*\t  *\n  *\t_"
+cc 5f2543e5a3d72204d2348ba66fde3e978b452655ceac87a0714d780bd1ae3aad # shrinks to (before, after) = ("", ":"), host = Blockquote, seeds = []
+cc 7924cb8a595a07e06d030c4e477958198cd171e803e86bc1e040bf67470932bb # shrinks to (before, after) = ("", "()"), host = Paragraph, seeds = []

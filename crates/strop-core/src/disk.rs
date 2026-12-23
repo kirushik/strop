@@ -167,6 +167,16 @@ impl DiskCopy {
     }
 }
 
+/// "name (label).ext", and from the second on "name (label 2).ext".
+fn name_beside(path: &Path, label: &str, n: u32) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    match n {
+        1 => format!("{stem} ({label}){ext}"),
+        n => format!("{stem} ({label} {n}){ext}"),
+    }
+}
+
 /// Write `bytes` into `dir` as "name (label).ext", numbering past any file
 /// already there and any name that is not `free`. Never replaces anything.
 pub(crate) fn write_beside(
@@ -176,15 +186,9 @@ pub(crate) fn write_beside(
     bytes: &[u8],
     mut free: impl FnMut(&Path) -> bool,
 ) -> io::Result<PathBuf> {
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut n = 1u32;
     loop {
-        let name = match n {
-            1 => format!("{stem} ({label}){ext}"),
-            n => format!("{stem} ({label} {n}){ext}"),
-        };
-        let candidate = dir.join(name);
+        let candidate = dir.join(name_beside(path, label, n));
         if candidate.exists() || !free(&candidate) {
             n += 1;
             continue;
@@ -298,9 +302,11 @@ fn chance() -> u64 {
     std::hash::RandomState::new().build_hasher().finish()
 }
 
-/// Remove what saves cut short by a crash left beside the document. A day
-/// old at least: a younger one may be another computer's save under way.
-pub(crate) fn clear_half_written(path: &Path) {
+/// See to what saves cut short by a crash left beside the document. What is
+/// `spare` goes; whole words the document does not have get a name that
+/// people see and Strop opens. A day old at least: a younger one may be
+/// another computer's save under way.
+pub(crate) fn settle_half_written(path: &Path, spare: impl Fn(&[u8]) -> bool) {
     const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
     let target = follow_link(path);
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else { return };
@@ -316,8 +322,24 @@ pub(crate) fn clear_half_written(path: &Path) {
             }));
         let old = || entry.metadata().and_then(|meta| meta.modified())
             .is_ok_and(|date| date.elapsed().is_ok_and(|age| age > DAY));
-        if ours && old() {
-            let _ = fs::remove_file(entry.path());
+        if !ours || !old() {
+            continue;
+        }
+        let left = entry.path();
+        let Ok(bytes) = fs::read(&left) else { continue };
+        if spare(&bytes) {
+            let _ = fs::remove_file(left);
+            continue;
+        }
+        let kept = (1..100).map(|n| dir.join(name_beside(&target, "recovered", n)))
+            .find_map(|to| match rename_to_free(&left, &to) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                done => Some(done.map(|()| to)),
+            });
+        match kept {
+            Some(Ok(to)) => eprintln!("strop: an interrupted save is now {}", to.display()),
+            Some(Err(e)) => eprintln!("strop: an interrupted save stays {}: {e}", left.display()),
+            None => {}
         }
     }
 }
@@ -429,24 +451,46 @@ fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
 /// renaming would leave a gap in which a sync client can put a file there,
 /// and a plain rename buries it.
 pub fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
-    let settled = |e: &io::Error| matches!(
-        e.kind(),
-        io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound | io::ErrorKind::CrossesDevices
-    );
-    // Not every filesystem knows how (NFS, some FUSE mounts), nor has hard
-    // links; both refuse a taken name in one step.
-    match rename_if_free(from, to) {
-        Err(e) if !settled(&e) => {}
-        done => return done,
+    // Windows' own rename refuses, everywhere. Its other errors (someone has
+    // the file open) would only leave a hard link behind.
+    #[cfg(windows)]
+    {
+        rename_if_free(from, to)
     }
-    match fs::hard_link(from, to) {
-        Ok(()) => fs::remove_file(from).inspect_err(|_| {
-            // Two names for one document would be two documents later.
-            let _ = fs::remove_file(to);
-        }),
-        Err(e) if settled(&e) => Err(e),
-        Err(_) => rename_without_links(from, to),
+    // On Linux the link goes first: over SMB the kernel looks for the name
+    // and then tells the server to replace it, while a link is refused by
+    // the server itself. A Mac's rename is the better of its two.
+    #[cfg(not(windows))]
+    {
+        let [first, second] = if cfg!(target_os = "macos") {
+            [rename_if_free, rename_by_link]
+        } else {
+            [rename_by_link, rename_if_free]
+        };
+        for way in [first, second] {
+            match way(from, to) {
+                Err(e) if !matches!(
+                    e.kind(),
+                    io::ErrorKind::AlreadyExists
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::CrossesDevices
+                ) => {}
+                done => return done,
+            }
+        }
+        rename_without_links(from, to)
     }
+}
+
+/// A second name for the same file is refused when the name is taken. FAT
+/// and some FUSE mounts have none.
+#[cfg(not(windows))]
+fn rename_by_link(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from).inspect_err(|_| {
+        // Two names for one document would be two documents later.
+        let _ = fs::remove_file(to);
+    })
 }
 
 /// The system's own rename that refuses a taken name. Any error but a taken
@@ -496,6 +540,7 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
 
 /// The name is claimed with an empty file, which is refused in one step when
 /// the name is taken; the rename then replaces only that.
+#[cfg(any(not(windows), test))]
 fn rename_without_links(from: &Path, to: &Path) -> io::Result<()> {
     fs::File::options().write(true).create_new(true).open(to)?;
     take_claimed(from, to)
@@ -504,6 +549,7 @@ fn rename_without_links(from: &Path, to: &Path) -> io::Result<()> {
 /// A claim with something in it is no longer ours. What stays open is the
 /// moment between this look and the rename, and only on a disk that has
 /// neither of the better ways.
+#[cfg(any(not(windows), test))]
 fn take_claimed(from: &Path, to: &Path) -> io::Result<()> {
     if fs::metadata(to).is_ok_and(|claim| claim.len() > 0) {
         return Err(io::ErrorKind::AlreadyExists.into());
@@ -632,7 +678,7 @@ mod tests {
         put("a.strop.fedcba9876543210.tmp", None);
         put("a.strop.my notes.tmp", Some(old));
         put("b.strop.0123456789abcdef.tmp", Some(old));
-        clear_half_written(&path);
+        settle_half_written(&path, |_| true);
         let mut left: Vec<_> = fs::read_dir(&dir).unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
