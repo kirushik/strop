@@ -52,12 +52,51 @@ fi
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]] || die "VERSION is not a release version"
 tag="v$version"
 
-# Independent verification defaults to the same committed key the binary
-# bakes; override MINISIGN_PUBKEY only when bridging a rotation.
-MINISIGN_PUBKEY=${MINISIGN_PUBKEY:-"$(git rev-parse --show-toplevel)/minisign.pub"}
-[[ -f $MINISIGN_PUBKEY ]] || die "public key file $MINISIGN_PUBKEY is missing"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# Which keys sign is read from the minisign.pub the tag was built with, so
+# it is exactly what the released binaries trust. The kinds never share a
+# file name: latest.json.minisig is always Ed25519, the only kind 0.3.x can
+# read, and latest.json.minisig2 the post-quantum successor, wanted as soon
+# as minisign.pub has one. Neither key is left to minisign's own default,
+# which since 2.0 prefers the post-quantum key whenever both exist.
+git show "$tag:minisign.pub" > "$work/minisign.pub" 2>/dev/null \
+  || die "cannot read minisign.pub at $tag — fetch the tag first (git fetch --tags)"
+pick_key() { # NAME PATTERN: the key block of that kind, as a file of its own
+  local -a found
+  mapfile -t found < <(grep -E "$2" "$work/minisign.pub")
+  (( ${#found[@]} <= 1 )) || die "minisign.pub at $tag has ${#found[@]} $1 keys; expected one"
+  (( ${#found[@]} == 0 )) \
+    || printf 'untrusted comment: %s\n%s\n' "$1" "${found[0]}" > "$work/$1.pub"
+}
+pick_key ed25519 '^RW'
+pick_key slh-dsa '^U0[w-z]'
+key_dir=${MINISIGN_CONFIG_DIR:-$HOME/.minisign}
+MINISIGN_PUBKEY=${MINISIGN_PUBKEY:-$work/ed25519.pub}
+MINISIGN_KEY=${MINISIGN_KEY:-$key_dir/minisign.key}
+[[ -f $MINISIGN_PUBKEY ]] \
+  || die "no Ed25519 public key: 0.3.x clients need one; set MINISIGN_PUBKEY if minisign.pub has retired it"
+[[ -f $MINISIGN_KEY ]] || die "secret key $MINISIGN_KEY is missing (set MINISIGN_KEY)"
+signatures=(latest.json.minisig)
+if [[ -f $work/slh-dsa.pub || -n ${MINISIGN_SECOND_PUBKEY:-} ]]; then
+  MINISIGN_SECOND_PUBKEY=${MINISIGN_SECOND_PUBKEY:-$work/slh-dsa.pub}
+  MINISIGN_SECOND_KEY=${MINISIGN_SECOND_KEY:-$key_dir/minisign2.key}
+  [[ -f $MINISIGN_SECOND_PUBKEY ]] || die "public key file $MINISIGN_SECOND_PUBKEY is missing"
+  [[ -f $MINISIGN_SECOND_KEY ]] \
+    || die "minisign.pub has a post-quantum key, but its secret key $MINISIGN_SECOND_KEY is missing (set MINISIGN_SECOND_KEY)"
+  [[ $(minisign -v) =~ ^minisign\ ([2-9]|[1-9][0-9]+)\. ]] \
+    || die "this $(minisign -v) cannot make post-quantum signatures (needs >= 2.0) — run this inside 'nix develop'"
+  signatures+=(latest.json.minisig2)
+elif [[ -n ${MINISIGN_SECOND_KEY:-} ]]; then
+  die "MINISIGN_SECOND_KEY is set, but minisign.pub at $tag has no post-quantum key"
+fi
+public_key() { if [[ $1 == *2 ]]; then echo "$MINISIGN_SECOND_PUBKEY"; else echo "$MINISIGN_PUBKEY"; fi; }
+secret_key() { if [[ $1 == *2 ]]; then echo "$MINISIGN_SECOND_KEY"; else echo "$MINISIGN_KEY"; fi; }
+# -H: refuse the legacy format, as the clients do.
+verified() { # MANIFEST SIGNATURE_FILE SIGNATURE_NAME
+  minisign -HVm "$1" -x "$2" -p "$(public_key "$3")" >/dev/null 2>&1
+}
 
 # Not `gh release view --json databaseId`: that field's name varies
 # across gh versions (2.46 spells it `id`), and a failed field lookup
@@ -105,9 +144,8 @@ if ! cmp -s "$work/names.expected" "$work/names.base"; then
 fi
 [[ $(wc -l < "$work/names.actual") -eq $(sort -u "$work/names.actual" | wc -l) ]] \
   || die "duplicate asset names are present"
-if grep -qx latest.json.minisig2 "$work/names.actual" \
-    && [[ -z ${MINISIGN_SECOND_PUBKEY:-} ]]; then
-  die "a prior second signature exists but MINISIGN_SECOND_PUBKEY is unavailable; re-cut after correcting the signing-key configuration"
+if grep -qx latest.json.minisig2 "$work/names.actual" && (( ${#signatures[@]} == 1 )); then
+  die "a prior second signature exists, but minisign.pub at $tag has no post-quantum key; re-cut after correcting the signing-key configuration"
 fi
 
 mkdir "$work/assets"
@@ -150,16 +188,12 @@ for asset in "${expected[@]}"; do
     || die "provenance verification failed for $asset"
 done
 
-if grep -qx latest.json.minisig "$work/names.actual"; then
-  minisign -Vm "$work/latest.approved.json" \
-    -x "$work/assets/latest.json.minisig" -p "$MINISIGN_PUBKEY" >/dev/null \
-    || die "a prior primary signature does not authenticate this byte-identical manifest; re-cut a higher version"
-fi
-if grep -qx latest.json.minisig2 "$work/names.actual"; then
-  minisign -Vm "$work/latest.approved.json" \
-    -x "$work/assets/latest.json.minisig2" -p "$MINISIGN_SECOND_PUBKEY" >/dev/null \
-    || die "a prior second signature does not authenticate this byte-identical manifest; re-cut a higher version"
-fi
+for signature in "${signatures[@]}"; do
+  if grep -qx "$signature" "$work/names.actual"; then
+    verified "$work/latest.approved.json" "$work/assets/$signature" "$signature" \
+      || die "a prior $signature does not authenticate this byte-identical manifest; re-cut a higher version"
+  fi
+done
 
 if command -v spctl >/dev/null 2>&1; then
   mkdir "$work/mac-check"
@@ -183,24 +217,20 @@ else
   [[ $confirmation == "PUBLISH $tag" ]] || die "confirmation was not exact"
 fi
 
-minisign -Sm "$work/latest.approved.json" \
-  -x "$work/latest.json.minisig" || die "primary signing failed"
+# Sign and check everything before the first upload: a wrong key or a
+# mistyped passphrase must leave the draft as it was.
+for signature in "${signatures[@]}"; do
+  echo "Signing $signature with $(secret_key "$signature")"
+  minisign -Sm "$work/latest.approved.json" -s "$(secret_key "$signature")" \
+    -p "$(public_key "$signature")" -x "$work/$signature" || die "signing $signature failed"
+  verified "$work/latest.approved.json" "$work/$signature" "$signature" \
+    || die "$signature does not verify against the public key the release trusts"
+done
 mutated=1
-gh release upload "$tag" --repo "$repo" "$work/latest.json.minisig" --clobber \
-  || die "signature upload failed"
-signatures=(latest.json.minisig)
-if [[ -n ${MINISIGN_SECOND_KEY:-} ]]; then
-  [[ -n ${MINISIGN_SECOND_PUBKEY:-} ]] \
-    || die "MINISIGN_SECOND_PUBKEY is required"
-  minisign -Sm "$work/latest.approved.json" -s "$MINISIGN_SECOND_KEY" \
-    -x "$work/latest.json.minisig2" || die "second signing failed"
-  gh release upload "$tag" --repo "$repo" "$work/latest.json.minisig2" --clobber \
-    || die "second signature upload failed"
-  signatures+=(latest.json.minisig2)
-elif grep -qx latest.json.minisig2 "$work/names.actual"; then
-  cp "$work/assets/latest.json.minisig2" "$work/latest.json.minisig2"
-  signatures+=(latest.json.minisig2)
-fi
+for signature in "${signatures[@]}"; do
+  gh release upload "$tag" --repo "$repo" "$work/$signature" --clobber \
+    || die "$signature upload failed"
+done
 
 # The final API snapshot is taken immediately before publish. Base asset
 # identity/size/digest must be unchanged; only the signatures may differ.
@@ -225,10 +255,9 @@ cmp -s "$work/latest.approved.json" "$work/final-download/latest.json" \
 for signature in "${signatures[@]}"; do
   cmp -s "$work/$signature" "$work/final-download/$signature" \
     || die "$signature drifted after signing"
+  verified "$work/final-download/latest.json" "$work/final-download/$signature" "$signature" \
+    || die "final verification of $signature failed"
 done
-minisign -Vm "$work/final-download/latest.json" \
-  -x "$work/final-download/latest.json.minisig" -p "$MINISIGN_PUBKEY" >/dev/null \
-  || die "final primary signature verification failed"
 
 if (( sign_only )); then
   echo "$tag manifest signed, signature uploaded and re-verified; the draft remains UNPUBLISHED (--sign-only)."
@@ -246,13 +275,19 @@ gh release edit "$tag" --repo "$repo" --draft=false --latest \
   || die "publish failed"
 
 public_base="https://github.com/$repo/releases/latest/download"
+public_signatures_ok() {
+  local signature
+  for signature in "${signatures[@]}"; do
+    curl -fLsS "$public_base/$signature" -o "$work/public.$signature" \
+      && verified "$work/public.latest.json" "$work/public.$signature" "$signature" \
+      || return 1
+  done
+}
 canary_ok=false
 for _attempt in {1..12}; do
   if curl -fLsS "$public_base/latest.json" -o "$work/public.latest.json" \
-      && curl -fLsS "$public_base/latest.json.minisig" -o "$work/public.latest.json.minisig" \
       && [[ $(jq -er '.version' "$work/public.latest.json" 2>/dev/null || true) == "$version" ]] \
-      && minisign -Vm "$work/public.latest.json" \
-        -x "$work/public.latest.json.minisig" -p "$MINISIGN_PUBKEY" >/dev/null 2>&1; then
+      && public_signatures_ok; then
     canary_ok=true
     break
   fi

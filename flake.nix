@@ -121,8 +121,18 @@
               appstream
               desktop-file-utils
               (python3.withPackages (ps: [ ps.pyyaml ]))
-              # Release signing (script/release-sign.sh).
-              minisign
+              # Release signing (script/release-sign.sh). 2.x, for the
+              # post-quantum key; nixos-26.05 stays on 0.12. Plain
+              # `minisign` again once the channel has it.
+              (minisign.overrideAttrs (final: _: {
+                version = "2.0.1";
+                src = fetchFromGitHub {
+                  owner = "jedisct1";
+                  repo = "minisign";
+                  tag = final.version;
+                  hash = "sha256-0QenZ45LXv8Y1Bct9tTgAblsFHpohS8855Y7Ose45lU=";
+                };
+              }))
             ];
 
             LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
