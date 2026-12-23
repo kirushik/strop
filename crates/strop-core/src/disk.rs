@@ -8,9 +8,10 @@
 //! replaces only bytes we have already seen — read at open, or written by
 //! us — and refuses with `ChangedOnDisk` for anything else.
 //!
-//! The usual save costs one open and `stat`. Only when that disagrees is the file
-//! read and compared by content, so a touch, or a sync client laying the
-//! very same bytes back down, is not mistaken for a change.
+//! The usual save costs an open and a `stat`. Only when that disagrees
+//! (on Windows, always: see `Stamp::of`) is the file read and compared by
+//! content, so a touch, or a sync client laying the very same bytes back
+//! down, is not mistaken for a change.
 //!
 //! No system offers "rename, if the target is still what I saw". The last
 //! look comes when only the rename is left, so what remains open is the
@@ -41,6 +42,7 @@ pub fn is_changed_on_disk(error: &io::Error) -> bool {
 /// Cheap identity of a file version. Equal stamps mean "nobody wrote since";
 /// unequal ones mean only "look closer".
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 struct Stamp {
     len: u64,
     modified: SystemTime,
@@ -53,15 +55,22 @@ struct Stamp {
 impl Stamp {
     /// `None` where the filesystem reports no mtime: such a file is compared
     /// by content every time.
+    #[cfg(unix)]
     fn of(meta: &fs::Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        let (inode, changed) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.ino(), (meta.ctime(), meta.ctime_nsec()))
-        };
-        #[cfg(not(unix))]
-        let (inode, changed) = (0, (0, 0));
-        Some(Self { len: meta.len(), modified: meta.modified().ok()?, inode, changed })
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    /// Windows tells us only length and date, and a tool can put both back.
+    /// The save thread reads the file instead.
+    #[cfg(not(unix))]
+    fn of(_: &fs::Metadata) -> Option<Self> {
+        None
     }
 
     /// A rename leaves everything but the change time.
@@ -385,9 +394,19 @@ pub fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
         Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => {
             Err(e)
         }
-        Err(_) if fs::symlink_metadata(to).is_ok() => Err(io::ErrorKind::AlreadyExists.into()),
-        Err(_) => fs::rename(from, to),
+        Err(_) => rename_without_links(from, to),
     }
+}
+
+/// The name is claimed with an empty file, which is refused in one step when
+/// the name is taken; the rename then replaces only that.
+fn rename_without_links(from: &Path, to: &Path) -> io::Result<()> {
+    fs::File::options().write(true).create_new(true).open(to)?;
+    fs::rename(from, to).inspect_err(|_| {
+        if fs::metadata(to).is_ok_and(|claim| claim.len() == 0) {
+            let _ = fs::remove_file(to);
+        }
+    })
 }
 
 #[cfg(test)]
@@ -475,7 +494,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"ours");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_rewrite_that_puts_the_date_back_is_seen() {
         let path = dir("mtime").join("a.strop");
@@ -500,5 +518,35 @@ mod tests {
         assert!(!a.exists());
         assert_eq!(fs::read(&c).unwrap(), b"a");
         assert_eq!(rename_to_free(&a, &a).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    /// Two files after one name, on a disk that has no hard links (a FAT
+    /// stick): one gets it, and the other is still where it was.
+    #[test]
+    fn a_name_is_taken_once_even_without_hard_links() {
+        let dir = dir("no-links");
+        let to = dir.join("to");
+        let mut buried = 0;
+        for _ in 0..300 {
+            let start = std::sync::Barrier::new(2);
+            let won = std::thread::scope(|scope| {
+                ["a", "b"].map(|name| {
+                    let (start, to, from) = (&start, &to, dir.join(name));
+                    fs::write(&from, name).unwrap();
+                    scope.spawn(move || {
+                        start.wait();
+                        rename_without_links(&from, to).is_ok()
+                    })
+                }).map(|side| side.join().unwrap())
+            });
+            buried += usize::from(won == [true, true]);
+            assert!(won[0] || won[1]);
+            let _ = fs::remove_file(&to);
+        }
+        assert_eq!(buried, 0, "renames that buried the other file");
+        // Nothing to rename: no empty file is left under the name.
+        let gone = rename_without_links(&dir.join("gone"), &to).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        assert!(!to.exists());
     }
 }
