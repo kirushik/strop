@@ -230,12 +230,11 @@ fn write_then(
 ) -> io::Result<Option<Stamp>> {
     crate::store::backup_boundary("save")?;
     let target = follow_link(path);
-    let tmp = sidecar_path(&target, ".tmp");
+    // A name of its own for every save: with a shared one, two computers
+    // saving into one folder put each other's half-written file in place.
+    let tmp = sidecar_path(&target, &format!(".{:016x}.tmp", chance()));
     let mut options = fs::File::options();
     options.write(true).create_new(true);
-    // Left by a crash, or a link someone put there. Out of the way, never
-    // written through.
-    let _ = fs::remove_file(&tmp);
     #[cfg(unix)]
     let standing = fs::metadata(&target).ok().map(|meta| meta.permissions());
     #[cfg(unix)]
@@ -288,7 +287,39 @@ pub(crate) fn copy_to_free(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn follow_link(path: &Path) -> PathBuf {
+/// A number nobody else is using: every `RandomState` has keys of its own.
+fn chance() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::hash::RandomState::new().build_hasher().finish()
+}
+
+/// Remove what saves cut short by a crash left beside the document. A day
+/// old at least: a younger one may be another computer's save under way.
+pub(crate) fn clear_half_written(path: &Path) {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let target = follow_link(path);
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else { return };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let name = name.to_string_lossy();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        // "essay.strop.tmp" is what Strop up to 0.3.2 left.
+        let ours = file.strip_prefix(&*name).and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|id| id.is_empty() || id.strip_prefix('.').is_some_and(|id| {
+                id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
+            }));
+        let old = || entry.metadata().and_then(|meta| meta.modified())
+            .is_ok_and(|date| date.elapsed().is_ok_and(|age| age > DAY));
+        if ours && old() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Where a write to `path` lands: a link is followed, even one whose target
+/// is yet to be written.
+pub fn follow_link(path: &Path) -> PathBuf {
     if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return path.to_owned();
     }
@@ -298,6 +329,16 @@ fn follow_link(path: &Path) -> PathBuf {
             .map(|to| path.parent().unwrap_or(Path::new("")).join(to))
             .unwrap_or_else(|_| path.to_owned())
     })
+}
+
+/// Temp files of `path`'s saves, finished or not.
+#[cfg(test)]
+pub(crate) fn half_written(path: &Path) -> Vec<PathBuf> {
+    let name = format!("{}.", path.file_name().unwrap().to_string_lossy());
+    fs::read_dir(path.parent().unwrap()).into_iter().flatten().map(|e| e.unwrap().path()).filter(|p| {
+        let file = p.file_name().unwrap().to_string_lossy();
+        file.starts_with(&name) && file.ends_with(".tmp")
+    }).collect()
 }
 
 pub(crate) fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
@@ -479,6 +520,60 @@ mod tests {
             refused += usize::from(disk.write(&path, b"ours again").is_err());
         }
         assert_eq!(refused, 200, "saves that buried the other file: {}", 200 - refused);
+    }
+
+    /// Two computers saving into one shared folder. Whoever is last wins,
+    /// but what stands there is always one of the two, whole.
+    #[test]
+    fn two_saves_at_once_never_mix() {
+        let path = dir("two-saves").join("a.strop");
+        let whole = [vec![b'a'; 300_000], vec![b'b'; 200_000]];
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for bytes in &whole {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..60 {
+                        // Windows may refuse a rename while the other's is
+                        // under way. Refused is fine; torn is not.
+                        let wrote = atomic_write(&path, bytes);
+                        assert!(cfg!(windows) || wrote.is_ok(), "{wrote:?}");
+                        if let Ok(found) = fs::read(&path) {
+                            assert!(whole.contains(&found), "torn: {} bytes", found.len());
+                        }
+                    }
+                });
+            }
+        });
+        assert!(half_written(&path).is_empty());
+    }
+
+    /// A crash leaves its temp file. Opening the document a day later
+    /// clears it; one that may still be in use, and a file of the writer's
+    /// own, stay.
+    #[test]
+    fn what_a_crash_left_is_cleared_a_day_later() {
+        let dir = dir("leftovers");
+        let path = dir.join("a.strop");
+        let old = SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        let put = |name: &str, date: Option<SystemTime>| {
+            let file = fs::File::create(dir.join(name)).unwrap();
+            if let Some(date) = date {
+                file.set_modified(date).unwrap();
+            }
+        };
+        put("a.strop.tmp", Some(old));
+        put("a.strop.0123456789abcdef.tmp", Some(old));
+        put("a.strop.fedcba9876543210.tmp", None);
+        put("a.strop.my notes.tmp", Some(old));
+        put("b.strop.0123456789abcdef.tmp", Some(old));
+        clear_half_written(&path);
+        let mut left: Vec<_> = fs::read_dir(&dir).unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [
+            "a.strop.fedcba9876543210.tmp", "a.strop.my notes.tmp", "b.strop.0123456789abcdef.tmp",
+        ]);
     }
 
     #[cfg(unix)]

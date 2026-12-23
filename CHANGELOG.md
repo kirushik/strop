@@ -16,6 +16,8 @@ versions may still break things).
   left alone, and this one goes on as a "separate copy" beside it. (A
   "conflicted copy" that the service itself puts beside the document is a
   file of its own, and stays one.)
+- Two computers saving into one shared folder at the same moment can no longer
+  leave a half-written document there.
 - Two versions that turned the same line into different things (a heading
   here, a quote there) keep this window's, and the other version is in
   History.

@@ -1072,6 +1072,7 @@ impl Store {
         doc.config_text_style(style_config());
         match DiskCopy::read(&path) {
             Ok((mut disk, bytes)) => {
+                crate::disk::clear_half_written(&path);
                 doc.import(&bytes).map_err(import_failure)?;
                 let source_schema = schema_version_of(&doc)?;
                 // The compatibility verdict comes FIRST, before anything can
@@ -1944,7 +1945,7 @@ mod tests {
         fs::write(&path, b"old").unwrap();
         atomic_write(&path, b"new snapshot").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new snapshot");
-        assert!(!sidecar_path(&path, ".tmp").exists());
+        assert!(crate::disk::half_written(&path).is_empty());
         let _ = fs::remove_file(path);
     }
 
@@ -2137,7 +2138,7 @@ mod tests {
         assert!(atomic_write(&path, b"snapshot").is_err());
         assert!(!dir.exists());
         assert!(!path.exists());
-        assert!(!sidecar_path(&path, ".tmp").exists());
+        assert!(crate::disk::half_written(&path).is_empty());
     }
 
     #[test]
