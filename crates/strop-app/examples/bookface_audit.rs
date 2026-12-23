@@ -71,12 +71,12 @@ fn main() {
                     ..Default::default()
                 },
                 |_, cx| cx.new(|_| AuditView),
-            )
-            .expect("open audit window");
-        window
-            .update(cx, |_, window, _| run_audit(window))
-            .expect("audit window update");
+            );
         cx.spawn(async move |cx| {
+            let window = window.await.expect("open audit window");
+            window
+                .update(cx, |_, window, _| run_audit(window))
+                .expect("audit window update");
             cx.update(|cx| cx.quit());
         })
         .detach();

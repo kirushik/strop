@@ -442,7 +442,7 @@ pub fn open(
     editor_window: AnyWindowHandle,
     editor_bounds: Bounds<Pixels>,
     cx: &mut App,
-) -> Option<WindowHandle<AboutWindow>> {
+) -> gpui::Task<gpui::Result<WindowHandle<AboutWindow>>> {
     let width = WIDTH + 2. * aux_window::CSD_GUTTER;
     let height = content_fit_height() + aux_window::HEADER_HEIGHT
         + 2. * aux_window::CSD_GUTTER;
@@ -505,7 +505,7 @@ pub fn open(
             true
         });
         view
-    }).ok()
+    })
 }
 
 fn state_file() -> std::path::PathBuf { crate::paths::state_dir().join("about-window.json") }

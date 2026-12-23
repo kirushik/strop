@@ -1,8 +1,7 @@
 version: 2
 updates:
-  # crates.io dependencies. Note: the git-pinned gpui/wgpu/font-kit/xim-rs
-  # forks are NOT bumped here — Dependabot doesn't track git revs — so this
-  # covers the registry deps (loro, ropey, image, ureq, interprocess, …).
+  # crates.io dependencies, gpui included. A gpui bump is never routine: it
+  # breaks with every minor and may want a newer Rust (root Cargo.toml).
   # Minor/patch are grouped into one PR to keep the noise down.
   - package-ecosystem: cargo
     directory: "/"

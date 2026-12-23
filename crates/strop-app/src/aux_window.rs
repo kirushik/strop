@@ -32,11 +32,11 @@ pub fn toggle_decision(present: bool) -> ToggleDecision {
 /// Shared keyboard grammar for every auxiliary window.  Keeping the
 /// context and bindings together makes it impossible for a new sheet to
 /// listen for a verb which its focused tree can never resolve.
-pub fn bindings(os: Os) -> Vec<KeyBinding> {
-    let mut all = keys::bind(os, "escape", &crate::editor::EscapeMode, Some(KEY_CONTEXT));
+pub fn bindings(os: Os, cx: &App) -> Vec<KeyBinding> {
+    let mut all = keys::bind(os, "escape", &crate::editor::EscapeMode, Some(KEY_CONTEXT), cx);
     if os == Os::Mac {
         // Closes the sheet; in the editor's own window it closes that.
-        all.push(keys::exactly("cmd-w", Box::new(crate::editor::EscapeMode), Some(KEY_CONTEXT)));
+        all.push(keys::exactly("cmd-w", Box::new(crate::editor::EscapeMode), Some(KEY_CONTEXT), cx));
     }
     all
 }
@@ -240,19 +240,16 @@ mod tests {
     fn escape_resolves_through_the_shared_context_for_both_aux_surfaces(
         cx: &mut TestAppContext,
     ) {
-        cx.update(|cx| cx.bind_keys(bindings(keys::HERE)));
+        cx.update(|cx| { let all = bindings(keys::HERE, cx); cx.bind_keys(all) });
         for _window_kind in ["keymap", "about"] {
             let escapes = Rc::new(Cell::new(0));
-            let window = cx.update({
+            let window = cx.add_window({
                 let escapes = escapes.clone();
-                move |cx| cx.open_window(Default::default(), |window, cx| {
-                    let surface = cx.new(|cx| AuxSurface {
-                        escapes,
-                        focus: cx.focus_handle(),
-                    });
-                    window.focus(&surface.focus_handle(cx), cx);
-                    surface
-                }).unwrap()
+                |window, cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    AuxSurface { escapes, focus }
+                }
             });
             let mut visual = VisualTestContext::from_window(window.into(), cx);
             visual.update(|window, cx| {
@@ -296,11 +293,9 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let kicks = Rc::new(Cell::new(0));
-        let window = cx.update({
+        let window = cx.add_window({
             let kicks = kicks.clone();
-            move |cx| cx.open_window(Default::default(), |_, cx| {
-                cx.new(|_| MoveHookSurface { kicks })
-            }).unwrap()
+            |_, _| MoveHookSurface { kicks }
         });
         let mut visual = VisualTestContext::from_window(window.into(), cx);
         visual.simulate_mouse_down(gpui::point(gpui::px(200.), gpui::px(200.)),

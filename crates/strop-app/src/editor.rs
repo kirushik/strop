@@ -24,7 +24,7 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId,
     KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PaintQuad, PathBuilder,
-    Pixels, Point, ResizeEdge, ScrollHandle, ScrollWheelEvent, SharedString, StrikethroughStyle,
+    Pixels, Point, ResizeEdge, ScrollHandle, ScrollEvent, SharedString, StrikethroughStyle,
     Style, TextAlign, TextRun, Tiling, UTF16Selection, UnderlineStyle, Window, WindowControlArea,
     WrappedLine, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
@@ -141,13 +141,16 @@ actions!(
     ]
 );
 
+/// Binds the keymap in place of the one before it, if there was one.
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys(bindings(keys::HERE));
+    let all = bindings(keys::HERE, cx);
+    cx.clear_key_bindings();
+    cx.bind_keys(all);
 }
 
 /// The whole keymap, as `os` has it.
-fn bindings(os: Os) -> Vec<KeyBinding> {
-    let key = |chord: &str, action: &dyn gpui::Action, ctx| keys::bind(os, chord, action, ctx);
+fn bindings(os: Os, cx: &App) -> Vec<KeyBinding> {
+    let key = |chord: &str, action: &dyn gpui::Action, ctx| keys::bind(os, chord, action, ctx, cx);
     let mut all: Vec<KeyBinding> = Vec::new();
     let ctx = Some("Editor");
     // Commands (anything a menu would list) bind from the registry, so the
@@ -161,9 +164,9 @@ fn bindings(os: Os) -> Vec<KeyBinding> {
     for cmd in crate::commands::all() {
         let Some(chord) = cmd.keys else { continue };
         let ctx = Some(if cmd.global() { "App" } else { "Editor" });
-        all.extend(keys::bind(os, chord, &*(cmd.make)(), ctx));
+        all.extend(keys::bind(os, chord, &*(cmd.make)(), ctx, cx));
     }
-    all.extend(crate::aux_window::bindings(os));
+    all.extend(crate::aux_window::bindings(os, cx));
     all.extend(key("ctrl-q", &crate::Quit, None));
     all.extend([
         key("backspace", &Backspace, ctx),
@@ -280,9 +283,9 @@ fn bindings(os: Os) -> Vec<KeyBinding> {
     // to EVERY field at once. Palette/Settings keep up/down for list-nav, so
     // only the multi-line composer gets vertical caret rows + line breaks.
     for ctx in ["NoteInput", "NoteComposer", "PaletteInput", "SettingsInput"] {
-        all.extend(crate::text_field::field_editing_bindings(os, ctx));
+        all.extend(crate::text_field::field_editing_bindings(os, ctx, cx));
     }
-    all.extend(crate::text_field::composer_only_bindings(os, "NoteComposer"));
+    all.extend(crate::text_field::composer_only_bindings(os, "NoteComposer", cx));
 
     // The cold read's own key context (impl 05 §1; adjudications Scopes 1).
     // ColdRead OWNS the reader navigation set; everything else that is bound
@@ -338,15 +341,15 @@ fn bindings(os: Os) -> Vec<KeyBinding> {
         .flat_map(|chord| key(chord, &CrRefuse, cr)),
     );
     if os == Os::Mac {
-        all.extend(only_on_a_mac());
+        all.extend(only_on_a_mac(cx));
     }
     all
 }
 
 /// What a Mac's writer expects of any app, and Linux has no chord for.
-fn only_on_a_mac() -> Vec<KeyBinding> {
+fn only_on_a_mac(cx: &App) -> Vec<KeyBinding> {
     use crate::{HideOthers, HideStrop, Minimize, Quit, ToggleFullScreen};
-    let on = |chord: &str, action: Box<dyn gpui::Action>, ctx| keys::exactly(chord, action, ctx);
+    let on = |chord: &str, action: Box<dyn gpui::Action>, ctx| keys::exactly(chord, action, ctx, cx);
     vec![
         // One document, one window, one process: closing the one ends the
         // other, by the same door and with the same last save.
@@ -481,6 +484,9 @@ pub struct Editor {
     /// The one modeless colophon window, owned beside the keyboard map so
     /// palette dispatch stays in the editor window's action tree.
     about_window: Option<gpui::WindowHandle<crate::about::AboutWindow>>,
+    /// Asked for and not there yet: a second press must not open another.
+    keymap_opening: bool,
+    about_opening: bool,
     /// The AI settings panel (DESIGN §2-ai, F4): form + async test +
     /// /models picker; saves write through toml_edit.
     ai_settings: Option<AiSettings>,
@@ -732,6 +738,8 @@ impl Editor {
             doc_rename_error: None,
             keymap_window: None,
             about_window: None,
+            keymap_opening: false,
+            about_opening: false,
             ai_settings: None,
             ai_settings_generation: 0,
             rename_input: None,
@@ -2045,9 +2053,9 @@ impl Render for Editor {
             // scrollable document": prose, both gutters, the margin lane and the
             // whitespace beyond it all live under this root, so a wheel anywhere
             // bubbles here and scrolls. Panels (omnibox/settings/shortcuts/narrow
-            // notes) stop_propagation on their own wheel — and on_scroll_wheel
+            // notes) stop_propagation on their own wheel — and on_scroll
             // early-returns while one is open — so they stay unaffected.
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll))
             .child(self.render_titlebar(window, cx))
             .child(
                 div()

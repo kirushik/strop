@@ -385,14 +385,6 @@ pub(super) struct PrepaintState {
     pub(super) layout_key: LayoutKey,
 }
 
-impl IntoElement for EditorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// Per-kind block metrics and decorations, per the PT-pairings research:
 /// PT Sans Bold headings over the PT Serif body (the superfamily is
 /// metrically harmonized for exactly this), all boxes on the 28px rhythm.
@@ -1863,8 +1855,10 @@ impl Element for EditorElement {
             if let Some((render, sz)) = &par.image {
                 let img_x =
                     par.indent + ((bounds.size.width - par.indent - sz.width) / 2.).max(px(0.));
+                let at = Bounds::new(bounds.origin + point(img_x, y), *sz);
                 if let Err(e) = window.paint_image(
-                    Bounds::new(bounds.origin + point(img_x, y), *sz),
+                    at,
+                    at,
                     Corners::default(),
                     render.clone(),
                     0,

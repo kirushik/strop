@@ -3,7 +3,7 @@
 # Gating jobs — required for a merge, via the `ci-success` aggregator below:
 #   core    — strop-core: clippy -D warnings + the property suite at an elevated
 #             PROPTEST_CASES. Fast, dependency-light, the reliable gate.
-#   app     — strop-app on Linux: builds the git-pinned gpui (wgpu + Wayland),
+#   app     — strop-app on Linux: builds gpui (wgpu + Wayland),
 #             clippy, and the headless logic tests.
 #   deny    — cargo-deny (licenses, advisories, git sources) plus a freshness
 #             check on the attribution document the About window embeds.
@@ -81,12 +81,11 @@ jobs:
     runs-on: ubuntu-latest
     # cargo-deny only runs `cargo metadata` — it compiles nothing. The old
     # EmbarkStudios Docker action was slow for a non-obvious reason: its musl
-    # container has no toolchain, so rust-toolchain.toml forced a full 1.96.0
-    # install (~13s) AND, with a cold cargo home, `cargo metadata` re-cloned the
-    # giant Zed git deps every run (~1m40s of silent work). Running on the host
-    # with a cached cargo home fixes both: any cargo resolves the graph (workspace
-    # is edition 2024, so the runner's preinstalled stable is fine — no 1.96.0
-    # download), and the Zed clone + advisory db are reused across runs.
+    # container has no toolchain, so rust-toolchain.toml forced a full install of
+    # the pin (~13s), with a cold cargo home every run. Running on the host with
+    # a cached one fixes both: any cargo resolves the graph (workspace is edition
+    # 2024, so the runner's preinstalled stable is fine), and the registry +
+    # advisory db are reused across runs.
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
@@ -187,7 +186,7 @@ jobs:
         run: cargo test -p strop-app
 
   macos:
-    # Required (promoted 2026-06-17). gpui selects its Metal backend (gpui_macos)
+    # Required (promoted 2026-06-17). gpui selects its Metal backend (gpui_platform_macos)
     # here. If the launch-smoke flakes on Metal/WindowServer init, re-add
     # `continue-on-error: true` and drop this from `ci-success.needs`.
     name: macOS — build + launch smoke
@@ -261,7 +260,7 @@ jobs:
         run: |
           set +e
           # Same Tier-1 liveness as macOS, via Git Bash so the watchdog is
-          # portable. wgpu picks DX12 (or the WARP software fallback) here.
+          # portable. gpui draws with Direct3D 11 here.
           STROP_SMOKE="down down up right left" ./target/debug/strop.exe &
           PID=$!
           for _ in $(seq 1 60); do

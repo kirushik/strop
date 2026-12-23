@@ -117,6 +117,13 @@ versions may still break things).
 - Saving follows a symlinked document and keeps its file permissions.
 - Escape closes the "could not be saved" dialog.
 
+### Changed
+- **Strop is built on the published GPUI 0.3**, no longer on a fork of Zed. The
+  one visible trace is in line breaks, which follow Unicode's rules now: a
+  hyphenated word like “кто-то” may break after its hyphen. The download is
+  about 5 MB bigger, for picture formats and SVG text that GPUI brings along.
+- **macOS 12 or later** is needed now; GPUI no longer draws on macOS 11.
+
 ## [0.3.2] — 2026-10-28
 
 A hotfix: Strop opens on macOS again, and the dependencies step past this

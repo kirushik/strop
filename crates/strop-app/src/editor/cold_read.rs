@@ -273,7 +273,7 @@ pub(super) fn cr_gap_marks(
 /// LineLayoutCache is frame-scoped, so the view keeps its own immortal
 /// `(string, style) → width` cache for pagination.
 pub(super) struct CrMeasure<'a> {
-    pub(super) ts: std::sync::Arc<gpui::WindowTextSystem>,
+    pub(super) ts: std::rc::Rc<gpui::WindowTextSystem>,
     pub(super) widths: &'a mut HashMap<CrWidthKey, f32>,
     pub(super) sizes: &'a HashMap<String, (f32, f32)>,
     pub(super) body: f32,
@@ -320,7 +320,7 @@ impl crate::bookpage::Measure for CrMeasure<'_> {
 pub(super) struct CrLayoutMeasure<'a> {
     pub(super) sizes: &'a HashMap<String, (f32, f32)>,
     pub(super) widths: &'a mut HashMap<CrWidthKey, f32>,
-    pub(super) ts: &'a std::sync::Arc<gpui::WindowTextSystem>,
+    pub(super) ts: &'a std::rc::Rc<gpui::WindowTextSystem>,
 }
 
 pub(super) fn cr_layout(
@@ -440,7 +440,7 @@ pub(super) struct ColdRead {
     pub(super) widths: HashMap<CrWidthKey, f32>,
     /// The shaper handle, kept so resize-settle re-pagination can shape
     /// outside a draw pass.
-    pub(super) ts: std::sync::Arc<gpui::WindowTextSystem>,
+    pub(super) ts: std::rc::Rc<gpui::WindowTextSystem>,
     pub(super) focus_handle: FocusHandle,
     /// The last resize seen by the probe; the settle watcher re-evaluates
     /// the type step once this is CR_RESIZE_SETTLE_MS old (S9).
@@ -1628,7 +1628,7 @@ impl Editor {
                 }))
                 // F6: the wheel is eaten twice — the root early-returns and
                 // the takeover stops propagation.
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 // A desk click is not a document click; it also blurs the
                 // input (commit-on-blur, N1) and collapses the selection.
                 .on_mouse_down(
@@ -1975,7 +1975,7 @@ impl Editor {
                 )
                 .blur_radius(px(14.))])
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
@@ -2029,14 +2029,6 @@ pub(super) struct BookPrepaint {
     pub(super) images: HashMap<String, Arc<RenderImage>>,
     pub(super) page_w: f32,
     pub(super) page_h: f32,
-}
-
-impl IntoElement for BookElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for BookElement {
@@ -2225,7 +2217,7 @@ impl Element for BookElement {
                             origin + point(px(col as f32 * tile), px(row as f32 * tile)),
                             size(px(tile), px(tile)),
                         );
-                        let _ = window.paint_image(b, Corners::default(), paper.clone(), 0, false);
+                        let _ = window.paint_image(b, b, Corners::default(), paper.clone(), 0, false);
                     }
                 }
             }
@@ -2334,6 +2326,7 @@ impl Element for BookElement {
                             Some(render) => {
                                 let _ = window.paint_image(
                                     b,
+                                    b,
                                     Corners::default(),
                                     render.clone(),
                                     0,
@@ -2372,7 +2365,7 @@ impl Element for BookElement {
 }
 
 /// Shape one page into positioned paint ops (page-local coords).
-pub(super) fn cr_shape_page(cr: &ColdRead, ts: &std::sync::Arc<gpui::WindowTextSystem>) -> CrShapedPage {
+pub(super) fn cr_shape_page(cr: &ColdRead, ts: &std::rc::Rc<gpui::WindowTextSystem>) -> CrShapedPage {
     use crate::bookpage::{PageItem, Role};
     let g = cr.geom;
     let mut ops: Vec<CrOp> = Vec::new();

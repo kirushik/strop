@@ -1,11 +1,11 @@
 # Developing Strop
 
 Strop is a Rust workspace. The engine (`strop-core`) is framework-agnostic; the
-shell (`strop-app`) is built on [gpui](https://github.com/zed-industries/zed).
+shell (`strop-app`) is built on [gpui](https://github.com/zed-industries/gpui).
 
 ## Build from source
 
-You need Rust 1.96 ([rustup.rs](https://rustup.rs)) and the system libraries
+You need Rust 1.100 ([rustup.rs](https://rustup.rs)) and the system libraries
 gpui depends on. `rust-toolchain.toml` pins that version, so rustup will fetch
 it for you; the workspace also declares it as `rust-version`, so an older
 compiler is refused by name rather than failing halfway through the build.
@@ -29,7 +29,7 @@ no `rustfmt`, deliberately (see below).
 Then:
 
 ```sh
-# The first build is long: it compiles a pinned fork of Zed's gpui (wgpu + Wayland).
+# The first build is long: it compiles gpui (wgpu + Wayland).
 cargo run --release -p strop-app
 
 # open a document directly:
@@ -79,7 +79,7 @@ in [`AGENTS.md`](AGENTS.md).
 This repo is **hand-formatted on purpose** — do **not** run `cargo fmt`; it would
 reflow large stretches of untouched code, and there is no format gate in CI. CI
 runs the `strop-core` gate (clippy + property tests) on every push; the `strop-app`
-job builds the git-pinned gpui and runs headless logic tests.
+job builds gpui and runs headless logic tests.
 
 ## Release builds
 

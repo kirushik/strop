@@ -12,10 +12,9 @@
 # Vulnerabilities, unsound advisories, and yanked crates are denied.
 yanked = "deny"
 ignore = [
-    "RUSTSEC-2024-0436", # `paste` unmaintained — macOS-only, transitive (gpui → metal)
+    "RUSTSEC-2024-0436", # `paste` unmaintained — transitive (gpui → image → exr → pulp)
     "RUSTSEC-2023-0089", # `atomic-polyfill` unmaintained — transitive (loro → postcard defaults)
-    "RUSTSEC-2026-0173", # `proc-macro-error2` unmaintained — transitive (gpui → stacksafe)
-    # `ttf-parser` unmaintained — transitive (gpui_wgpu → cosmic-text → fontdb)
+    # `ttf-parser` unmaintained — transitive (gpui_renderer_wgpu → cosmic-text → fontdb)
     # and a direct dev-dependency of shape_audit; no safe upgrade (an upstream
     # move to `skrifa` is the real fix). REVISIT by 2027-01, or sooner when the
     # gpui text stack moves.
@@ -24,11 +23,9 @@ ignore = [
     # refresh — the ignore is gone so deny fails loudly if it ever returns.)
     # `quick-xml 0.39.4` DoS vulns (patched in 0.41) — the "explicit exception"
     # above. Purely transitive and not exposed to documents or remote network
-    # input: `wayland-scanner` parses trusted build-time protocol XML, while
-    # `zbus_xml` via accesskit parses introspection from peers on the local D-Bus
-    # session. No in-place upgrade: both consumers cap quick-xml below 0.41; the
-    # real fix is bumping that stack in kirushik/zed. REVISIT by 2027-01, or when
-    # the gpui Wayland/accessibility stack next moves.
+    # input: `wayland-scanner`, the one consumer we build, parses trusted protocol XML at
+    # build time. No in-place upgrade: it caps quick-xml below 0.41. REVISIT by
+    # 2027-01, or when gpui's Wayland stack next moves.
     "RUSTSEC-2026-0194", # quick-xml: quadratic runtime on duplicate attributes
     "RUSTSEC-2026-0195", # quick-xml: unbounded namespace-decl allocation (OOM)
     # `bincode 1.3.3` unmaintained — the team ceased development and declared
@@ -40,26 +37,18 @@ ignore = [
     # (`im` and its internals `bitmaps`/`sized-chunks` — RUSTSEC-2026-0247,
     # -0248, -0251 — left the graph when loro 1.21 moved to `imbl`; the
     # ignores are gone so deny fails loudly if they ever return.)
-    # `chrono` unmaintained (announced 2026-12) — transitive only, through
-    # gpui, its scheduler and zlog; Strop itself never depends on it. No
-    # upgrade exists (every version is affected): the move to jiff or time
-    # is an upstream one, through kirushik/zed. REVISIT by 2027-03, or when
-    # the gpui pin moves.
-    "RUSTSEC-2026-0543",
     # `zbus_names`, `zvariant` and `zvariant_derive` "unmaintained" (announced
     # 2026-10) — not abandoned but folded into zbus 6.0 as its own modules.
-    # Every zbus here is 5.x and arrives through gpui_linux (accesskit_unix,
-    # oo7, ashpd); none of those has a zbus 6 release to move to, so the move
-    # is an upstream one, through kirushik/zed. REVISIT by 2027-01, or when
-    # the gpui pin moves.
+    # The zbus 5 left here is accesskit_unix's and ashpd 0.13's, both gpui's
+    # to move (ours follows its ashpd). REVISIT by 2027-01, or at the next
+    # gpui bump.
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
 ]
 
 [licenses]
-# Permissive licenses present in the tree, plus GPL-3.0-or-later (Strop itself
-# and the zlog/ztracing chain that forces the app's copyleft — see NOTICE).
+# Permissive licenses present in the tree, plus GPL-3.0-or-later (Strop itself).
 # Dual-licensed crates (self_cell, r-efi, …) are satisfied by their permissive
 # option, so the GPL-2.0/LGPL tokens they also carry need not be allowed.
 allow = [
@@ -78,7 +67,6 @@ allow = [
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
     "MPL-2.0",
-    "bzip2-1.0.6",
     "GPL-3.0-or-later",
 ]
 confidence-threshold = 0.8
@@ -94,15 +82,5 @@ wildcards = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = [
-    # gpui's `test-support` feature uses Zed's revision-pinned proptest fork.
-    "https://github.com/proptest-rs/proptest",
-]
-
-[sources.allow-org]
-# gpui is pulled from a Strop fork of Zed's repo (github.com/kirushik/zed,
-# pinned by rev — see the workspace Cargo.toml and docs/gpui-fork.md) and drags in
-# several sibling Zed forks — wgpu, font-kit, xim-rs. Trust both the upstream
-# org and the fork owner for git sources; any other git source still fails
-# (unknown-git = "deny").
-github = ["zed-industries", "kirushik"]
+# No git sources: everything, gpui included, comes from crates.io.
+allow-git = []

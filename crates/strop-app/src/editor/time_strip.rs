@@ -1963,7 +1963,7 @@ impl Editor {
                         }
                     }),
                 )
-                .on_scroll_wheel(cx.listener(|editor, ev: &ScrollWheelEvent, _, cx| {
+                .on_scroll(cx.listener(|editor, ev: &ScrollEvent, _, cx| {
                     cx.stop_propagation();
                     let d = f32::from(ev.delta.pixel_delta(px(16.)).y)
                         + f32::from(ev.delta.pixel_delta(px(16.)).x);
@@ -2037,13 +2037,6 @@ impl Editor {
 
 pub(super) struct StripElement {
     pub(super) editor: Entity<Editor>,
-}
-
-impl IntoElement for StripElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 /// A shaped strip label, positioned at bake-time geometry (never re-shaped

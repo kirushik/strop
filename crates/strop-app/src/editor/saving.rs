@@ -943,7 +943,7 @@ impl Editor {
             // The Editor's own Esc handler hangs on a sibling: out of reach.
             .on_action(cx.listener(Self::escape_mode))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(div().w(px(430.)).bg(rgb(BG_COLOR)).border_1().border_color(rgb(RULE_COLOR))
                 .rounded(px(9.)).px(px(24.)).py(px(22.)).font_family("PT Serif")
                 .text_color(rgb(TEXT_COLOR)).child(div().text_size(px(18.)).child(title))

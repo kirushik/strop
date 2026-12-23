@@ -46,6 +46,38 @@ fn about_palette_entry_opens_the_colophon_through_the_editor_window() {
         "the real palette dispatch path must open the About window");
 }
 
+/// A sheet opens a moment after it is asked for.
+#[gpui::test]
+fn a_double_press_opens_one_sheet(cx: &mut gpui::TestAppContext) {
+    let (editor, window) = cx.add_window_view(|window, cx| {
+        let editor = Editor::new(cx, "test", SpanSet::default(), BlockMap::default());
+        window.focus(&editor.focus_handle, cx);
+        editor
+    });
+    for sheet in [0, 1] {
+        let press = |editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>| {
+            match sheet {
+                0 => editor.show_about(&crate::AboutStrop, window, cx),
+                _ => editor.show_shortcuts(&ShowShortcuts, window, cx),
+            }
+        };
+        window.update(|window, cx| {
+            editor.update_checked(cx, |editor, cx| {
+                press(editor, window, cx);
+                press(editor, window, cx);
+            });
+        });
+        window.run_until_parked();
+        assert_eq!(window.update(|_, cx| cx.windows().len()), 2, "the editor and one sheet");
+        // And the next press still closes it.
+        window.update(|window, cx| {
+            editor.update_checked(cx, |editor, cx| press(editor, window, cx));
+        });
+        window.run_until_parked();
+        assert_eq!(window.update(|_, cx| cx.windows().len()), 1);
+    }
+}
+
 #[test]
 fn mismatched_clipboard_metadata_falls_back_to_plain_text_paste() {
     let mut item = structural_clipboard("source\n");

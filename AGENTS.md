@@ -39,7 +39,8 @@ nix develop -c cargo <args>
   scripted-input harness.
 - `xtask`: release assets and packaging. `script/` is release
   tooling; `scripts/` is the visual rig.
-- `gpui` is pinned to our fork of Zed (`docs/gpui-fork.md`).
+- `gpui` comes from crates.io; the root `Cargo.toml` says what to mind
+  when bumping it (`docs/gpui-fork.md` is about the fork we had before).
 
 ## House rules
 
