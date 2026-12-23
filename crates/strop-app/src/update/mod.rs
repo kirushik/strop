@@ -126,7 +126,11 @@ pub fn startup_apply_if_staged() {
         set_status(UpdateState::AppliedThisLaunch { from, to, notes_url });
         return;
     }
-    let staged = storage::find_ready().ok().flatten();
+    let staged = storage::find_ready().ok().flatten().filter(|(artifact, ready, _)| {
+        let newer = supersedes(&ready.version, env!("CARGO_PKG_VERSION"));
+        if !newer { let _ = storage::remove_stage_for(artifact); }
+        newer
+    });
     let Some((artifact, ready, notes_url)) = staged else {
         if let Some(reason) = state.failed_reason {
             set_status(UpdateState::Failed { attempted: state.failed_attempted,
@@ -140,6 +144,16 @@ pub fn startup_apply_if_staged() {
     }
     if let Err(reason) = apply(&artifact, &ready, &notes_url) {
         fail(reason, Some(ready.version.clone()), Some(&artifact));
+    }
+}
+
+/// A stage waits for the next launch, and the writer may install a newer
+/// Strop by hand meanwhile. Only a stage newer than the running build is
+/// worth applying; anything else would take Strop backwards.
+fn supersedes(staged: &str, running: &str) -> bool {
+    match (semver::Version::parse(staged), semver::Version::parse(running)) {
+        (Ok(staged), Ok(running)) => staged > running,
+        _ => false,
     }
 }
 
@@ -195,6 +209,26 @@ mod channel_tests {
     }
 }
 
+/// The current manifest, once a trusted key vouches for it. Each signature
+/// file stands alone (§4 "The key"): `.minisig` carries the key 0.3.x
+/// trusts, `.minisig2` its successor, and either may be missing, late or of
+/// a kind this build can't read. The first that verifies ends the search.
+fn signed_manifest(fetcher: &dyn fetch::Fetcher, keys: &[minisign_verify::PublicKey])
+    -> Result<Vec<u8>, String>
+{
+    let bytes = fetch::fetch_following(fetcher, fetch::LATEST_URL, MANIFEST_LIMIT)?;
+    let mut refusals = Vec::new();
+    for suffix in [".minisig", ".minisig2"] {
+        match fetch::fetch_following(fetcher, &format!("{}{suffix}", fetch::LATEST_URL), MANIFEST_LIMIT)
+            .and_then(|signature| manifest::verify_signed(&bytes, &[signature], keys))
+        {
+            Ok(()) => return Ok(bytes),
+            Err(reason) => refusals.push(format!("{suffix}: {reason}")),
+        }
+    }
+    Err(refusals.join("; "))
+}
+
 /// Single-flight: one check/download cycle at a time, process-wide. The
 /// background loop and every "Check now" click share this gate — repeated
 /// clicks while checking must never stack concurrent 256 MiB downloads.
@@ -209,14 +243,7 @@ fn check_cycle(fetcher: &dyn fetch::Fetcher) {
     let _done = Done;
     set_status(UpdateState::Checking);
     let result = (|| {
-        let bytes = fetch::fetch_following(fetcher, fetch::LATEST_URL, MANIFEST_LIMIT)?;
-        let mut signatures = Vec::new();
-        signatures.push(fetch::fetch_following(fetcher, &format!("{}.minisig", fetch::LATEST_URL), MANIFEST_LIMIT)?);
-        if let Ok(second) = fetch::fetch_following(fetcher, &format!("{}.minisig2", fetch::LATEST_URL), MANIFEST_LIMIT) {
-            signatures.push(second);
-        }
-        let keys = manifest::baked_keys();
-        manifest::verify_signed(&bytes, &signatures, &keys)?;
+        let bytes = signed_manifest(fetcher, &manifest::baked_keys())?;
         let mut state = storage::load_state();
         let highest = state.highest_seen.as_deref().and_then(|s| semver::Version::parse(s).ok());
         let Some((manifest, target, version)) =
@@ -551,4 +578,67 @@ fn rollback() {
     let result: Result<(), String> = Err("no previous Strop application is available".into());
     if let Err(reason) = result { eprintln!("strop: rollback failed: {reason}"); std::process::exit(1); }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use std::io::Cursor;
+    use minisign::{KeyAlgorithm, KeyPair, sign};
+    use minisign_verify::PublicKey;
+    use super::*;
+
+    const MANIFEST: &[u8] = b"a manifest";
+
+    /// GitHub as the updater sees it: these files exist, the rest are 404.
+    struct Release(Vec<(&'static str, Vec<u8>)>);
+    impl fetch::Fetcher for Release {
+        fn get(&self, url: &str, _limit: u64) -> Result<fetch::Response, String> {
+            let found = self.0.iter().find(|(suffix, _)|
+                url.strip_prefix(fetch::LATEST_URL) == Some(*suffix));
+            Ok(fetch::Response { status: if found.is_some() { 200 } else { 404 },
+                headers: Default::default(),
+                body: found.map(|(_, body)| body.clone()).unwrap_or_default() })
+        }
+    }
+
+    fn signature(pair: &KeyPair) -> Vec<u8> {
+        sign(None, &pair.sk, Cursor::new(MANIFEST), None, None).unwrap().into_string().into_bytes()
+    }
+    fn public(pair: &KeyPair) -> PublicKey {
+        PublicKey::from_base64(&pair.pk.to_base64()).unwrap()
+    }
+
+    #[test]
+    fn either_signature_file_is_enough_when_its_key_is_trusted() {
+        let old = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let new = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let first = (".minisig", signature(&old));
+        let second = (".minisig2", signature(&new));
+        let accepts = |files: &[&(&'static str, Vec<u8>)], keys: &[PublicKey]| {
+            let mut release = vec![("", MANIFEST.to_vec())];
+            release.extend(files.iter().map(|f| (*f).clone()));
+            signed_manifest(&Release(release), keys).as_deref() == Ok(MANIFEST)
+        };
+        let (old, new) = (public(&old), public(&new));
+        // Before, during and after a rotation, against a dual-signed release.
+        assert!(accepts(&[&first, &second], &[old.clone()]));
+        assert!(accepts(&[&first, &second], &[old.clone(), new.clone()]));
+        assert!(accepts(&[&first, &second], &[new.clone()]));
+        // One file missing: what is left decides.
+        assert!(accepts(&[&first], &[old.clone(), new.clone()]));
+        assert!(accepts(&[&second], &[old.clone(), new.clone()]));
+        assert!(accepts(&[&second], &[new.clone()]));
+        assert!(!accepts(&[&first], &[new.clone()]));
+        assert!(!accepts(&[&second], &[old.clone()]));
+        assert!(!accepts(&[], &[old, new]));
+    }
+
+    #[test]
+    fn a_staged_update_never_takes_strop_backwards() {
+        assert!(supersedes("0.4.1", "0.4.0"));
+        assert!(supersedes("0.10.0", "0.9.0"));
+        assert!(!supersedes("0.4.0", "0.4.0"));
+        assert!(!supersedes("0.3.9", "0.4.0"));
+        assert!(!supersedes("not a version", "0.4.0"));
+    }
 }

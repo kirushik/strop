@@ -105,6 +105,10 @@ versions may still break things).
   below into one.
 - Sending the words just above an uncaptioned picture to the graveyard no
   longer deletes the picture with them.
+- An update that was downloaded but not yet installed no longer replaces a
+  newer Strop you installed by hand in the meantime.
+- A server that stops answering no longer ends update checks until Strop is
+  restarted.
 - **Windows: updates install again.** Versions 0.3.0 to 0.3.2 fail while
   staging every update. The copy you have can't fix itself: download this
   version by hand once.

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::time::Duration;
 
 pub const LATEST_URL: &str =
     "https://github.com/kirushik/strop/releases/latest/download/latest.json";
@@ -24,10 +25,27 @@ pub trait Fetcher: Send + Sync {
 
 pub struct NetworkFetcher;
 
+/// How long a server may say nothing before the check gives up on it.
+const STALL: Duration = Duration::from_secs(60);
+/// The slowest line worth waiting for, in bytes a second. Together with the
+/// byte budget it bounds a transfer that trickles without ever stalling.
+const SLOWEST: u64 = 8 * 1024;
+
+/// ureq waits forever unless told otherwise, and checks are single-flight:
+/// one silent server would end update checks until Strop is restarted.
+fn agent(limit: u64, stall: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder().max_redirects(0)
+        .timeout_resolve(Some(stall))
+        .timeout_connect(Some(stall))
+        .timeout_recv_response(Some(stall))
+        .timeout_per_read(Some(stall))
+        .timeout_global(Some(stall * 4 + Duration::from_secs(limit / SLOWEST)))
+        .build().into()
+}
+
 impl Fetcher for NetworkFetcher {
     fn get(&self, url: &str, limit: u64) -> Result<Response, String> {
-        let agent: ureq::Agent = ureq::Agent::config_builder().max_redirects(0).build().into();
-        let response = agent.get(url).call().map_err(|e| format!("update fetch failed: {e}"))?;
+        let response = agent(limit, STALL).get(url).call().map_err(|e| format!("update fetch failed: {e}"))?;
         let status = response.status().as_u16();
         let headers = response.headers().iter().filter_map(|(name, value)| {
             value.to_str().ok().map(|v| (name.as_str().to_ascii_lowercase(), v.to_owned()))
@@ -101,6 +119,35 @@ mod tests {
         if let Some(location) = location { headers.insert("location".into(), location.into()); }
         Response { status, headers, body: body.to_vec() }
     }
+    #[test]
+    fn a_server_that_goes_quiet_is_given_up_on() {
+        use std::io::Write;
+        use std::sync::mpsc;
+        // Quiet from the start, and quiet halfway through the body: either
+        // one used to hold the single check slot until Strop was restarted.
+        for opening in [&b""[..], b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let (done, finished) = mpsc::channel();
+            let (release, held) = mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.write_all(opening).unwrap();
+                let _ = held.recv();
+            });
+            std::thread::spawn(move || {
+                let outcome = agent(100, Duration::from_millis(200)).get(&url).call()
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.into_body().read_to_vec().map_err(|e| e.to_string()));
+                let _ = done.send(outcome.is_err());
+            });
+            assert_eq!(finished.recv_timeout(Duration::from_secs(20)), Ok(true),
+                "still waiting on a server that said {opening:?}");
+            drop(release);
+            server.join().unwrap();
+        }
+    }
+
     #[test]
     fn url_allowlist_is_exact() {
         for host in HOSTS { assert!(validate_url(&format!("https://{host}/x")).is_ok()); }
