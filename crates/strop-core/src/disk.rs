@@ -8,7 +8,7 @@
 //! replaces only bytes we have already seen — read at open, or written by
 //! us — and refuses with `ChangedOnDisk` for anything else.
 //!
-//! The usual save costs one `stat`. Only when that disagrees is the file
+//! The usual save costs one open and `stat`. Only when that disagrees is the file
 //! read and compared by content, so a touch, or a sync client laying the
 //! very same bytes back down, is not mistaken for a change.
 //!
@@ -132,7 +132,9 @@ impl DiskCopy {
 
     /// The refusal alone, for a caller with other files to write first.
     pub fn check(&mut self, path: &Path) -> io::Result<()> {
-        let meta = match fs::metadata(path) {
+        // Of the opened file: a network mount may answer a plain stat from
+        // memory, for up to a minute, but asks the server on open.
+        let meta = match fs::File::open(path).and_then(|file| file.metadata()) {
             Ok(meta) => meta,
             // Nothing there, nothing to bury.
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -152,12 +154,13 @@ impl DiskCopy {
 }
 
 /// Write `bytes` into `dir` as "name (label).ext", numbering past any file
-/// already there. Never replaces anything.
+/// already there and any name that is not `free`. Never replaces anything.
 pub(crate) fn write_beside(
     path: &Path,
     dir: &Path,
     label: &str,
     bytes: &[u8],
+    mut free: impl FnMut(&Path) -> bool,
 ) -> io::Result<PathBuf> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
@@ -168,6 +171,10 @@ pub(crate) fn write_beside(
             n => format!("{stem} ({label} {n}){ext}"),
         };
         let candidate = dir.join(name);
+        if candidate.exists() || !free(&candidate) {
+            n += 1;
+            continue;
+        }
         match fs::File::options().write(true).create_new(true).open(&candidate) {
             Ok(mut file) => {
                 let written = file.write_all(bytes).and_then(|()| sync_file(&file));

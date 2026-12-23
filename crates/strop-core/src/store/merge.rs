@@ -57,6 +57,8 @@ pub struct Merged {
     /// Each version had something of its own; the one whose timeline does
     /// not carry on stands whole in History.
     pub both: bool,
+    /// The merge brought this window something: words, marks, notes.
+    pub changed: bool,
     pub(crate) spans: SpanSet,
     pub(crate) blocks: BlockMap,
     pub(crate) notes: Annotations,
@@ -90,19 +92,33 @@ struct Side {
 }
 
 impl Side {
-    /// `Err` when a list does not read. Taken for an empty one, it would say
-    /// that its side had deleted everything.
+    /// `Err` when a list is there and does not read. Taken for an empty one,
+    /// it would say that its side had deleted everything.
     fn of_file(doc: &LoroDoc) -> Result<Self, String> {
         fn list<T>(doc: &LoroDoc, map: &str) -> Result<T, String>
         where
             T: Default + serde::de::DeserializeOwned,
         {
-            match doc.get_map(map).get("list").map(|v| v.into_value()) {
+            list_at(doc, map, "list")
+        }
+        fn list_at<T>(doc: &LoroDoc, map: &str, key: &str) -> Result<T, String>
+        where
+            T: Default + serde::de::DeserializeOwned,
+        {
+            match doc.get_map(map).get(key).map(|v| v.into_value()) {
                 Some(Ok(LoroValue::String(json))) => {
-                    serde_json::from_str(&json).map_err(|e| format!("the {map} cannot be read: {e}"))
+                    serde_json::from_str(&json).map_err(|e| format!("the {map} {key} cannot be read: {e}"))
                 }
-                _ => Ok(T::default()),
+                Some(_) => Err(format!("the {map} {key} is no list")),
+                None => Ok(T::default()),
             }
+        }
+        // Read leniently at open; here a guess would undo someone's marks.
+        let _: SpanSet = list_at(doc, BLOCKS_CONTAINER, "spans")?;
+        if doc.get_map(BLOCKS_CONTAINER).get("kinds").is_some_and(|v| {
+            !matches!(v.into_value(), Ok(LoroValue::String(_)))
+        }) {
+            return Err("the kinds of its lines cannot be read".into());
         }
         let (text, spans, blocks) = read_state_of(doc);
         let len = text.chars().count();
@@ -226,6 +242,12 @@ fn edits(from: &[Option<usize>], before: &Rope, after: &Rope) -> Option<Vec<Text
 /// either order is as good, but not to a reader: a sentence carried on here
 /// must not land behind the new paragraph added there, nor a new last
 /// paragraph among the Scraps. Moves the text in `doc`, and `from` with it.
+///
+/// To Loro a move is new characters in place of the old, and whoever still
+/// works on the old ones works on words that are gone: what they delete
+/// stays, what they mark is not marked. So only this window's own text ever
+/// moves. The other version's is in the file, and its writer may be at it
+/// right now.
 fn settle_order(
     doc: &LoroDoc,
     after: &mut Rope,
@@ -276,11 +298,13 @@ fn settle_order(
             },
         };
         if swap {
-            let moved = after.slice(b.clone()).to_string();
-            text.delete(b.start, b.len())?;
-            text.insert(a.start, &moved)?;
-            after.remove(b.clone());
-            after.insert(a.start, &moved);
+            let own = if first { a.clone() } else { b.clone() };
+            let to = if first { a.start + b.len() } else { a.start };
+            let moved = after.slice(own.clone()).to_string();
+            text.delete(own.start, own.len())?;
+            text.insert(to, &moved)?;
+            after.remove(own);
+            after.insert(to, &moved);
             for origins in from.iter_mut() {
                 origins[start..end].rotate_left(a.len());
             }
@@ -587,7 +611,7 @@ fn merge_checkpoints(kept: &Side, other: &Side, base: &Side) -> Vec<Checkpoint> 
     let same = |a: &Checkpoint, b: &Checkpoint| {
         a.timestamp_ms() == b.timestamp_ms()
             && match (&a.state, &b.state) {
-                (Some(a), Some(b)) => a.text == b.text,
+                (Some(a), Some(b)) => a == b,
                 _ => a.frontiers == b.frontiers,
             }
     };
@@ -682,6 +706,13 @@ impl Store {
         }
         let [at_ours, at_theirs, at_base] =
             [&our_vv, &their_vv, &common].map(|vv| doc.vv_to_frontiers(vv));
+        // For a version from before a compaction Loro answers with the cut
+        // itself. Everything since would look like something they removed.
+        for (at, vv) in [(&at_ours, &our_vv), (&at_theirs, &their_vv), (&at_base, &common)] {
+            if doc.frontiers_to_vv(at).as_ref() != Some(vv) {
+                return Err("their common past was compacted away".into());
+            }
+        }
         let at_merged = doc.oplog_frontiers();
         doc.checkout(&at_base).map_err(because("their common past is gone"))?;
         let base = Side::of_file(&doc)?;
@@ -778,10 +809,12 @@ impl Store {
         };
         // Neither version is simply the merged one: both end here.
         let joined = !kept.shows(&after, &spans, &blocks);
-        let margin = |notes: &Annotations, id: &dyn Fn(u64) -> u64| -> HashSet<(u64, bool)> {
-            notes.notes().iter().map(|n| (id(n.id), n.status == NoteStatus::Open)).collect()
-        };
-        if joined || margin(&kept.notes, &id) != margin(&notes, &|id| id) {
+        fn margin(notes: &Annotations, id: impl Fn(u64) -> u64) -> HashSet<(u64, bool, &str)> {
+            notes.notes().iter()
+                .map(|n| (id(n.id), n.status == NoteStatus::Open, n.body.as_str()))
+                .collect()
+        }
+        if joined || margin(&kept.notes, id) != margin(&notes, |id| id) {
             journal.record_merge(t + 1, &kept.notes, &notes, id);
         }
         let both = (joined || contested) && !other.shows(&after, &spans, &blocks);
@@ -827,24 +860,35 @@ impl Store {
             }
         }
         doc.commit();
+        let graveyard = Graveyard::from_records(graves);
+        let changed = !ours.shows(&after, &spans, &blocks)
+            || ours.notes.notes() != notes.notes()
+            || ours.graveyard.entries() != graveyard.entries();
         Ok((doc, Merged {
             ops: our_ops,
             both,
+            changed,
             spans,
             blocks,
             notes,
-            graveyard: Graveyard::from_records(graves),
+            graveyard,
             provenance: Provenance::from_records(origins),
             journal,
         }))
     }
 
     /// No honest merge: leave the file to whoever wrote it, and carry on as
-    /// "name (label)" beside it. The caller saves next.
-    pub fn continue_beside(&mut self, dir: &Path, label: &str) -> io::Result<PathBuf> {
+    /// "name (label)" beside it. The caller saves next, and says with `free`
+    /// which names no other window has.
+    pub fn continue_beside(
+        &mut self,
+        dir: &Path,
+        label: &str,
+        free: impl FnMut(&Path) -> bool,
+    ) -> io::Result<PathBuf> {
         fs::create_dir_all(dir)?;
         let bytes = self.prepare_copy_to(dir)?.bytes;
-        let path = write_beside(&self.path, dir, label, &bytes)?;
+        let path = write_beside(&self.path, dir, label, &bytes, free)?;
         let copy = DiskCopy::written(&bytes);
         // A fresh record, not the shared one: nothing prepared for the old
         // path may take this for permission.

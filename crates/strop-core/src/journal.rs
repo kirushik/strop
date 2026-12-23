@@ -349,7 +349,7 @@ impl Journal {
 
     /// Two versions became one at `t` (store/merge.rs). `was` is this
     /// timeline's own margin, `now` the merged one, `id` its new numbering:
-    /// record what the other version brought, closed or removed, then where
+    /// record what the other version brought, rewrote, closed or removed, then where
     /// every card stands in the merged text. That last event is recorded for
     /// an empty margin too: it keeps what is typed next after the merge.
     pub(crate) fn record_merge(
@@ -366,6 +366,19 @@ impl Journal {
                 id: n.id,
                 card_kind: n.kind,
                 range: n.range.clone(),
+                body: n.body.clone(),
+                title: n.title.clone(),
+                level: n.level.clone(),
+                pass_id: n.pass_id,
+                status: n.status,
+                orphaned: n.orphaned,
+                unverified: n.unverified,
+            });
+        }
+        for n in now.notes().iter().filter(|n| here(n.id).is_some_and(|w| w.body != n.body)) {
+            self.record_event(JournalEvent::CardEdited {
+                t,
+                id: n.id,
                 body: n.body.clone(),
                 title: n.title.clone(),
                 level: n.level.clone(),

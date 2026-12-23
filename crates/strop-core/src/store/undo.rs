@@ -34,6 +34,14 @@ pub(super) struct UndoShelf {
     last: Mutex<Option<PathBuf>>,
 }
 
+impl UndoShelf {
+    /// A copy is this same version, and will look for the same stack: the
+    /// original's next save may not take it away.
+    pub(super) fn keep_for_a_copy(&self) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 /// One name per version of one document: Loro's (peer, counter) heads are
 /// unique to it, whatever the file is called.
 fn file_name(at: &Frontiers) -> String {
@@ -178,6 +186,24 @@ mod tests {
             let (_, doc, history) = open(&path, &shelf);
             assert_eq!(undone(doc, history), "first");
         }
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_copy_keeps_its_undo_while_the_original_goes_on() {
+        let home = home("copy");
+        let (one, two, shelf) = (home.join("one.strop"), home.join("two.strop"), home.join("undo"));
+        let (store, mut doc, _) = open(&one, &shelf);
+        doc.edit_bytes(0..0, "first");
+        doc.edit_bytes(5..5, " second");
+        save(&store, &mut doc);
+        store.save_copy_to(&two).unwrap();
+        for _ in 0..2 {
+            doc.edit_bytes(0..0, "> ");
+            save(&store, &mut doc);
+        }
+        let (_, copy, history) = open(&two, &shelf);
+        assert_eq!(undone(copy, history), "first");
         let _ = fs::remove_dir_all(home);
     }
 

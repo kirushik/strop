@@ -1927,6 +1927,9 @@ impl Store {
             return Err(io::Error::other(reason.clone()));
         }
         let disk = itself.then(|| self.disk.clone());
+        if let Some(shelf) = &self.undo {
+            shelf.keep_for_a_copy();
+        }
         Ok(PreparedSave { path: path.to_owned(), bytes, disk, undo: None })
     }
 }

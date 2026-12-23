@@ -478,6 +478,32 @@ fn a_compacted_file_merges_with_later_forks_only() {
     assert_eq!(fs::read(&path).unwrap(), shallow);
 }
 
+/// Our copy was compacted; then a sync client puts an older version back,
+/// one from before the cut. What came after it is not "removed there".
+#[test]
+fn an_older_version_from_before_the_cut_removes_nothing() {
+    let path = file("older", "base");
+    let old = fs::read(&path).unwrap();
+    let mut ours = Window::open(&path);
+    ours.document.add_note(0..4, "keep me".into(), 1);
+    ours.save().unwrap();
+    let shallow = {
+        let doc = &ours.store.doc;
+        let at = doc.oplog_frontiers();
+        doc.export(ExportMode::ShallowSnapshot(std::borrow::Cow::Borrowed(&at))).unwrap()
+    };
+    fs::write(&path, shallow).unwrap();
+    let mut ours = Window::open(&path);
+    ours.document.toggle_format(0..4, InlineAttr::Strong);
+    fs::write(&path, &old).unwrap();
+    assert!(ours.save().is_err());
+    if let Joined::Merged(merged) = ours.join() {
+        ours.document.adopt(*merged);
+    }
+    assert_eq!(ours.document.notes().notes().len(), 1);
+    assert_eq!(marked(&ours, InlineAttr::Strong), ["base"]);
+}
+
 #[test]
 fn versions_kept_apart_are_both_untouched() {
     let path = file("apart", "ours");
@@ -492,7 +518,7 @@ fn versions_kept_apart_are_both_untouched() {
     assert!(matches!(ours.join(), Joined::Apart(_)));
     assert!(ours.save().is_err(), "a refused merge gives no permission");
     let dir = path.parent().unwrap();
-    let beside = ours.store.continue_beside(dir, "separate copy").unwrap();
+    let beside = ours.store.continue_beside(dir, "separate copy", |_| true).unwrap();
     ours.save().unwrap();
     assert_eq!(beside.file_name().unwrap(), "essay (separate copy).strop");
     assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -552,8 +578,106 @@ fn twin_notes_in_two_places_are_two_notes() {
     assert_eq!(at, [0..5, 10..16]);
 }
 
+/// This window merged and put both ends in reading order. The other one has
+/// not heard of it yet and goes on with its own words: taking some back,
+/// carrying on, marking them. All of that is about the very words that
+/// stand in the merged text, not about copies of them.
+#[test]
+fn the_other_window_goes_on_with_words_that_were_reordered() {
+    for round in 0..12 { // Loro orders by peer id, which is random
+        for (new, carries_on) in [("", "Start\nNext"), (" end and more", "Start end and more\nNext")] {
+            let (path, mut ours, mut theirs) = two("goes-on", "Start", |_| {});
+            theirs.write("", " end");
+            theirs.save().unwrap();
+            ours.write("", "\nNext");
+            ours.save_merging();
+            assert_eq!(ours.text(), "Start end\nNext");
+            theirs.write(" end", new);
+            theirs.save_merging();
+            assert_eq!(theirs.text(), carries_on, "round {round}");
+            ours.save_merging();
+            assert_eq!(ours.text(), carries_on, "round {round}");
+            agrees(&path, &ours);
+        }
+        let (path, mut ours, mut theirs) = two("goes-on", "Start", |_| {});
+        theirs.write("", " end");
+        theirs.save().unwrap();
+        ours.write("", "\nNext");
+        ours.save_merging();
+        bold(&mut theirs, "end");
+        theirs.save_merging();
+        assert_eq!(theirs.text(), "Start end\nNext");
+        assert_eq!(marked(&theirs, InlineAttr::Strong), ["end"], "round {round}");
+        agrees(&path, &theirs);
+    }
+}
+
+/// The other side rewrote a note: History shows the new words from the
+/// merge on, whichever timeline carries on.
+#[test]
+fn a_note_rewritten_elsewhere_is_rewritten_in_history() {
+    let (_, mut ours, mut theirs) = two("note-edit", "base words", |w| {
+        w.document.add_note(0..4, "first".into(), 1);
+    });
+    let id = theirs.document.notes().notes()[0].id;
+    theirs.document.set_note_body(id, "second".into());
+    theirs.save().unwrap();
+    ours.write("", ", and a good deal more here");
+    ours.save_merging();
+    assert_eq!(ours.document.notes().get(id).unwrap().body, "second");
+    let last = ours.document.journal().events.iter().rev().find_map(|e| match e {
+        JournalEvent::CardRaised { id: of, body, .. } | JournalEvent::CardEdited { id: of, body, .. }
+            if *of == id => Some(body.clone()),
+        _ => None,
+    });
+    assert_eq!(last.as_deref(), Some("second"));
+}
+
+/// A list that is there but is no list is damage, not a deletion.
+#[test]
+fn a_list_of_the_wrong_kind_deletes_nothing() {
+    let (path, mut ours, mut theirs) = two("not-a-list", "base words", |w| {
+        w.document.add_note(0..4, "keep me".into(), 1);
+    });
+    theirs.write("", " theirs");
+    theirs.save().unwrap();
+    let good = theirs.store.doc.export(ExportMode::Snapshot).unwrap();
+    ours.write("base", "our base");
+    for (map, key) in [(ANNOTATIONS_CONTAINER, "list"), (GRAVEYARD_CONTAINER, "list"),
+        (BLOCKS_CONTAINER, "spans"), (BLOCKS_CONTAINER, "kinds")]
+    {
+        let doc = LoroDoc::new();
+        doc.import(&good).unwrap();
+        doc.get_map(map).insert(key, 7).unwrap();
+        doc.commit();
+        fs::write(&path, doc.export(ExportMode::Snapshot).unwrap()).unwrap();
+        assert!(ours.save().is_err());
+        assert!(matches!(ours.join(), Joined::Apart(_)), "{map} {key}");
+    }
+}
+
+/// The same words at the same instant, but one of them bold: two versions.
+#[test]
+fn versions_that_differ_in_formatting_are_both_kept() {
+    let (_, mut ours, mut theirs) = two("bold-version", "base words", |_| {});
+    let state = |bold: bool| {
+        let mut spans = SpanSet::default();
+        if bold { spans.add(0..4, InlineAttr::Strong); }
+        CheckpointState { text: "base words".into(), spans, blocks: BlockMap::new(1) }
+    };
+    theirs.store.add_checkpoint_at("Draft", 5_000, state(true));
+    theirs.write("", " theirs");
+    theirs.save().unwrap();
+    ours.store.add_checkpoint_at("Draft", 5_000, state(false));
+    ours.write("base", "our base");
+    ours.save_merging();
+    let drafts = ours.store.checkpoints().iter().filter(|c| c.name == "Draft").count();
+    assert_eq!(drafts, 2);
+}
+
 /// Whatever two people do to one document, a word that one of them wrote,
-/// and kept, is in the result.
+/// and kept, is in the result, once; and one that was taken out by either
+/// stays out.
 #[test]
 fn no_word_is_ever_lost() {
     // xorshift: reproducible, and no dependency.
@@ -565,10 +689,13 @@ fn no_word_is_ever_lost() {
         (state % below.max(1) as u64) as usize
     };
     let mut merges = 0;
-    for round in 0..60 {
+    for _ in 0..60 {
         let (path, mut ours, mut theirs) = two(
             "random", "Один two 🎈\nthree\u{2028}four\nfive\n\nsix seven", |w| bold(w, "two"));
         let mut word = 0;
+        let mut alive: HashSet<String> = HashSet::new();
+        let mut dead: HashSet<String> = HashSet::new();
+        let mut seen: [Vec<String>; 2] = Default::default(); // by each window
         for _ in 0..3 {
             for (side, window) in [("o", &mut ours), ("t", &mut theirs)] {
                 let mut written = Vec::new();
@@ -578,7 +705,8 @@ fn no_word_is_ever_lost() {
                     let to = (from + [0, 0, 1, 9][roll(4)]).min(len);
                     let range = window.document.char_to_byte(from)..window.document.char_to_byte(to);
                     word += 1;
-                    let new = format!("⟨{side}{round}.{word}⟩");
+                    // One char each: nothing typed later can land inside it.
+                    let new = char::from_u32(0x4E00 + word).unwrap().to_string();
                     let sep = ["", " ", "\n", "\u{2028}"][roll(4)];
                     window.document.edit_bytes(range, &format!("{new}{sep}"));
                     written.push(new);
@@ -591,8 +719,22 @@ fn no_word_is_ever_lost() {
                     }
                 }
                 let before = window.text();
+                let (kept, cut): (Vec<_>, Vec<_>) =
+                    seen[usize::from(side == "t")].iter().cloned().chain(written.iter().cloned())
+                        .partition(|w| before.contains(w.as_str()));
+                alive.extend(kept);
+                dead.extend(cut);
                 window.save_merging();
                 let after = window.text();
+                for old in &dead {
+                    assert!(!after.contains(old.as_str()), "{old} is back: {before:?} -> {after:?}");
+                }
+                for one in &alive {
+                    let times = usize::from(!dead.contains(one));
+                    assert_eq!(after.matches(one.as_str()).count(), times, "{one} in {after:?}");
+                }
+                seen[usize::from(side == "t")] =
+                    alive.iter().filter(|w| after.contains(w.as_str())).cloned().collect();
                 for new in written.iter().filter(|w| before.contains(w.as_str())) {
                     assert!(after.contains(new.as_str()), "{new} of {before:?} not in {after:?}");
                 }
