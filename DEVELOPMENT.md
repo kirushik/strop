@@ -5,7 +5,7 @@ shell (`strop-app`) is built on [gpui](https://github.com/zed-industries/gpui).
 
 ## Build from source
 
-You need Rust 1.100 ([rustup.rs](https://rustup.rs)) and the system libraries
+You need Rust 1.100.1 ([rustup.rs](https://rustup.rs)) and the system libraries
 gpui depends on. `rust-toolchain.toml` pins that version, so rustup will fetch
 it for you; the workspace also declares it as `rust-version`, so an older
 compiler is refused by name rather than failing halfway through the build.

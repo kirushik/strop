@@ -534,7 +534,10 @@ impl Editor {
             let opened = opening.await;
             editor.update(cx, |editor, _| {
                 editor.keymap_opening = false;
-                editor.keymap_window = opened.ok();
+                // Only a side window: the manuscript stays open without it.
+                editor.keymap_window = opened
+                    .inspect_err(|e| eprintln!("strop: the keyboard map did not open: {e:#}"))
+                    .ok();
             }).ok();
         })
         .detach();
@@ -567,7 +570,10 @@ impl Editor {
             let opened = opening.await;
             editor.update(cx, |editor, _| {
                 editor.about_opening = false;
-                editor.about_window = opened.ok();
+                // Only a side window: the manuscript stays open without it.
+                editor.about_window = opened
+                    .inspect_err(|e| eprintln!("strop: the About window did not open: {e:#}"))
+                    .ok();
             }).ok();
         })
         .detach();

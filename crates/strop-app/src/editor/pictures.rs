@@ -946,10 +946,6 @@ pub(super) fn caption_enter_opens_above(at_start: bool, caption_empty: bool) -> 
     at_start && !caption_empty
 }
 
-/// The asset's own extension names the clipboard bitmap's format (§9 copy):
-/// `put_asset` ids end ".png" / ".jpg" / ".webp" — the §5b import's whole
-/// output alphabet. Anything else (a legacy id) claims PNG and lets the
-/// paster's own sniffer disagree.
 /// The pictures whose pixels are in memory, and for whom. GPUI keeps a
 /// decoded picture until it is told to drop it, and a page-sized one is some
 /// 15 MB — so a surface asks for the pictures near the eye, and whatever
@@ -1065,6 +1061,10 @@ pub(super) fn pictures_to_paint(
         .collect()
 }
 
+/// The asset's own extension names the clipboard bitmap's format (§9 copy):
+/// `put_asset` ids end ".png" / ".jpg" / ".webp" — the §5b import's whole
+/// output alphabet. Anything else (a legacy id) claims PNG and lets the
+/// paster's own sniffer disagree.
 pub(super) fn image_format_for_src(src: &str) -> gpui::ImageFormat {
     match src.rsplit('.').next() {
         Some("jpg") | Some("jpeg") => gpui::ImageFormat::Jpeg,
