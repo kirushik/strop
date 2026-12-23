@@ -3,7 +3,9 @@
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::name::QName;
 use quick_xml::{Reader, Writer};
 
 const BOOKMARK_NS: &str = "http://www.freedesktop.org/standards/desktop-bookmarks";
@@ -116,29 +118,29 @@ fn update(source: &[u8], uri: &str, now: &str, markdown: bool) -> Result<Vec<u8>
             Event::Start(mut event) => {
                 depth += 1;
                 let local = event.local_name();
-                if local.as_ref() == b"xbel" { found_root = true; }
-                if local.as_ref() == b"bookmark" {
-                    matching = attribute(&event, b"href").as_deref() == Some(uri);
+                if local.as_ref() == "xbel" { found_root = true; }
+                if local.as_ref() == "bookmark" {
+                    matching = attribute(&event, "href").as_deref() == Some(uri);
                     found |= matching;
                     if matching { replace_attrs(&mut event, now, None); }
-                } else if matching && local.as_ref() == b"applications" {
+                } else if matching && local.as_ref() == "applications" {
                     in_apps = true;
-                } else if matching && in_apps && local.as_ref() == b"application"
-                    && attribute(&event, b"name").as_deref() == Some("Strop")
+                } else if matching && in_apps && local.as_ref() == "application"
+                    && attribute(&event, "name").as_deref() == Some("Strop")
                 {
                     strop_app = true;
-                    let count = attribute(&event, b"count").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
+                    let count = attribute(&event, "count").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
                     replace_attrs(&mut event, now, Some(count));
                 }
                 writer.write_event(Event::Start(event))?;
             }
             Event::Empty(mut event) => {
                 let local = event.local_name();
-                if matching && in_apps && local.as_ref() == b"application"
-                    && attribute(&event, b"name").as_deref() == Some("Strop")
+                if matching && in_apps && local.as_ref() == "application"
+                    && attribute(&event, "name").as_deref() == Some("Strop")
                 {
                     strop_app = true;
-                    let count = attribute(&event, b"count").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
+                    let count = attribute(&event, "count").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + 1;
                     replace_attrs(&mut event, now, Some(count));
                 }
                 writer.write_event(Event::Empty(event))?;
@@ -146,12 +148,12 @@ fn update(source: &[u8], uri: &str, now: &str, markdown: bool) -> Result<Vec<u8>
             Event::End(event) => {
                 if depth == 0 { return Err(quick_xml::Error::from(io::Error::new(io::ErrorKind::InvalidData, "unmatched XBEL end tag"))); }
                 let local = event.local_name();
-                if matching && local.as_ref() == b"applications" {
+                if matching && local.as_ref() == "applications" {
                     if !strop_app { write_application(&mut writer, now, 1)?; }
                     in_apps = false;
                 }
-                if local.as_ref() == b"bookmark" { matching = false; strop_app = false; }
-                if local.as_ref() == b"xbel" {
+                if local.as_ref() == "bookmark" { matching = false; strop_app = false; }
+                if local.as_ref() == "xbel" {
                     if !found { write_bookmark(&mut writer, uri, now, markdown)?; }
                     root_closed = true;
                 }
@@ -166,7 +168,7 @@ fn update(source: &[u8], uri: &str, now: &str, markdown: bool) -> Result<Vec<u8>
     Ok(writer.into_inner())
 }
 
-fn attribute(event: &BytesStart<'_>, name: &[u8]) -> Option<String> {
+fn attribute(event: &BytesStart<'_>, name: &str) -> Option<String> {
     event.attributes().with_checks(true).find_map(|attr| {
         let attr = attr.ok()?;
         (attr.key.local_name().as_ref() == name).then(|| attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.into_owned())).flatten()
@@ -174,16 +176,18 @@ fn attribute(event: &BytesStart<'_>, name: &[u8]) -> Option<String> {
 }
 
 fn replace_attrs(event: &mut BytesStart<'_>, now: &str, count: Option<u64>) {
-    // Untouched attributes pass through as RAW bytes — decoding entities
-    // (normalized_value) and pushing the decoded text back as a byte
-    // slice would re-emit `&` unescaped, corrupting the shared file for
-    // every other reader. Only the exact unprefixed XBEL bookkeeping
-    // attributes are replaced; a namespaced foo:count is foreign data.
-    let attrs: Vec<(Vec<u8>, Vec<u8>)> = event.attributes().with_checks(false).filter_map(Result::ok)
-        .filter(|a| !matches!(a.key.as_ref(), b"modified" | b"visited" | b"timestamp" | b"count"))
-        .map(|a| (a.key.as_ref().to_vec(), a.value.into_owned())).collect();
+    // Untouched attributes pass through RAW, as an `Attribute`: pushed as a
+    // pair of strings, a value is escaped, and `&amp;` would become
+    // `&amp;amp;` for every other reader of the shared file. Only the exact
+    // unprefixed XBEL bookkeeping attributes are replaced; a namespaced
+    // foo:count is foreign data.
+    let attrs: Vec<(String, String)> = event.attributes().with_checks(false).filter_map(Result::ok)
+        .filter(|a| !matches!(a.key.as_ref(), "modified" | "visited" | "timestamp" | "count"))
+        .map(|a| (a.key.as_ref().to_owned(), a.value.into_owned())).collect();
     event.clear_attributes();
-    for (key, value) in &attrs { event.push_attribute((key.as_slice(), value.as_slice())); }
+    for (key, value) in &attrs {
+        event.push_attribute(Attribute { key: QName(key), value: value.as_str().into() });
+    }
     if count.is_some() { event.push_attribute(("timestamp", now)); } else {
         event.push_attribute(("modified", now)); event.push_attribute(("visited", now));
     }
