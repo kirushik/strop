@@ -56,14 +56,20 @@ ureq = { workspace = true }
 # so the dependency is target-gated, not merely unused (Copilot, PR #28).
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 ashpd = { version = "0.13.11", default-features = false,
-    features = ["async-io", "documents"] }
+    features = ["async-io", "documents", "settings"] }
 
 # The Windows swap dance: a running exe can be renamed but not unlinked;
 # self-replace owns that ritual (docs/releasing.md §4 "Apply").
 [target.'cfg(windows)'.dependencies]
 self-replace = "1"
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
 windows = { version = "0.62.2", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
+
+# One question — does the writer want less motion? (desktop.rs) — asked
+# through bindings GPUI's own tree already carries.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false,
+    features = ["std", "NSAccessibility", "NSWorkspace"] }
 
 [dev-dependencies]
 # Test-only minisign *signing* — production only ever verifies.

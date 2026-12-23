@@ -1341,8 +1341,14 @@ impl Store {
     }
 
     pub fn get_asset(&self, id: &str) -> Option<Vec<u8>> {
+        self.with_asset(id, <[u8]>::to_vec)
+    }
+
+    /// Look at an asset's bytes where they lie — for a reader of headers,
+    /// a book's worth of pictures is a lot to copy.
+    pub fn with_asset<R>(&self, id: &str, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
         match self.doc.get_map(ASSETS_CONTAINER).get(id)?.into_value() {
-            Ok(LoroValue::Binary(b)) => Some(b.to_vec()),
+            Ok(LoroValue::Binary(b)) => Some(read(&b)),
             _ => None,
         }
     }

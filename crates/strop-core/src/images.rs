@@ -158,10 +158,54 @@ pub fn import_image(bytes: Vec<u8>) -> Result<Imported, ImportError> {
 
 impl std::error::Error for ImportError {}
 
+/// A stored picture's size as it will be drawn (its EXIF turn applied, as
+/// the decoder applies it), read from the header without touching a pixel.
+/// `None` when the bytes are no picture we can read.
+pub fn drawn_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (w, h) = decoder.dimensions();
+    let sideways = matches!(
+        decoder.orientation(),
+        Ok(Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH)
+    );
+    Some(if sideways { (h, w) } else { (w, h) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::{Rgb, Rgba, RgbImage, RgbaImage};
+
+    #[test]
+    fn the_drawn_size_comes_from_the_header() {
+        let png = png_bytes(&RgbaImage::from_pixel(30, 20, Rgba([1, 2, 3, 255])));
+        assert_eq!(drawn_size(&png), Some((30, 20)));
+        // The pixels may be missing altogether.
+        assert_eq!(drawn_size(&png[..60]), Some((30, 20)));
+        assert_eq!(drawn_size(b"no picture"), None);
+    }
+
+    /// A camera's sideways shot is drawn upright, so its box is upright too.
+    #[test]
+    fn a_turned_picture_reports_its_turned_size() {
+        use image::ImageEncoder as _;
+        // The shortest EXIF there is: one entry, Orientation (0x0112) = 6.
+        let exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut png = Vec::new();
+        let mut encoder = PngEncoder::new(&mut png);
+        encoder.set_exif_metadata(exif.to_vec()).unwrap();
+        encoder
+            .write_image(&[0; 30 * 20 * 3], 30, 20, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(drawn_size(&png), Some((20, 30)));
+    }
 
     fn png_bytes(img: &RgbaImage) -> Vec<u8> {
         let mut out = Vec::new();

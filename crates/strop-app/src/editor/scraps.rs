@@ -532,7 +532,7 @@ impl Editor {
     /// says *down*, toward the pile. reduce_motion drops the drift.
     pub(super) fn render_park_ghost(&self) -> Option<gpui::AnyElement> {
         let (g, _) = self.park_ghost.as_ref()?;
-        let reduce = self.config.reduce_motion;
+        let reduce = self.config.reduces_motion();
         let (top, left) = (g.top, g.left);
         Some(
             div()

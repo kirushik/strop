@@ -2490,3 +2490,155 @@ fn diagnosis_band_edge_is_the_gpui_underline_wave() {
     assert!((diagnosis_wave_y(6.75, underline_y)
         - (center - DIAGNOSIS_WAVE_AMPLITUDE)).abs() < 0.0001);
 }
+
+/// Twelve pictures with a line of prose between them, saved and reopened.
+fn a_picture_book(cx: &mut gpui::TestAppContext, name: &str) -> (Store, Document, Vec<String>) {
+    let path = quit_test_path(name);
+    let _ = std::fs::remove_file(&path);
+    let (store, _) = Store::open(&path).unwrap();
+    let mut doc = Document::new("The first line.", SpanSet::default(), BlockMap::default());
+    let mut srcs = Vec::new();
+    for shade in 0..12u8 {
+        let src = store.put_asset(debug_png(600, 400, |_, _| [shade, 0, 0]), "png");
+        let end = doc.len_bytes();
+        doc.insert_image_block(end, src.clone());
+        srcs.push(src);
+    }
+    store.seed(&doc.text());
+    cx.run_until_parked();
+    (store, doc, srcs)
+}
+
+/// The test's own handle: GPUI's cache goes by the bytes, not the handle.
+fn decoded(srcs: &[String], cx: &App, editor: &Entity<Editor>) -> Vec<usize> {
+    let editor = editor.read(cx);
+    let store = editor.store.as_ref().unwrap();
+    (0..srcs.len())
+        .filter(|&ix| {
+            Arc::new(gpui::Image::from_bytes(
+                image_format_for_src(&srcs[ix]),
+                store.get_asset(&srcs[ix]).unwrap(),
+            ))
+            .is_asset_cached(cx)
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn only_the_pictures_near_the_eye_are_in_memory(cx: &mut gpui::TestAppContext) {
+    let (store, doc, srcs) = a_picture_book(cx, "picture-memory");
+    let (editor, window) = cx.add_window_view(|_, cx| {
+        let mut editor = Editor::new(cx, "", SpanSet::default(), BlockMap::default());
+        editor.doc = doc;
+        editor.attach_store(store, cx);
+        editor
+    });
+    window.run_until_parked();
+    let at_the_top = window.update(|_, cx| decoded(&srcs, cx, &editor));
+    assert!(at_the_top.contains(&0), "the first picture is up: {at_the_top:?}");
+    assert!(at_the_top.len() < 8, "and the far ones are not: {at_the_top:?}");
+
+    window.update(|_, cx| {
+        editor.update_checked(cx, |editor, cx| {
+            editor.scroll_top = px(1_000_000.);
+            cx.notify();
+        });
+    });
+    window.run_until_parked();
+    let at_the_end = window.update(|_, cx| decoded(&srcs, cx, &editor));
+    assert!(at_the_end.contains(&11), "the last picture came up: {at_the_end:?}");
+    assert!(!at_the_end.contains(&0), "and the first was let go: {at_the_end:?}");
+
+    // Every picture held is a finished one, ready to paint.
+    window.update(|window, cx| {
+        let held: Vec<_> = editor.read(cx).held_pictures.page.values().cloned().collect();
+        assert!(!held.is_empty());
+        for image in held {
+            assert!(image.get_render_image(window, cx).is_some());
+        }
+    });
+
+    // The reading room holds its own, and gives them back at the door.
+    let toggle = |window: &mut gpui::VisualTestContext| {
+        window.update(|window, cx| {
+            editor.update_checked(cx, |ed, cx| ed.read_it_cold(&ReadItCold, window, cx));
+        });
+        window.run_until_parked();
+        window.update(|_, cx| editor.read(cx).held_pictures.book.len())
+    };
+    assert!((1..=6).contains(&toggle(window)), "a few pages' worth");
+    assert_eq!(toggle(window), 0);
+    let back = window.update(|_, cx| decoded(&srcs, cx, &editor));
+    assert_eq!(back, at_the_end, "what the page still shows survived the room");
+}
+
+/// The past shows the pictures it had, not only those the document kept.
+#[gpui::test]
+fn a_past_version_shows_a_picture_since_removed(cx: &mut gpui::TestAppContext) {
+    let (store, doc, srcs) = a_picture_book(cx, "picture-past");
+    let (editor, window) = cx.add_window_view(|_, cx| {
+        let mut editor = Editor::new(cx, "All gone.", SpanSet::default(), BlockMap::default());
+        editor.attach_store(store, cx);
+        editor
+    });
+    window.run_until_parked();
+    assert!(window.update(|_, cx| decoded(&srcs, cx, &editor)).is_empty());
+    window.update(|_, cx| {
+        editor.update_checked(cx, |editor, cx| {
+            editor.history_preview = Some(PreviewDoc {
+                text: doc.text(),
+                inserts: Vec::new(),
+                deletes: Vec::new(),
+                spans_bytes: Vec::new(),
+                kinds: doc.blocks().kinds().to_vec(),
+                boundary: None,
+                page: Default::default(),
+            });
+            cx.notify();
+        });
+    });
+    window.run_until_parked();
+    assert!(window.update(|_, cx| decoded(&srcs, cx, &editor)).contains(&0));
+}
+
+#[gpui::test]
+fn a_picture_has_its_height_before_it_is_decoded(cx: &mut gpui::TestAppContext) {
+    let (store, doc, srcs) = a_picture_book(cx, "picture-height");
+    let (editor, window) = cx.add_window_view(|_, cx| {
+        let mut editor = Editor::new(cx, "", SpanSet::default(), BlockMap::default());
+        editor.doc = doc;
+        editor.attach_store(store, cx);
+        editor
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        assert!(!decoded(&srcs, cx, &editor).contains(&11), "the last one is still far off");
+        let frame = editor.read(cx).last_frame.as_ref().unwrap();
+        let sizes: Vec<_> =
+            frame.paragraphs.iter().filter_map(|par| par.image.as_ref()).map(|i| i.1).collect();
+        assert_eq!(sizes.len(), 12);
+        assert!(sizes.iter().all(|size| *size == sizes[0] && size.height > px(100.)),
+            "so the text below never moves as pictures arrive: {sizes:?}");
+    });
+}
+
+#[test]
+fn a_press_on_the_bar_drags_only_once_it_travels() {
+    let moved = |x: f32, held: bool| MouseMoveEvent {
+        position: point(px(x), px(10.)),
+        pressed_button: held.then_some(MouseButton::Left),
+        modifiers: Default::default(),
+    };
+    let mut press = BarPress::default();
+    assert!(!press.becomes_drag(&moved(50., true)), "no press on the bar, no drag");
+    press.begin(point(px(10.), px(10.)));
+    assert!(!press.becomes_drag(&moved(12., true)), "a hand is never quite still");
+    assert!(press.becomes_drag(&moved(16., true)));
+    assert!(!press.becomes_drag(&moved(30., true)), "one drag a press");
+    press.begin(point(px(10.), px(10.)));
+    assert!(!press.becomes_drag(&moved(30., false)), "let go out of sight");
+    assert!(!press.becomes_drag(&moved(40., true)), "and that press is over");
+    press.begin(point(px(10.), px(10.)));
+    press.release();
+    assert!(!press.becomes_drag(&moved(30., true)), "a later drag is not the bar's");
+}

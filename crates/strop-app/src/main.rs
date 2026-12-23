@@ -21,6 +21,7 @@ mod aux_window;
 mod bookpage;
 mod commands;
 mod config;
+mod desktop;
 mod draw_guard;
 mod editor;
 mod hyphen;
@@ -157,13 +158,7 @@ fn save_at_quit(editor: gpui::Entity<Editor>, window: gpui::AnyWindowHandle, cx:
             editor.record_exit_state();
         });
         let _ = window.update(cx, |_, window, _| {
-            let b = window.bounds();
-            save_bounds((
-                f32::from(b.origin.x),
-                f32::from(b.origin.y),
-                f32::from(b.size.width),
-                f32::from(b.size.height),
-            ));
+            save_window(window.window_bounds());
         });
         async {}
     })
@@ -203,17 +198,67 @@ fn state_file() -> PathBuf {
     paths::state_dir().join("window.json")
 }
 
-fn load_bounds() -> Option<(f32, f32, f32, f32)> {
-    let json = std::fs::read_to_string(state_file()).ok()?;
-    serde_json::from_str(&json).ok()
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedWindow {
+    /// x, y, width, height — of the floating window, also when it was left
+    /// maximized: that is the size it goes back to.
+    bounds: (f32, f32, f32, f32),
+    state: SavedState,
 }
 
-fn save_bounds(b: (f32, f32, f32, f32)) {
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SavedState {
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+fn window_from_json(json: &str) -> Option<WindowBounds> {
+    let saved = serde_json::from_str::<SavedWindow>(json)
+        // Up to 0.3.2 the file was the four numbers alone.
+        .or_else(|_| {
+            serde_json::from_str(json)
+                .map(|bounds| SavedWindow { bounds, state: SavedState::Windowed })
+        })
+        .ok()?;
+    let (x, y, w, h) = saved.bounds;
+    let bounds = Bounds {
+        origin: gpui::point(px(x), px(y)),
+        size: size(px(w.max(400.)), px(h.max(300.))),
+    };
+    Some(match saved.state {
+        SavedState::Windowed => WindowBounds::Windowed(bounds),
+        SavedState::Maximized => WindowBounds::Maximized(bounds),
+        SavedState::Fullscreen => WindowBounds::Fullscreen(bounds),
+    })
+}
+
+fn window_to_json(window: WindowBounds) -> Option<String> {
+    let (b, state) = match window {
+        WindowBounds::Windowed(b) => (b, SavedState::Windowed),
+        WindowBounds::Maximized(b) => (b, SavedState::Maximized),
+        WindowBounds::Fullscreen(b) => (b, SavedState::Fullscreen),
+    };
+    let bounds = (
+        f32::from(b.origin.x),
+        f32::from(b.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height),
+    );
+    serde_json::to_string(&SavedWindow { bounds, state }).ok()
+}
+
+fn load_window() -> Option<WindowBounds> {
+    window_from_json(&std::fs::read_to_string(state_file()).ok()?)
+}
+
+fn save_window(window: WindowBounds) {
     let path = state_file();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(json) = serde_json::to_string(&b) {
+    if let Some(json) = window_to_json(window) {
         let _ = std::fs::write(path, json);
     }
 }
@@ -713,13 +758,8 @@ fn main() {
             None => (SAMPLE.to_owned(), SpanSet::default(), BlockMap::default(), None),
         };
 
-        let bounds = match load_bounds() {
-            Some((x, y, w, h)) => Bounds {
-                origin: gpui::point(px(x), px(y)),
-                size: size(px(w.max(400.)), px(h.max(300.))),
-            },
-            None => Bounds::centered(None, size(px(960.), px(720.)), cx),
-        };
+        let window_bounds = load_window()
+            .unwrap_or_else(|| WindowBounds::centered(None, size(px(960.), px(720.)), cx));
         let title = {
             let stem = doc_path
                 .as_ref()
@@ -732,7 +772,7 @@ fn main() {
         let window = open_document_window(
             WindowOptions {
                 app_id: Some("cc.pimenov.strop".to_owned()),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 titlebar: Some(TitlebarOptions {
                     title: Some(title.clone().into()),
                     // Strop draws its own titlebar, so the OS must not stack a
@@ -754,6 +794,10 @@ fn main() {
                     traffic_light_position: Some(gpui::point(px(20.), px(11.))),
                     ..Default::default()
                 }),
+                // The bar moves the window itself (render_titlebar), so
+                // macOS need not hold every click on it back to see whether
+                // a drag or a double-click follows.
+                app_owns_titlebar_drag: true,
                 focus: !smoke,
                 // Strop draws its own titlebar and (since H2) its own resize
                 // borders. Request client-side decorations so the compositor
@@ -781,7 +825,19 @@ fn main() {
             },
             move |window, cx| {
                 window.set_window_title(&title);
+                window.observe_button_layout_changed(|window, _| window.refresh()).detach();
+                if !smoke {
+                    desktop::ask_about_motion(cx);
+                }
                 let editor = cx.new(|cx| {
+                    if !smoke {
+                        cx.observe_window_activation(window, |_: &mut Editor, window, cx| {
+                            if window.is_window_active() {
+                                desktop::ask_about_motion(cx);
+                            }
+                        })
+                        .detach();
+                    }
                     let mut editor = Editor::new(cx, &initial_text, initial_spans, initial_blocks);
                     editor.config = config::load();
                     // The first window is up: start the update checks (§4/§5
@@ -1001,6 +1057,28 @@ mod tests {
     }
 
     /// The window's own task has not come back yet, and the words are saved.
+    #[test]
+    fn a_window_comes_back_the_way_it_was_left() {
+        let at = Bounds {
+            origin: gpui::point(px(10.), px(20.)),
+            size: size(px(960.), px(720.)),
+        };
+        for left in [
+            WindowBounds::Windowed(at),
+            WindowBounds::Maximized(at),
+            WindowBounds::Fullscreen(at),
+        ] {
+            let json = window_to_json(left).unwrap();
+            assert_eq!(window_from_json(&json), Some(left), "{json}");
+        }
+        // The file older versions wrote.
+        assert_eq!(
+            window_from_json("[10.0,20.0,960.0,720.0]"),
+            Some(WindowBounds::Windowed(at))
+        );
+        assert_eq!(window_from_json("not json"), None);
+    }
+
     #[gpui::test]
     fn a_quit_right_after_the_window_opens_still_saves(cx: &mut TestAppContext) {
         let dir = std::env::temp_dir().join(format!("strop-quit-early-{}", std::process::id()));

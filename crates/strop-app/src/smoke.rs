@@ -861,7 +861,7 @@ pub fn maybe_run(window: WindowHandle<Editor>, cx: &mut App) {
             if key == "reduce:motion" {
                 window
                     .update(cx, |editor, _, cx| {
-                        editor.config.reduce_motion = true;
+                        editor.config.reduce_motion = Some(true);
                         cx.notify();
                     })
                     .ok();
