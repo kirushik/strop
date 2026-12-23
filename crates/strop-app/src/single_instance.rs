@@ -10,22 +10,23 @@
 //! socket name is derived from the document's canonical path, so every instance
 //! of the same document agrees and distinct documents never collide.
 //!
-//! Liveness is the socket itself, never a lock file: connecting succeeds only
-//! while a primary is alive to accept. On Unix a crashed primary can leave a
-//! stale socket *file* behind, which the next launch unlinks before rebinding;
-//! on Windows the named pipe simply ceases to exist when its server process
-//! dies, so there is nothing to clean up. Either way a dead instance can never
-//! lock you out of your own document — the one failure mode a naive lock would
-//! introduce. The cost is a microscopic simultaneous-launch race (both fail to
-//! connect, both try to bind): the loser of the bind reconnects and hands off;
-//! only a truly concurrent bind could open two windows, which is exactly
-//! today's behaviour, so never a regression.
+//! Ownership is an OS file lock, held for as long as the document is open;
+//! the socket only carries the request to surface. The two used to be one —
+//! whoever could bind was the owner — but connect, unlink a stale socket,
+//! bind is three steps, and launches that overlapped inside them both won.
+//! A lock is one step. It is also not the lock FILE that people rightly
+//! distrust: the kernel drops the lock with the process that held it, so a
+//! crash can never lock you out of your own document. The empty file left
+//! behind means nothing and is never unlinked (unlinking it would bring the
+//! race back); it lives in the runtime dir, which logout clears.
 
+use std::fs::{File, TryLockError};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use interprocess::local_socket::{Listener, ListenerOptions, Stream, prelude::*};
 
@@ -33,6 +34,11 @@ use interprocess::local_socket::{Listener, ListenerOptions, Stream, prelude::*};
 /// irrelevant — receiving *anything* means "another instance wants this file
 /// surfaced"; the byte is just so the primary's read returns.
 const RAISE: &[u8] = b"raise\n";
+
+/// How long a second launch keeps ringing for an owner that holds the lock
+/// but is not listening yet.
+const RAISE_ATTEMPTS: u32 = 50;
+const RAISE_RETRY: Duration = Duration::from_millis(20);
 
 /// Result of trying to claim a document for this process.
 pub enum Claim {
@@ -52,11 +58,25 @@ pub enum Claim {
 /// are the same binary, so they always agree.) On Windows this path is just a
 /// source for the pipe name; no file is created there.
 pub fn socket_path(file: &Path) -> PathBuf {
-    let canon = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let canon = identity(file);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     canon.hash(&mut hasher);
     let id = hasher.finish();
     crate::paths::runtime_dir().join(format!("strop-{id:016x}.sock"))
+}
+
+/// One spelling per document, the same before its first save as after it: an
+/// unborn file cannot be canonicalized, but the folder it will live in can.
+fn identity(file: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(file) {
+        return canon;
+    }
+    let file = strop_core::disk::follow_link(file);
+    let absolute = std::path::absolute(&file).unwrap_or(file);
+    match (absolute.parent().map(std::fs::canonicalize), absolute.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => absolute,
+    }
 }
 
 /// The interprocess name for that rendezvous socket. Windows named pipes live
@@ -79,50 +99,62 @@ fn socket_name(socket: &Path) -> std::io::Result<interprocess::local_socket::Nam
     socket.to_fs_name::<GenericFilePath>()
 }
 
-/// Try to claim `file` for this process. Connects first: a live primary
-/// answers and is sent a raise (-> `AlreadyOpen`); otherwise any stale socket
-/// is cleared and we bind it ourselves (-> `Primary`).
+/// Try to claim `file` for this process. Holding the lock is what makes us
+/// `Primary`; finding it held means a live window owns the document, which
+/// is asked to surface (-> `AlreadyOpen`).
 pub fn claim(file: &Path) -> std::io::Result<Claim> {
     let socket = socket_path(file);
+    if let Some(dir) = socket.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(socket.with_extension("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            // The owner may be a launch that is itself only milliseconds old
+            // and not listening yet. It owns the document either way.
+            for _ in 0..RAISE_ATTEMPTS {
+                if connect_and_raise(&socket) {
+                    break;
+                }
+                std::thread::sleep(RAISE_RETRY);
+            }
+            return Ok(Claim::AlreadyOpen);
+        }
+        Err(TryLockError::Error(e)) => return Err(e),
+    }
+    // A live socket nobody holds the lock for is a window of a Strop from
+    // before the lock existed, still open across an update.
     if connect_and_raise(&socket) {
         return Ok(Claim::AlreadyOpen);
     }
-    // No live primary answered. On Unix a crashed holder may have left a stale
-    // socket file and the runtime dir may not exist yet; clear and prepare it.
-    // Windows named pipes leave nothing behind, so neither step applies.
+    // Any socket file left now belongs to a dead process. Windows named
+    // pipes leave nothing behind.
     #[cfg(unix)]
-    {
-        let _ = std::fs::remove_file(&socket);
-        if let Some(dir) = socket.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-    }
-    let listener = match ListenerOptions::new()
-        .name(socket_name(&socket)?)
-        .create_sync()
-    {
-        Ok(listener) => listener,
-        Err(e) => {
-            // Lost a bind race to another just-launched instance: it is now
-            // the live primary, so hand off to it instead of failing.
-            if connect_and_raise(&socket) {
-                return Ok(Claim::AlreadyOpen);
-            }
-            return Err(e);
-        }
-    };
+    let _ = std::fs::remove_file(&socket);
+    let listener = socket_name(&socket)
+        .and_then(|name| ListenerOptions::new().name(name).reclaim_name(false).create_sync());
     let raise = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
-    {
-        let raise = raise.clone();
-        let stop = stop.clone();
-        // Detached: a blocked accept dies with the process; Drop wakes it via a
-        // self-connect for the rare guard-outlives-process-exit case.
-        let _ = std::thread::Builder::new()
-            .name("strop-single-instance".into())
-            .spawn(move || accept_loop(listener, raise, stop));
+    match listener {
+        // Without the doorbell we still own the document; a second launch
+        // just cannot bring this window forward.
+        Err(e) => eprintln!("strop: cannot listen for later launches: {e}"),
+        Ok(listener) => {
+            let raise = raise.clone();
+            let stop = stop.clone();
+            // Detached: a blocked accept dies with the process; Drop wakes it via a
+            // self-connect for the rare guard-outlives-process-exit case.
+            let _ = std::thread::Builder::new()
+                .name("strop-single-instance".into())
+                .spawn(move || accept_loop(listener, raise, stop));
+        }
     }
-    Ok(Claim::Primary(InstanceGuard { socket, raise, stop }))
+    Ok(Claim::Primary(InstanceGuard { socket, raise, stop, _lock: lock }))
 }
 
 /// Connect to a primary and ask it to surface. `true` iff something live
@@ -167,6 +199,11 @@ pub struct InstanceGuard {
     socket: PathBuf,
     raise: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// Released by the field drop, AFTER `Drop::drop` has unlinked the
+    /// socket — so the next owner's fresh socket is never the one removed.
+    /// (The listener is told to leave the name alone: it dies on its own
+    /// thread, possibly later than this.)
+    _lock: File,
 }
 
 impl InstanceGuard {
@@ -194,7 +231,6 @@ impl Drop for InstanceGuard {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
-    use std::time::Duration;
 
     static N: AtomicU64 = AtomicU64::new(0);
 
@@ -214,6 +250,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    /// A link to a document that is yet to be written is that document.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_keeps_its_identity_when_its_target_is_born() {
+        let (link, target) = (temp_doc("link"), temp_doc("target"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let before = socket_path(&link);
+        assert_eq!(before, socket_path(&target));
+        std::fs::write(&target, "born").unwrap();
+        assert_eq!(before, socket_path(&link));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
     }
 
     /// Claim with a bounded retry: after a guard drops, the accept loop releases
@@ -251,6 +301,44 @@ mod tests {
         }
         assert!(wait_raise(&guard), "the primary must receive the raise request");
         drop(guard);
+    }
+
+    /// Double-clicking twice, or a session restore: the launches overlap,
+    /// and connect → unlink → bind let two of them win.
+    #[test]
+    fn simultaneous_claims_yield_exactly_one_primary() {
+        for round in 0..100 {
+            let doc = temp_doc(&format!("race-{round}"));
+            let gate = Arc::new(std::sync::Barrier::new(4));
+            let claims: Vec<_> = (0..4)
+                .map(|_| {
+                    let (doc, gate) = (doc.clone(), gate.clone());
+                    std::thread::spawn(move || {
+                        gate.wait();
+                        claim(&doc).expect("claim")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect();
+            let primaries =
+                claims.iter().filter(|c| matches!(c, Claim::Primary(_))).count();
+            assert_eq!(primaries, 1, "round {round}");
+        }
+    }
+
+    /// `strop new.strop` twice from a shell: the first window claims before
+    /// the file exists, the second after its first save.
+    #[test]
+    fn an_unborn_document_keeps_its_name_once_born() {
+        let name = format!("strop-si-relative-{}.strop", std::process::id());
+        let relative = Path::new(&name);
+        let before = socket_path(relative);
+        std::fs::File::create_new(relative).unwrap(); // never someone's file
+        let after = socket_path(relative);
+        std::fs::remove_file(relative).unwrap();
+        assert_eq!(before, after);
     }
 
     /// Unix-specific: a crashed primary leaves a dead socket *file* behind. The

@@ -7,6 +7,138 @@ versions may still break things).
 
 ## [Unreleased]
 
+### Fixed
+- **A document changed elsewhere is merged, not overwritten.** If a sync
+  service or another computer writes to a document that is open here, the
+  next save brings both sides' words together: text, formatting, notes,
+  Scraps and graveyard. The titlebar says so, and the other version stays
+  whole in History. A file that has nothing in common with this document is
+  left alone, and this one goes on as a "separate copy" beside it. (A
+  "conflicted copy" that the service itself puts beside the document is a
+  file of its own, and stays one.)
+- A save that a crash or a power cut stopped at the last step is kept: a day
+  later, words the document never got appear beside it as “(recovered)”. If it
+  was the first save of all, they do the next time that document is opened.
+- Two computers saving into one shared folder at the same moment can no longer
+  leave a half-written document there.
+- Two versions that turned the same line into different things (a heading
+  here, a quote there) keep this window's, and the other version is in
+  History.
+- **One window per document holds up**: across a rename, across two launches
+  at the same instant, and before a new document's first save.
+- **Markdown comes back as it went out.** Words that look like markup
+  (`1986. A good year`, `# `, `<u>`, `&amp;`), nested lists, line breaks in
+  quotes and lists, footnotes of several paragraphs, code with backticks in
+  it, addresses with spaces or brackets, and bold that starts or ends
+  mid-word all changed or fell apart in an exported file. On import, tables
+  and HTML keep their lines, `<b>`, `<i>` and `<br>` count, a picture no
+  longer brings an empty paragraph with it, and Windows line ends are fine.
+- **Export as Markdown** asks before replacing a file it did not write — most
+  often the very `.md` the document was imported from.
+- Exported pictures never replace a file already in the `.assets` folder, and
+  renaming a document never replaces one that appears under the new name at
+  that moment.
+- **macOS shortcuts are a Mac's.** ⌘ instead of ⌃, with ⌥ for words, ⌘ and
+  the arrows for lines and the document, the ⌃A/⌃E/⌃K/⌃Y layer, and ⌘W, ⌘M, ⌘H,
+  ⌘Q and ⌘, as in any other app. Home, End and the page keys scroll and leave
+  the caret alone. Where a plain swap would have run into the
+  system: find and replace is ⌥⌘F, a margin note ⌥⌘M, history ⌘Y, a footnote
+  ⇧⌘F, a quote ⌥⌘B, lists ⌥⌘U and ⌥⌘O, the formatting menu ⌘T. Menus, tooltips, the keyboard
+  map and the welcome guide show the shortcuts of the system they run on.
+- The welcome guide no longer describes an outline and an “End Session” that
+  are gone.
+- **Put back** gives a passage its space again when the gap it left was
+  closed, instead of running two words together. A whole scrap comes home as
+  a paragraph of its own.
+- An export, copy, rename or file dialog that fails says so in the titlebar;
+  it used to tell only the terminal.
+- An uncaptioned picture no longer vanishes when the words beside it are set
+  aside, put back or moved home, when it is alone in Scraps, or when its
+  caption is given a `# `.
+- Undoing a heading, bold or note change counts as a change: closing right
+  after it could keep the undone version in the file.
+- **Save a Copy** of a Markdown file that has not been edited yet has its
+  text in it; the copy was blank.
+- Saving works on a Mac's network shares and in VirtualBox shared folders,
+  where every save reported a failure. On Windows, documents from the oldest
+  versions of Strop can be saved again.
+- Flatpak before 1.13 threw away undo and recovery copies at quit.
+- Pasting formatted words onto a picture no longer deletes the picture, and
+  words copied out of a caption no longer turn a paragraph into one. Pasting
+  over a long passage keeps the passage in the graveyard, as typing over it
+  always did.
+- A picture added just above Scraps leaves the caret in the piece: the next
+  words went into the line between the two. Several pictures pasted at once
+  stay together, and one still loading while you read an older version waits
+  until you are back.
+- **Replace All** leaves alone a match that begins in the piece and ends in
+  Scraps, where it used to join the two.
+- Editing or emptying a margin note can be undone.
+- A version you restored is recorded with its formatting and pictures, not
+  only its words. Naming an older version no longer disarms Restore, and a
+  name still being typed when the window closes is kept.
+- Selecting words in an older version longer than the present one could crash
+  Strop, or copy the wrong words.
+- Renaming a document never takes along a file that someone else put under
+  its old name.
+- A Markdown import is no longer added to a document that arrived beside it
+  at the same moment.
+- **Save a Copy** works when the document itself cannot be saved.
+- Looking at an older version, no command changes the present text any more.
+  Footnote, Send to the Graveyard, Replace, Add Margin Note, Backspace on a
+  heading and composed input (dead keys included) all could.
+- **Insert Footnote** no longer deletes the selected words; the number lands
+  after them. With Scraps in the document, the definition stays with the
+  piece, so it is exported too.
+- **Styles stay on their own paragraphs after a hard line break.** One break
+  from imported Markdown (or text pasted from a PDF or an old Mac) shifted
+  every heading, list and picture below it by a paragraph on the page, in
+  History and in Compare. A hard break now also looks like one: a new line
+  with no paragraph gap.
+- **Documents no longer balloon as you write.** The undo history was written
+  into the file whole on every autosave: a few hours on a short essay could
+  make megabytes. It now waits in Strop's own state folder, so undo after a
+  reopen works as before on this computer, and does not travel with the file.
+- **Replace All** replaces every match, not the first 500, and one undo takes
+  it all back. A bold word stays bold when it is replaced.
+- Deleting a whole heading, quote or list item no longer turns the paragraph
+  below into one.
+- Sending the words just above an uncaptioned picture to the graveyard no
+  longer deletes the picture with them.
+- **Windows: updates install again.** Versions 0.3.0 to 0.3.2 fail while
+  staging every update. The copy you have can't fix itself: download this
+  version by hand once.
+- Typing with an input method or a dead key over a long selection sends the
+  selected words to the graveyard, as plain typing does. The caret inside
+  the text being composed lands where the input method puts it.
+- Moving the caret across a hard line break from imported Markdown no longer
+  crashes, nor does setting that line aside.
+- A copy can be saved even when the document itself cannot be.
+- Saving follows a symlinked document and keeps its file permissions.
+- Escape closes the "could not be saved" dialog.
+
+## [0.3.2] — 2026-10-28
+
+A hotfix: Strop opens on macOS again, and the dependencies step past this
+autumn's security advisories.
+
+### Fixed
+- **macOS**: Strop opens again. The 0.3.x app bundle was signed and
+  notarized but its `Info.plist` never declared itself an application
+  (`CFBundlePackageType`), so Gatekeeper refused every launch with
+  "Apple could not verify Strop is free of malware". The release job
+  now checks the bundle the way a double-click does, so this can't
+  ship green again. If 0.3.0 or 0.3.1 never opened for you, download
+  0.3.2 by hand — the copy you have can't start, so it can't update
+  itself either.
+
+### Changed
+- Security updates: the TLS stack behind update checks (rustls,
+  rustls-webpki, webpki-roots) moves past six advisories, and the
+  parser behind opening and pasting Markdown (pulldown-cmark) past
+  RUSTSEC-2026-0414 — which needs a parser option Strop never turns
+  on, but the patch release carries other fixes too.
+
 ## [0.3.1] — 2026-08-11
 
 A settling-in release: Strop takes its seat in the desktop's own furniture —
@@ -331,7 +463,8 @@ unverified and unsigned.
 - Configuration via `~/.config/strop/config.toml`.
 - GPL-3.0-or-later. Supply-chain gating (cargo-deny) and three-OS CI.
 
-[Unreleased]: https://github.com/kirushik/strop/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/kirushik/strop/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/kirushik/strop/releases/tag/v0.3.2
 [0.3.1]: https://github.com/kirushik/strop/releases/tag/v0.3.1
 [0.3.0]: https://github.com/kirushik/strop/releases/tag/v0.3.0
 [0.2.0]: https://github.com/kirushik/strop/releases/tag/v0.2.0

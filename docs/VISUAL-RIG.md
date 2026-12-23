@@ -1,104 +1,57 @@
 # The visual verification rig
 
-How Strop screenshots itself for autonomous UI verification, why each
-piece exists, and what would make it better. Useful beyond this project:
-the core problem (agent needs pixels; GNOME Wayland forbids external
-capture) is universal.
+How Strop is run and photographed without a person at the screen. A
+headless sway compositor hosts the real app, a script feeds it input,
+and grim captures the frame. Nothing should appear on the desktop.
 
-## The problem
+Everything the rig calls (sway, grim, ImageMagick, jq) is in the
+flake's dev shell. Build first: the scripts run `target/debug/strop`.
 
-GNOME Wayland deliberately prevents one app from reading another's
-pixels: `org.gnome.Shell.Screenshot` is allowlisted to GNOME's own
-tools, the freedesktop Screenshot portal pops an interactive dialog,
-and X11 tools (scrot/import) see only black for Wayland-native windows.
-So an agent cannot photograph the app it is testing — every visual bug
-needed a human screenshot. Two loopholes exist, and the rig uses both.
+## The scripts
 
-## Loophole 1: XWayland (scripts/shot.sh — the everyday rig)
+- `scripts/wshot.sh out.png SCALE [doc] [keys…]` takes a screenshot at
+  any scale. `WSHOT_MODE=1100x800` sets the window size (sway tiles it
+  to fill the output), `WSHOT_FLOAT=WxH` floats it so the client-side
+  shadow shows, and `WSHOT_BG=#f4f2ec` gives a light desktop to judge
+  that shadow against.
+- `scripts/wrun.sh doc [keys…]` runs a script and prints the end of the
+  app's output. `WRUN_TAIL` widens that window.
+- `scripts/rig-check.sh` is the assertion suite, and it exits non-zero
+  on any failure. CI does not run it.
+- `scripts/wflip.sh` and `scripts/wmigrate.sh` test scale changes; see
+  below.
 
-X11 *clients'* window contents ARE readable by X11 tools (XGetImage),
-even under GNOME Wayland, because XWayland keeps real backing for its
-windows. So Strop builds with BOTH backends (wayland + x11 cargo
-features; gpui picks at runtime: WAYLAND_DISPLAY set → wayland, else
-DISPLAY → x11), and the rig launches it as an X11 client on the
-session's XWayland (`env -u WAYLAND_DISPLAY DISPLAY=:0`), then captures
-with ImageMagick `import -window <id>` (window found via `xwininfo
--root -tree | grep Strop`).
+`wrun.sh` and `wshot.sh` (so `rig-check.sh` too) make their own private
+runtime directory. `wflip.sh` and `wmigrate.sh` look for a socket in
+`$XDG_RUNTIME_DIR`: **give those two a private one**, or they can find
+your live desktop.
 
-Details that matter:
-- `STROP_SMOKE="keys…" STROP_SMOKE_HOLD=1` replays a keystroke script
-  through the real dispatch path, then HOLDS the window open and prints
-  "SMOKE HOLD" to stderr; the script polls for that marker, sleeps 1s,
-  captures, kills. Deterministic state, no races.
-- **Capture twice, keep the second**: unfocused XWayland surfaces
-  present frames lazily; the first XGetImage drains a stale frame from
-  1–2 keystrokes earlier. (Found empirically in F1.)
-- **HiDPI testing**: the x11 backend derives scale from the X resource
-  `Xft.dpi` (96 = 1×). `xrdb -query` to back up, merge `Xft.dpi: 192`
-  for 2×, restore after. Affects only newly connecting X clients.
-- `click:X,Y` smoke token injects real mouse events — but only works
-  under the X11 env; occluded Wayland windows hit-test a stale frame.
+## Scripted input
 
-KNOWN COST: the window appears on the user's desktop and can steal
-focus (X11 maps it visibly; gpui's `focus:false` does not prevent the
-WM from focusing a new window). Don't type while the rig runs — or
-better, see the wishlist.
+`STROP_SMOKE="keys…"` replays a script through the real dispatch path,
+then quits. `STROP_SMOKE_HOLD=1` holds the window open instead and
+prints "SMOKE HOLD" to stderr, which is what `wshot.sh` waits for.
+Besides keystrokes there are tokens such as `click:X,Y`, `seed:diag`
+and `dump:ui`; `crates/strop-app/src/smoke.rs` has them all.
 
-## Loophole 2: nested headless GNOME (the Wayland repro stand)
+## Never mutate state from a draw pass
 
-Bugs specific to the WAYLAND backend (e.g. the 2026-06 atlas-corruption
-investigation) can't be seen through loophole 1. But GNOME Shell can run
-as a *captive compositor we own*:
+The rig's first find, the 2026-06-12 Wayland glyph corruption, was an
+`entity.update()` inside a canvas prepaint closure. It re-dirtied the
+window mid-draw, and Wayland's frame-callback scheduling then tore the
+renderer's per-frame sprite bookkeeping. The rule: NEVER mutate app
+state from a draw-pass closure; capture geometry through an
+`Rc<RefCell>` instead. It is now machinery: `clippy.toml` bans raw
+`Entity::update` and `canvas`, and `draw_guard.rs` asserts the rule at
+runtime.
 
-    MUTTER_DEBUG_DUMMY_MONITOR_SCALES=2 dbus-run-session -- \
-      gnome-shell --headless --wayland --virtual-monitor 1280x1024 \
-                  --wayland-display wayland-9 --no-x11
+## Why a headless compositor
 
-- `dbus-run-session` gives it a private session bus (its Shell,
-  Screencast service, portals — all ours, no allowlist conflicts with
-  the real session).
-- `MUTTER_DEBUG_DUMMY_MONITOR_SCALES=2` makes the virtual monitor a
-  true 2× HiDPI display — the env the bug lives in.
-- Strop runs Wayland-NATIVE inside: `WAYLAND_DISPLAY=wayland-9 strop …`
-- Capture: `org.gnome.Shell.Screenshot` is still allowlisted even here,
-  but `org.gnome.Shell.Screencast.Screencast` works (returns
-  `(true, path.mp4)`); extract a frame with ffmpeg. CAVEAT (open): on a
-  headless monitor the encoder needs damage to produce frames — keep
-  the recording window ≥8s and drive keystrokes during it; first
-  attempts with a 3s static window yielded a 48-byte stub.
-
-## Wishlist (one sudo line)
-
-    sudo apt install sway grim xdotool xvfb
-
-- **sway + grim** (the big one): sway runs headless
-  (`WLR_BACKENDS=headless sway`) as a lightweight wlroots compositor;
-  grim implements wlr-screencopy and captures it directly — single
-  command, no D-Bus, no encoder, no damage caveat, and **fully isolated
-  from the user's session** (no windows on the desktop, no focus
-  stealing, parallel-safe). Replaces both loopholes for 90% of uses;
-  `swaymsg output … scale 2` gives HiDPI.
-- **xdotool**: synthetic clicks/keys on the X11 rig without patching
-  the smoke harness for every interaction.
-- **Xvfb**: same isolation for the X11 backend (rig currently borrows
-  the session's XWayland at :0 — that's the focus-stealing).
-
-## Update (sway era)
-
-With `sway`/`grim` installed the wishlist rig is live and replaced both
-loopholes for everyday work: `scripts/wshot.sh out.png SCALE [doc]
-[keys…]` (headless sway at any scale + grim capture) and
-`scripts/wrun.sh doc [keys…]` (sandboxed smoke runs, e.g. fixture
-creation). Nothing ever appears on the user's desktop. First trophy:
-the 2026-06-12 Wayland glyph corruption — reproduced, bisected (scale,
-footnotes, marks, lists, atlas pressure), and root-caused in one
-session: an entity.update() inside a canvas prepaint closure re-dirtied
-the window mid-draw; Wayland's frame-callback scheduling then tore the
-renderer's per-frame sprite bookkeeping. Rule extracted: NEVER mutate
-app state from a draw-pass closure — capture geometry through an
-Rc<RefCell> instead. (Now machinery, not prose: clippy.toml bans raw
-Entity::update/canvas, and strop-app/src/draw_guard.rs asserts the rule
-at runtime.)
+Wayland desktops don't let one app read another's pixels. The first
+rig worked around that by running Strop as an X11 client on the
+developer's own session, which stole focus, and a nested headless GNOME
+recorded video. Sway replaced both, and the X11 script (`shot.sh`) was
+deleted in 2026-12.
 
 ## wflip.sh — the scale-flip harness (Phase G)
 

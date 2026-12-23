@@ -15,6 +15,7 @@
 //! painter (editor.rs `StripElement`) reads these vecs and draws them.
 
 use strop_core::journal::{EditRun, Journal, JournalEvent};
+use strop_core::store::{MERGED, MERGED_ELSEWHERE, MERGED_HERE};
 
 // ---- Layout ----------------------------------------------------------------
 // The band, top → bottom (design §1, restored to the lab-mockup composition):
@@ -326,6 +327,9 @@ pub struct StationSnap {
     /// anchor (avoids the truncation-to-empty lie of anchoring on a stateless
     /// checkpoint; review mid).
     pub has_state: bool,
+    /// From a timeline a merge did not continue: shows itself, anchors
+    /// nothing after it (`Checkpoint::aside`).
+    pub aside: bool,
     /// The materialized state's word count (0 when stateless). A checkpoint-only
     /// span's axis EXTENT is the |Δwords| between its two ends — the legacy era
     /// (empty journal, no keystroke record) still gets a real, work-proportional
@@ -752,6 +756,8 @@ pub struct StripBake {
     /// Materialized-checkpoint anchor times (ms), sorted — the reconstruction
     /// anchor is the latest ≤ pos_ms (the editor holds the states themselves).
     pub anchor_ms: Vec<i64>,
+    /// Moments that are their own anchor and nobody else's.
+    pub aside_ms: Vec<i64>,
     /// Step destinations (ms), sorted+deduped: every station, both shoulders
     /// of every big cut/paste (the envelope's corners — "just before the
     /// damage" is where a rescue lands), the start, and now. Arrow keys walk
@@ -1047,12 +1053,14 @@ impl StripBake {
             // base a reconstruction (it would truncate to the empty doc).
             let mut v: Vec<i64> = stations
                 .iter()
-                .filter(|s| s.has_state)
+                .filter(|s| s.has_state && !s.aside)
                 .map(|s| s.created_ms)
                 .collect();
             v.sort_unstable();
             v
         };
+        let aside_ms =
+            stations.iter().filter(|s| s.has_state && s.aside).map(|s| s.created_ms).collect();
 
         // Step destinations: baked stations (deliberate marks only — an
         // invisible session seal must not attract an arrow or a detent),
@@ -1085,6 +1093,7 @@ impl StripBake {
             well_data,
             dates,
             anchor_ms,
+            aside_ms,
             snap_ms,
             now_ms,
         }
@@ -1151,6 +1160,8 @@ fn station_rank(name: &str, manual: bool) -> u8 {
         RANK_WRITER
     } else if name == "Before restore" || name.starts_with("Before restoring") {
         RANK_BEFORE_RESTORE
+    } else if name == MERGED_HERE || name == MERGED_ELSEWHERE {
+        RANK_BEFORE_RESTORE
     } else if name == "Restored" {
         RANK_RESTORE
     } else if name == "Exported" {
@@ -1161,6 +1172,7 @@ fn station_rank(name: &str, manual: bool) -> u8 {
         || name == "Session"
         || name == "Started"
         || name == "Fresh tutorial"
+        || name == MERGED
     {
         RANK_SESSION
     } else if name.starts_with("Checkpoint ") {
@@ -1192,7 +1204,9 @@ fn station_display(name: &str, manual: bool) -> String {
     // strip label of a writer-typed duplicate; its arrow target still lives.
     if name == "Fresh tutorial" {
         String::new()
-    } else if manual || name == "Restored" || name == "Exported" {
+    } else if manual
+        || ["Restored", "Exported", MERGED_HERE, MERGED_ELSEWHERE].contains(&name)
+    {
         name.to_owned()
     } else {
         String::new()
@@ -1269,6 +1283,17 @@ fn layout_labels(stations: &mut [Station], total_work: f32) {
             // tick stays.
             stations[i].show = false;
         }
+    }
+}
+
+impl StripBake {
+    /// The moment a reconstruction of `pos_ms` starts from. A version from
+    /// a timeline that was not continued answers only for itself.
+    pub fn anchor_at(&self, pos_ms: i64) -> Option<i64> {
+        if self.aside_ms.contains(&pos_ms) {
+            return Some(pos_ms);
+        }
+        anchor_index(&self.anchor_ms, pos_ms).map(|i| self.anchor_ms[i])
     }
 }
 
@@ -1922,6 +1947,11 @@ mod tests {
         assert_eq!(anchor_index(&anchors, 2_500_000), Some(1));
         // Before any anchor → None (replay from empty doc).
         assert_eq!(anchor_index(&anchors, 500_000), None);
+        // The version a merge set aside answers for its own moment only.
+        let bake = StripBake {
+            anchor_ms: anchors.clone(), aside_ms: vec![2_200_000], ..Default::default() };
+        assert_eq!(bake.anchor_at(2_200_000), Some(2_200_000));
+        assert_eq!(bake.anchor_at(2_200_001), Some(anchors[1]));
     }
 
     #[test]
@@ -2294,6 +2324,7 @@ mod tests {
             created_ms,
             name: name.into(),
             manual: true,
+            aside: false,
             has_state: true,
             words,
             chars,

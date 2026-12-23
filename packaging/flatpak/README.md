@@ -20,6 +20,10 @@ finding it gone from the next. That is silent data loss on the default
 first-launch path, so the grant is not optional; §7's red line is
 `--filesystem=home`, which this is not.
 
+`--persist=.local/state` keeps Strop's undo, recovery copies and separate
+copies. Flatpak 1.13 and later keep the state folder without being asked;
+on older ones it is on that same tmpfs.
+
 Portal paths themselves are durable: grants live in
 `~/.local/share/flatpak/db/documents` on the host, so a
 `/run/user/…/doc/…` path in recents survives restarts and reboots
