@@ -80,6 +80,10 @@ fn no_editing_command_reaches_the_live_text_from_the_past(cx: &mut gpui::TestApp
         // the verbs take different paths for the two.
         for selection in [0..10, 0..0] {
             let before = editor.update_checked(window, |editor, _| {
+                // Something to undo, and something to redo.
+                editor.doc.edit_bytes(0..0, "one ");
+                editor.doc.edit_bytes(0..0, "two ");
+                editor.doc.undo();
                 park(editor, "past words here");
                 editor.selected_range = selection.clone();
                 state(editor)
@@ -427,6 +431,8 @@ fn an_idle_window_yields_to_the_changed_file(cx: &mut gpui::TestAppContext) {
         editor.saving.quit_guard = QuitGuard::Saving;
         editor.settle_quit(cx);
         wait_out_the_save(editor);
+        // What the wake and the heartbeat do, in their order.
+        editor.merge_changed_file(false);
         editor.finish_quit_if_ready(cx);
         assert!(matches!(editor.saving.quit_guard, QuitGuard::Bypass));
         // main.rs flushes once more on the way out, and salvages on error.
@@ -564,6 +570,90 @@ fn a_merge_waits_for_the_writer_to_come_back(cx: &mut gpui::TestAppContext) {
         editor.flush_saves().unwrap();
     });
     assert_eq!(text_at(&path), "theirs base ours");
+}
+
+/// The search field remembers which match is chosen by its number, and the
+/// other side may have brought another match before it.
+#[gpui::test]
+fn a_merge_waits_for_the_search_to_close(cx: &mut gpui::TestAppContext) {
+    let (_, editor) = conflicted(cx, "merge-find");
+    in_window(cx, &editor, |editor, window, cx| {
+        editor.doc.edit_bytes(4..4, " ours");
+        editor.open_omni("ours".into(), window, cx);
+        editor.save_now().unwrap();
+        wait_out_the_save(editor);
+        editor.merge_changed_file(false);
+        assert_eq!(editor.doc.text(), "base ours");
+        editor.close_palette(window, cx);
+        editor.merge_changed_file(false);
+        assert_eq!(editor.doc.text(), "theirs base ours");
+    });
+}
+
+/// Away in the Scraps while the piece grows at its head: the way home still
+/// leads to the same letter.
+#[gpui::test]
+fn the_way_home_follows_a_merge(cx: &mut gpui::TestAppContext) {
+    let (_, editor) = conflicted(cx, "merge-home");
+    cx.update_entity(&editor, |editor, _| {
+        editor.doc.edit_bytes(4..4, " ours");
+        editor.excursion = Some((2, 0.0));
+        editor.last_manuscript_caret = 3;
+        editor.pile_end = Some(9);
+        editor.flush_saves().unwrap();
+        assert_eq!(editor.doc.text(), "theirs base ours");
+        assert_eq!(editor.excursion, Some((9, 0.0)));
+        assert_eq!((editor.last_manuscript_caret, editor.pile_end), (10, Some(16)));
+    });
+}
+
+/// Bold, or a note, is a change like any other, and the titlebar says so.
+#[gpui::test]
+fn a_merge_without_new_words_is_announced(cx: &mut gpui::TestAppContext) {
+    let path = home("merge-bold").join("essay.strop");
+    let (first, _) = Store::open(&path).unwrap();
+    first.seed("base");
+    first.save().unwrap();
+    let editor = stored(cx, &path);
+    let (theirs, loaded) = Store::open(&path).unwrap();
+    let loaded = loaded.unwrap();
+    let mut doc = Document::new(&loaded.text, loaded.spans, loaded.blocks);
+    doc.toggle_format(0..4, InlineAttr::Strong);
+    theirs.save_with_state(doc.spans(), doc.blocks(), &doc.export_history(0), doc.notes(),
+        doc.journal(), doc.graveyard(), doc.provenance()).unwrap();
+    cx.update_entity(&editor, |editor, _| {
+        editor.doc.edit_bytes(4..4, " ours");
+        editor.flush_saves().unwrap();
+        assert_eq!(editor.doc.text(), "base ours");
+        assert!(editor.doc.spans().covers(0..4, &InlineAttr::Strong));
+        assert!(matches!(editor.saving.file_news, Some(FileNews::Merged { .. })));
+    });
+}
+
+/// The window that has "essay (separate copy)" open may not have saved it
+/// yet: the name is free on disk and taken all the same.
+#[gpui::test]
+fn a_separate_copy_takes_no_name_another_window_holds(cx: &mut gpui::TestAppContext) {
+    use crate::single_instance::{Claim, claim};
+    let path = home("apart-held").join("essay.strop");
+    let (first, _) = Store::open(&path).unwrap();
+    first.seed("ours");
+    first.save().unwrap();
+    let editor = stored(cx, &path);
+    let held = path.with_file_name("essay (separate copy).strop");
+    let Ok(Claim::Primary(_unborn)) = claim(&held) else { panic!("their claim") };
+    std::fs::write(&path, "not a document").unwrap();
+    let next = path.with_file_name("essay (separate copy 2).strop");
+    cx.update_entity(&editor, |editor, cx| {
+        let Ok(Claim::Primary(guard)) = claim(&path) else { panic!("our claim") };
+        editor.hold_instance(guard, cx);
+        editor.doc.edit_bytes(4..4, " and more");
+        editor.flush_saves().unwrap();
+        assert_eq!(editor.store.as_ref().unwrap().path(), next);
+        assert!(matches!(claim(&next), Ok(Claim::AlreadyOpen)), "and holds its own");
+    });
+    assert!(!held.exists());
+    assert_eq!(text_at(&next), "ours and more");
 }
 
 // ---- Renaming takes the claim along -------------------------------------------

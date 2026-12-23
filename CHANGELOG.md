@@ -13,7 +13,9 @@ versions may still break things).
   next save brings both sides' words together: text, formatting, notes,
   Scraps and graveyard. The titlebar says so, and the other version stays
   whole in History. A file that has nothing in common with this document is
-  left alone, and this one goes on as a "separate copy" beside it.
+  left alone, and this one goes on as a "separate copy" beside it. (A
+  "conflicted copy" that the service itself puts beside the document is a
+  file of its own, and stays one.)
 - Two versions that turned the same line into different things (a heading
   here, a quote there) keep this window's, and the other version is in
   History.

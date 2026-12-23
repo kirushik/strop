@@ -320,7 +320,7 @@ mod tests {
         let name = format!("strop-si-relative-{}.strop", std::process::id());
         let relative = Path::new(&name);
         let before = socket_path(relative);
-        std::fs::write(relative, b"").unwrap();
+        std::fs::File::create_new(relative).unwrap(); // never someone's file
         let after = socket_path(relative);
         std::fs::remove_file(relative).unwrap();
         assert_eq!(before, after);

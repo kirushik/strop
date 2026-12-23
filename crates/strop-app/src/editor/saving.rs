@@ -698,7 +698,18 @@ impl Editor {
             // A field half-typed belongs to the text as it is now.
             || matches!(self.focus, CardFocus::Composing { .. })
             || self.link_input.is_some()
-            || self.alt_input.is_some();
+            || self.alt_input.is_some()
+            // The search knows its match by number.
+            || self.omni.input.is_some();
+        // A window on its way out settles this itself (finish_quit_if_ready):
+        // idle, it yields to the file and merges nothing.
+        let leaving = matches!(
+            self.saving.quit_guard,
+            QuitGuard::Saving | QuitGuard::SavingCopy | QuitGuard::Bypass
+        );
+        if !closing && leaving {
+            return;
+        }
         if !closing && (elsewhere || self.marked_range.is_some() || self.is_selecting) {
             return;
         }
@@ -714,13 +725,18 @@ impl Editor {
                 };
                 let (start, end) = (caret(self.selected_range.start), caret(self.selected_range.end));
                 let away = self.strip.saved_sel.as_ref().map(|s| (caret(s.start), caret(s.end)));
-                if !merged.ops.is_empty() {
+                let home = self.excursion.map(|(at, scroll)| (caret(at), scroll));
+                let (piece, pile) = (caret(self.last_manuscript_caret), self.pile_end.map(caret));
+                if merged.changed {
                     self.saving.file_news = Some(FileNews::Merged { both: merged.both });
                 }
                 self.doc.adopt(*merged);
                 self.selected_range = self.doc.char_to_byte(start)..self.doc.char_to_byte(end);
                 self.strip.saved_sel =
                     away.map(|(s, e)| self.doc.char_to_byte(s)..self.doc.char_to_byte(e));
+                self.excursion = home.map(|(at, scroll)| (self.doc.char_to_byte(at), scroll));
+                self.last_manuscript_caret = self.doc.char_to_byte(piece);
+                self.pile_end = pile.map(|at| self.doc.char_to_byte(at));
                 self.marked_range = None;
                 self.goal_x = None;
                 self.caret_attrs.clear();
@@ -785,13 +801,23 @@ impl Editor {
         use crate::single_instance::{Claim, claim};
         let Some(store) = &mut self.store else { return Ok(()) };
         let dir = dir_beside(store.path());
-        let path = store.continue_beside(&dir, SEPARATE_COPY)?;
-        if self.instance.is_some() {
-            match claim(&path) {
-                Ok(Claim::Primary(guard)) => self.instance = Some(guard),
-                // A name nobody had a moment ago; the save check still guards it.
-                _ => eprintln!("strop: could not claim {}", path.display()),
+        let claims = self.instance.is_some();
+        let mut held = None;
+        let path = store.continue_beside(&dir, SEPARATE_COPY, |path| {
+            if !claims {
+                return true;
             }
+            match claim(path) {
+                Ok(Claim::Primary(guard)) => held = Some(guard),
+                // Another window's, though perhaps not saved yet.
+                Ok(Claim::AlreadyOpen) => return false,
+                // The save check still guards it.
+                Err(e) => eprintln!("strop: could not claim {}: {e}", path.display()),
+            }
+            true
+        })?;
+        if claims {
+            self.instance = held;
         }
         crate::files::push_recent(&path);
         self.retitle = true;
