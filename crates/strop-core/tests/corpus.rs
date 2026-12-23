@@ -121,6 +121,7 @@ fn write_v0_2_0_fixture_deterministically() {
         GraveRegion::Manuscript,
         true,
         false,
+        (false, false),
     );
     let mut provenance = Provenance::default();
     provenance.add(7..13, "from quoted".into(), 1_600_000_003);
@@ -403,6 +404,7 @@ fn write_v0_3_1_fixture_deterministically() {
         GraveRegion::Manuscript,
         true,
         false,
+        (false, false),
     );
     graveyard.file(
         "compost line one\ncompost line two".into(),
@@ -414,6 +416,7 @@ fn write_v0_3_1_fixture_deterministically() {
         GraveRegion::Scraps,
         false,
         true,
+        (false, false),
     );
     let mut provenance = Provenance::default();
     provenance.add(char_range(text, "Quoted aside"), "Quoted aside".into(), 1_690_000_070);

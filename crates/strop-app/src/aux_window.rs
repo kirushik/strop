@@ -12,6 +12,7 @@ use gpui::{
 use gpui::prelude::*;
 
 use crate::icons::{self, icon};
+use crate::keys::{self, Os};
 
 pub const KEY_CONTEXT: &str = "AuxWindow";
 pub const HEADER_HEIGHT: f32 = 68.;
@@ -31,9 +32,13 @@ pub fn toggle_decision(present: bool) -> ToggleDecision {
 /// Shared keyboard grammar for every auxiliary window.  Keeping the
 /// context and bindings together makes it impossible for a new sheet to
 /// listen for a verb which its focused tree can never resolve.
-pub fn bindings() -> Vec<KeyBinding> {
-    vec![KeyBinding::new(
-        "escape", crate::editor::EscapeMode, Some(KEY_CONTEXT))]
+pub fn bindings(os: Os) -> Vec<KeyBinding> {
+    let mut all = keys::bind(os, "escape", &crate::editor::EscapeMode, Some(KEY_CONTEXT));
+    if os == Os::Mac {
+        // Closes the sheet; in the editor's own window it closes that.
+        all.push(keys::exactly("cmd-w", Box::new(crate::editor::EscapeMode), Some(KEY_CONTEXT)));
+    }
+    all
 }
 
 pub fn restore_editor_focus(
@@ -235,7 +240,7 @@ mod tests {
     fn escape_resolves_through_the_shared_context_for_both_aux_surfaces(
         cx: &mut TestAppContext,
     ) {
-        cx.update(|cx| cx.bind_keys(bindings()));
+        cx.update(|cx| cx.bind_keys(bindings(keys::HERE)));
         for _window_kind in ["keymap", "about"] {
             let escapes = Rc::new(Cell::new(0));
             let window = cx.update({

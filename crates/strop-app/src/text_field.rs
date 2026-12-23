@@ -28,6 +28,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::draw_guard::{DrawGuard, EntityUpdateExt as _};
 use crate::editor::{CARD_LINE_H, COMPOSER_INNER_W};
+use crate::keys::{self, Os};
 use crate::theme::{FIELD_SELECTION_BG, RULE_COLOR, TEXT_COLOR};
 
 // === Pure text/caret helpers (unit-tested; no GPUI) ======================
@@ -717,6 +718,44 @@ impl TextField {
         cx.notify();
     }
 
+    /// cmd-backspace on a Mac; at the start of a line, the break before it.
+    fn delete_to_line_start(
+        &mut self,
+        _: &FieldDeleteToLineStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = line_start(&self.content, self.cursor);
+        let from = if start == self.cursor { start.saturating_sub(1) } else { start };
+        let range = if self.has_selection() { self.sel_range() } else { from..self.cursor };
+        self.replace(range, "");
+        cx.notify();
+    }
+
+    /// ctrl-k on a Mac.
+    fn delete_to_line_end(
+        &mut self,
+        _: &FieldDeleteToLineEnd,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let end = line_end(&self.content, self.cursor);
+        let to = if end == self.cursor { (end + 1).min(self.content.len()) } else { end };
+        let range = if self.has_selection() { self.sel_range() } else { self.cursor..to };
+        // A secret stays where it is; it does not come out in the manuscript.
+        if !self.masked && !range.is_empty() {
+            cx.set_global(Killed(self.content[range.clone()].to_owned()));
+        }
+        self.replace(range, "");
+        cx.notify();
+    }
+
+    fn yank(&mut self, _: &FieldYank, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(killed) = cx.try_global::<Killed>().cloned() {
+            self.replace_text_in_range(None, &killed.0, window, cx);
+        }
+    }
+
     fn copy(&mut self, _: &FieldCopy, _: &mut Window, cx: &mut Context<Self>) {
         // Never copy a masked secret out; everything else copies the selection.
         if self.masked || !self.has_selection() {
@@ -756,6 +795,13 @@ impl TextField {
     }
 }
 
+/// What ctrl-k took last, for ctrl-y: a Mac keeps it apart from the
+/// clipboard, one for all its fields (docs/keymap-baseline.md §10.6).
+#[derive(Clone)]
+pub(crate) struct Killed(pub(crate) String);
+
+impl gpui::Global for Killed {}
+
 actions!(
     text_field,
     [
@@ -766,6 +812,9 @@ actions!(
         FieldBackspaceWord,
         FieldDelete,
         FieldDeleteWord,
+        FieldDeleteToLineStart,
+        FieldDeleteToLineEnd,
+        FieldYank,
         FieldTab,
         FieldPaste,
         FieldCopy,
@@ -803,10 +852,10 @@ pub(crate) struct FieldMove {
 /// The shared caret-movement / selection / delete / clipboard bindings every
 /// text field honors. `FieldMove { motion, select }` collapses the 16 movement
 /// chords into one action.
-pub(crate) fn field_editing_bindings(ctx: &'static str) -> Vec<KeyBinding> {
+pub(crate) fn field_editing_bindings(os: Os, ctx: &'static str) -> Vec<KeyBinding> {
     use Motion::*;
-    let mv = |keys: &str, motion: Motion, select: bool| {
-        KeyBinding::new(keys, FieldMove { motion, select }, Some(ctx))
+    let mv = |chord: &str, motion: Motion, select: bool| {
+        keys::bind(os, chord, &FieldMove { motion, select }, Some(ctx))
     };
     vec![
         mv("left", Left, false),
@@ -825,25 +874,45 @@ pub(crate) fn field_editing_bindings(ctx: &'static str) -> Vec<KeyBinding> {
         mv("ctrl-shift-home", DocStart, true),
         mv("ctrl-end", DocEnd, false),
         mv("ctrl-shift-end", DocEnd, true),
-        KeyBinding::new("delete", FieldDelete, Some(ctx)),
-        KeyBinding::new("ctrl-delete", FieldDeleteWord, Some(ctx)),
-        KeyBinding::new("ctrl-a", FieldSelectAll, Some(ctx)),
-        KeyBinding::new("ctrl-c", FieldCopy, Some(ctx)),
-        KeyBinding::new("ctrl-x", FieldCut, Some(ctx)),
+        keys::bind(os, "delete", &FieldDelete, Some(ctx)),
+        keys::bind(os, "ctrl-delete", &FieldDeleteWord, Some(ctx)),
+        keys::bind(os, "ctrl-a", &FieldSelectAll, Some(ctx)),
+        keys::bind(os, "ctrl-c", &FieldCopy, Some(ctx)),
+        keys::bind(os, "ctrl-x", &FieldCut, Some(ctx)),
+    ]
+    .into_iter()
+    .flatten()
+    .chain((os == Os::Mac).then(|| only_on_a_mac(ctx)).into_iter().flatten())
+    .collect()
+}
+
+fn only_on_a_mac(ctx: &'static str) -> [KeyBinding; 7] {
+    let to = |motion, select| Box::new(FieldMove { motion, select });
+    [
+        keys::exactly("ctrl-a", to(Motion::LineStart, false), Some(ctx)),
+        keys::exactly("ctrl-e", to(Motion::LineEnd, false), Some(ctx)),
+        keys::exactly("ctrl-shift-a", to(Motion::LineStart, true), Some(ctx)),
+        keys::exactly("ctrl-shift-e", to(Motion::LineEnd, true), Some(ctx)),
+        keys::exactly("ctrl-y", Box::new(FieldYank), Some(ctx)),
+        keys::exactly("cmd-backspace", Box::new(FieldDeleteToLineStart), Some(ctx)),
+        keys::exactly("ctrl-k", Box::new(FieldDeleteToLineEnd), Some(ctx)),
     ]
 }
 
 /// Extras only the multi-line composer wants: vertical caret rows and hard line
 /// breaks. (Single-line fields use up/down for list-nav or nothing.)
-pub(crate) fn composer_only_bindings(ctx: &'static str) -> Vec<KeyBinding> {
+pub(crate) fn composer_only_bindings(os: Os, ctx: &'static str) -> Vec<KeyBinding> {
     vec![
-        KeyBinding::new("up", FieldMove { motion: Motion::Up, select: false }, Some(ctx)),
-        KeyBinding::new("shift-up", FieldMove { motion: Motion::Up, select: true }, Some(ctx)),
-        KeyBinding::new("down", FieldMove { motion: Motion::Down, select: false }, Some(ctx)),
-        KeyBinding::new("shift-down", FieldMove { motion: Motion::Down, select: true }, Some(ctx)),
-        KeyBinding::new("shift-enter", FieldNewline, Some(ctx)),
-        KeyBinding::new("ctrl-enter", FieldNewline, Some(ctx)),
+        keys::bind(os, "up", &FieldMove { motion: Motion::Up, select: false }, Some(ctx)),
+        keys::bind(os, "shift-up", &FieldMove { motion: Motion::Up, select: true }, Some(ctx)),
+        keys::bind(os, "down", &FieldMove { motion: Motion::Down, select: false }, Some(ctx)),
+        keys::bind(os, "shift-down", &FieldMove { motion: Motion::Down, select: true }, Some(ctx)),
+        keys::bind(os, "shift-enter", &FieldNewline, Some(ctx)),
+        keys::bind(os, "ctrl-enter", &FieldNewline, Some(ctx)),
     ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 impl EntityInputHandler for TextField {
@@ -978,6 +1047,9 @@ impl Render for TextField {
             .on_action(cx.listener(Self::backspace_word))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::delete_word))
+            .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::delete_to_line_end))
+            .on_action(cx.listener(Self::yank))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Run a Strop smoke script inside headless sway (no window on the user's
 # desktop — docs/VISUAL-RIG.md). For doc setup, state mutations, etc.
 #   scripts/wrun.sh file.strop [smoke keys...]
@@ -41,8 +41,11 @@ if [ -z "$WD" ]; then
   echo "wrun: headless sway failed to start (no wayland socket in $RUNDIR)" >&2
   exit 2
 fi
+# Private state too, or every run leaves its recents, carets and window
+# size in the developer's own; WRUN_STATE shares one dir between runs.
 # WRUN_TAIL widens the output window (dump:ui smoke runs need every
 # UI-DUMP line, not just the last two).
 env -u DISPLAY XDG_RUNTIME_DIR="$RUNDIR" WAYLAND_DISPLAY="$WD" \
   STROP_SMOKE="$KEYS" XDG_CONFIG_HOME="$CFGHOME" \
+  XDG_STATE_HOME="${WRUN_STATE:-$RUNDIR/state}" XDG_DATA_HOME="$RUNDIR/data" \
   timeout 60 "$PWD/target/debug/strop" "$DOC" 2>&1 | tail -"${WRUN_TAIL:-2}"

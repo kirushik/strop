@@ -270,7 +270,7 @@ fn durable_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
 }
 
 fn sync_dir(path: &Path) -> Result<(), String> {
-    File::open(path).and_then(|f| f.sync_all()).map_err(|e| e.to_string())
+    strop_core::disk::fsync_dir(path).map_err(|e| e.to_string())
 }
 
 pub fn verify_ready(path: &Path, ready: &Ready) -> Result<(), String> {
@@ -288,6 +288,17 @@ mod tests {
     fn temp(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("strop-update-{}-{}-{tag}",
             std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    /// Windows cannot open a folder as a file; asking it to failed every
+    /// staged update from 0.3.0 to 0.3.2. CI runs this there.
+    #[test]
+    fn a_folder_can_be_synced_on_every_platform() {
+        let dir = temp("sync");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(sync_dir(&dir), Ok(()));
+        durable_json(&dir.join("ready"), &"x").unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // The race test below proves a contended lock is not mistaken for a held

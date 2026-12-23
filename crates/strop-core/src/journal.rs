@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::buffer::TextOp;
-use crate::document::{count_line_breaks, BlockMap, NoteKind, NoteStatus, SpanSet};
+use crate::document::{Annotations, BlockMap, LineCut, NoteKind, NoteStatus, SpanSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,7 +193,7 @@ impl Journal {
     }
 
     /// Latest instant the journal knows about (runs and events both).
-    fn last_ms(&self) -> i64 {
+    pub(crate) fn last_ms(&self) -> i64 {
         let run = self.runs.last().map(|r| r.t1).unwrap_or(0);
         let ev = self.events.last().map(|e| e.t()).unwrap_or(0);
         run.max(ev)
@@ -236,7 +236,10 @@ impl Journal {
         if self.paused || (op.delete == 0 && op.insert.is_empty()) {
             return;
         }
-        let t = self.clamp(t);
+        // Strictly after every event, as events are after every run: a merge
+        // or a restore leaves a version at its event's moment, and replay
+        // from there takes a run of that same moment for already applied.
+        let t = self.clamp(t).max(self.events.last().map_or(i64::MIN, |e| e.t() + 1));
         if self.open
             && let Some(last) = self.runs.last_mut()
         {
@@ -344,6 +347,73 @@ impl Journal {
         self.events.push(ev);
     }
 
+    /// Two versions became one at `t` (store/merge.rs). `was` is this
+    /// timeline's own margin, `now` the merged one, `id` its new numbering:
+    /// record what the other version brought, rewrote, closed or removed, then where
+    /// every card stands in the merged text. That last event is recorded for
+    /// an empty margin too: it keeps what is typed next after the merge.
+    pub(crate) fn record_merge(
+        &mut self,
+        t: i64,
+        was: &Annotations,
+        now: &Annotations,
+        id: impl Fn(u64) -> u64,
+    ) {
+        let here = |n: u64| was.notes().iter().find(|w| id(w.id) == n);
+        for n in now.notes().iter().filter(|n| here(n.id).is_none()) {
+            self.record_event(JournalEvent::CardRaised {
+                t,
+                id: n.id,
+                card_kind: n.kind,
+                range: n.range.clone(),
+                body: n.body.clone(),
+                title: n.title.clone(),
+                level: n.level.clone(),
+                pass_id: n.pass_id,
+                status: n.status,
+                orphaned: n.orphaned,
+                unverified: n.unverified,
+            });
+        }
+        for n in now.notes().iter().filter(|n| here(n.id).is_some_and(|w| w.body != n.body)) {
+            self.record_event(JournalEvent::CardEdited {
+                t,
+                id: n.id,
+                body: n.body.clone(),
+                title: n.title.clone(),
+                level: n.level.clone(),
+                pass_id: n.pass_id,
+                status: n.status,
+                orphaned: n.orphaned,
+                unverified: n.unverified,
+            });
+        }
+        for w in was.notes().iter().filter(|w| w.status == NoteStatus::Open) {
+            let id = id(w.id);
+            let status = now.get(id).map(|n| n.status);
+            if status != Some(NoteStatus::Open) {
+                let resolved = status == Some(NoteStatus::Done);
+                self.record_event(JournalEvent::CardClosed { t, id, resolved });
+            }
+        }
+        let entries = now.notes().iter().map(|n| CardRebaseEntry {
+            id: n.id,
+            range: n.range.clone(),
+            status: n.status,
+            title: n.title.clone(),
+            level: n.level.clone(),
+            pass_id: n.pass_id,
+            orphaned: n.orphaned,
+            unverified: n.unverified,
+            disposition: if n.orphaned {
+                CardDisposition::Orphaned
+            } else {
+                CardDisposition::Anchored
+            },
+        }).collect::<Vec<_>>();
+        self.record_event(JournalEvent::CardsRebased { t, entries });
+    }
+
     /// Index of the first run strictly after `t_ms` — `runs[..i]` is the
     /// prefix a reconstruction at `t_ms` replays (a run straddling t applies
     /// whole; runs are seconds long, below the scrub's perceptual grain).
@@ -418,12 +488,10 @@ impl ReplayDoc {
         let len = self.rope.len_chars();
         let pos = run.pos.min(len);
         let del = run.del_chars.min(len - pos);
-        let block = self.rope.char_to_line(pos);
-        let merged = self.rope.char_to_line(pos + del) - block;
+        let cut = LineCut::before(&self.rope, pos..pos + del);
         self.rope.remove(pos..pos + del);
         self.rope.insert(pos, &run.ins);
-        self.blocks
-            .on_edit(block, merged, count_line_breaks(&run.ins));
+        self.blocks.follow(cut, self.rope.len_lines(), run.ins.is_empty());
         self.spans.apply_op(&TextOp {
             pos,
             delete: del,

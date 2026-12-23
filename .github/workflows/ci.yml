@@ -252,8 +252,10 @@ jobs:
           key: windows
       - name: build (debug)
         run: cargo build -p strop-app
+      # The engine too: file replacement, syncing and backups are each
+      # their own code here.
       - name: tests (headless — incl. single_instance over named pipes)
-        run: cargo test -p strop-app
+        run: cargo test -p strop-app -p strop-core
       - name: launch smoke — open a window, run a scripted session, exit 0
         shell: bash
         run: |
