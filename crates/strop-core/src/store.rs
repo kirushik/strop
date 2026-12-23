@@ -1018,7 +1018,12 @@ impl Store {
     /// Rename/move the on-disk file; subsequent saves follow. Refuses to
     /// overwrite — renaming is never allowed to destroy another document.
     pub fn rename_file(&mut self, new_path: impl Into<PathBuf>) -> io::Result<()> {
-        let new_path = new_path.into();
+        self.rename_file_after(new_path.into(), || ())
+    }
+
+    /// `gap` runs when the last look is over, where a test puts what a sync
+    /// client might do before the rename.
+    fn rename_file_after(&mut self, new_path: PathBuf, gap: impl FnOnce()) -> io::Result<()> {
         if new_path == self.path {
             return Ok(());
         }
@@ -1031,8 +1036,14 @@ impl Store {
         if let Some(dir) = new_path.parent() {
             fs::create_dir_all(dir)?;
         }
+        // Never on disk, there is nothing to move, whatever is there by now.
+        if lock(&self.disk).untouched() {
+            gap();
+            self.path = new_path;
+            return Ok(());
+        }
         // A file under our name that we neither read nor wrote is not ours to
-        // carry along. Never saved, this document just takes the new name;
+        // carry along. No save of ours known, we just take the new name;
         // otherwise the caller merges first.
         let ours = lock(&self.disk).check(&self.path);
         match ours {
@@ -1042,10 +1053,21 @@ impl Store {
             }
             checked => checked?,
         }
+        gap();
         // The file may not exist yet (brand-new doc before first save) —
         // that's fine, the path is still just where saves will land.
         match crate::disk::rename_to_free(&self.path, &new_path) {
-            Ok(()) => {}
+            // A file can replace ours after that look. Whatever moved is
+            // looked at once more, and a stranger's goes back.
+            Ok(()) => match lock(&self.disk).check(&new_path) {
+                Err(e) if crate::disk::is_changed_on_disk(&e) => {
+                    if let Err(e) = crate::disk::rename_to_free(&new_path, &self.path) {
+                        eprintln!("strop: another program's file stays renamed: {e}");
+                    }
+                    return Err(e);
+                }
+                _ => {}
+            },
             // Unborn — or born and then deleted under us, and then the words
             // live only in this window until the next save writes them.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1058,7 +1080,12 @@ impl Store {
             // keep both files — two copies beat zero.
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
                 crate::disk::copy_to_free(&self.path, &new_path)?;
-                if let Err(e) = fs::remove_file(&self.path) {
+                let mut disk = lock(&self.disk);
+                if let Err(e) = disk.check(&new_path) {
+                    let _ = fs::remove_file(&new_path); // our own copy
+                    return Err(e);
+                }
+                if let Err(e) = disk.check(&self.path).and_then(|_| fs::remove_file(&self.path)) {
                     eprintln!("strop: rename left the old file behind: {e}");
                 }
             }
@@ -1985,6 +2012,39 @@ mod tests {
         assert_eq!(fs::read(&new).unwrap(), written);
         assert!(!old.exists());
         let _ = fs::remove_file(&new);
+    }
+
+    /// A file that lands under our name between the look and the rename is
+    /// not ours to move: not when we never saved, nor when it replaced what
+    /// we did save, on this disk or on the way to another.
+    #[test]
+    fn a_rename_leaves_a_file_that_arrived_meanwhile() {
+        let unsaved = born("rename-gap-unsaved", "whatever");
+        fs::remove_file(&unsaved).unwrap();
+        let (mut store, _) = Store::open(&unsaved).unwrap();
+        let to = unsaved.with_file_name("new.strop");
+        store.rename_file_after(to.clone(), || fs::write(&unsaved, "theirs").unwrap()).unwrap();
+        assert_eq!(fs::read(&unsaved).unwrap(), b"theirs");
+        assert!(!to.exists());
+        assert_eq!(store.path(), to);
+
+        let far = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/strop-test-rename");
+        fs::create_dir_all(&far).unwrap();
+        let far = far.join(format!("gap-{}.strop", std::process::id()));
+        let _ = fs::remove_file(&far);
+        let saved = born("rename-gap-saved", "ours");
+        let (mut store, _) = Store::open(&saved).unwrap();
+        for to in [to.with_file_name("other.strop"), far] {
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            let before = fs::read(&saved).unwrap();
+            let gap = || fs::write(&saved, "theirs").unwrap();
+            let refused = store.rename_file_after(to.clone(), gap).unwrap_err();
+            assert!(crate::disk::is_changed_on_disk(&refused));
+            assert_eq!(fs::read(&saved).unwrap(), b"theirs");
+            assert!(!to.exists());
+            assert_eq!(store.path(), saved);
+            fs::write(&saved, before).unwrap();
+        }
     }
 
     /// A private directory with one saved document in it.

@@ -67,6 +67,9 @@ pub(super) enum SelectGranularity {
     Paragraph,
 }
 
+/// More pages than any document has; both ends clamp.
+const ALL_THE_WAY: f32 = 1e6;
+
 impl Editor {
     pub(super) fn cursor_offset(&self) -> usize {
         if self.selection_reversed {
@@ -242,10 +245,9 @@ impl Editor {
     /// offsets are the ones a selection there counts in.
     fn on_page<R>(&self, read: impl FnOnce(&Document) -> R) -> R {
         match &self.history_preview {
-            Some(p) => {
-                let kinds = BlockMap::from_kinds(p.kinds.clone());
-                read(&Document::new(&p.text, SpanSet::default(), kinds))
-            }
+            Some(p) => read(p.page.get_or_init(|| {
+                Document::new(&p.text, SpanSet::default(), BlockMap::from_kinds(p.kinds.clone()))
+            })),
             None => read(&self.doc),
         }
     }
@@ -636,6 +638,43 @@ impl Editor {
     }
 
     // -- Scrolling ------------------------------------------------------------
+
+    /// A Mac's Home, End and page keys: they look around, and the caret
+    /// stays where the writer left it (docs/keymap-baseline.md §10.3).
+    pub(super) fn scroll_to_start(&mut self, _: &ScrollToStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.look_by(-ALL_THE_WAY, cx);
+    }
+
+    pub(super) fn scroll_to_end(&mut self, _: &ScrollToEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.look_by(ALL_THE_WAY, cx);
+    }
+
+    pub(super) fn scroll_page_up(&mut self, _: &ScrollPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.look_by(-1., cx);
+    }
+
+    pub(super) fn scroll_page_down(&mut self, _: &ScrollPageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.look_by(1., cx);
+    }
+
+    fn look_by(&mut self, pages: f32, cx: &mut Context<Self>) {
+        if self.compare.preview.is_some() {
+            self.compare_page_by(pages, cx);
+            return;
+        }
+        if self.cold_read.is_some() || self.omni.input.is_some() || self.ai_settings.is_some() {
+            return;
+        }
+        if !self.drafting {
+            self.flush_deferred_pass(cx);
+        }
+        self.lane.departing.clear();
+        let Some(frame) = self.last_frame.as_ref() else { return };
+        let page = (frame.viewport_height - frame.line_height).max(frame.line_height);
+        self.scroll_top = (self.scroll_top + page * pages).clamp(px(0.), frame.max_scroll());
+        self.decay_image_sel();
+        cx.notify();
+    }
 
     pub(super) fn on_scroll_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         // F6: the wheel is eaten while the reading room is up — BEFORE the

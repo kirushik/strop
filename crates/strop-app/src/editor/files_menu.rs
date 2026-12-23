@@ -369,6 +369,7 @@ impl Editor {
             }
             _ => RenameRefused::Failed(e),
         })?;
+        self.file_made();
         if claimed.is_some() {
             self.instance = claimed;
         }

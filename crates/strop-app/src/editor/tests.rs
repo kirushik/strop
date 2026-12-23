@@ -125,6 +125,7 @@ fn plain_preview(text: &str) -> PreviewDoc {
         spans_bytes: Vec::new(),
         kinds: vec![BlockKind::default()],
         boundary: None,
+        page: Default::default(),
     }
 }
 

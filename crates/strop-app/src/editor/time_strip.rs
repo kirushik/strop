@@ -964,6 +964,7 @@ impl Editor {
             // The scrubbed moment's own seam (time-persistence 2/5), evolved
             // by the replay's Seam events.
             boundary: scratch.replay.blocks.boundary(),
+            page: Default::default(),
         });
         self.strip.words_at = words;
     }
@@ -1167,6 +1168,7 @@ impl Editor {
             spans_bytes,
             kinds: replay.blocks.kinds().to_vec(),
             boundary: replay.blocks.boundary(),
+            page: Default::default(),
         })
     }
 

@@ -122,7 +122,8 @@ actions!(
         WordRight, ParagraphUp, ParagraphDown, SelectLeft, SelectRight, SelectUp, SelectDown,
         SelectWordLeft, SelectWordRight, SelectParagraphUp, SelectParagraphDown, SelectAll, Home,
         End, SelectToHome, SelectToEnd, DocStart, DocEnd, SelectToDocStart, SelectToDocEnd,
-        PageUp, PageDown, SelectPageUp, SelectPageDown, Newline, Copy, Cut, Paste, PastePlain,
+        PageUp, PageDown, SelectPageUp, SelectPageDown, ScrollToStart, ScrollToEnd, ScrollPageUp,
+        ScrollPageDown, Newline, Copy, Cut, Paste, PastePlain,
         Undo, Redo,
         ToggleStrong, ToggleEmphasis, ToggleUnderline, ToggleStrikethrough, ToggleHighlight,
         ToggleCode, Heading1, Heading2, Heading3, ToggleQuoteBlock, ToggleCodeBlock,
@@ -200,8 +201,9 @@ fn bindings(os: Os) -> Vec<KeyBinding> {
         key("ctrl-end", &DocEnd, ctx),
         key("ctrl-shift-home", &SelectToDocStart, ctx),
         key("ctrl-shift-end", &SelectToDocEnd, ctx),
-        key("pageup", &PageUp, ctx),
-        key("pagedown", &PageDown, ctx),
+        // A Mac's only look (only_on_a_mac).
+        if os == Os::Mac { Vec::new() } else { key("pageup", &PageUp, ctx) },
+        if os == Os::Mac { Vec::new() } else { key("pagedown", &PageDown, ctx) },
         key("shift-pageup", &SelectPageUp, ctx),
         key("shift-pagedown", &SelectPageDown, ctx),
         key("enter", &Newline, ctx),
@@ -354,6 +356,12 @@ fn only_on_a_mac() -> Vec<KeyBinding> {
         on("ctrl-cmd-f", Box::new(ToggleFullScreen), None),
         on("cmd-,", Box::new(OpenAiSettings), Some("App")),
         on("cmd-,", Box::new(CrRefuse), Some("ColdRead")),
+        on("home", Box::new(ScrollToStart), Some("Editor")),
+        on("home", Box::new(CrFirstPage), Some("ColdRead")),
+        on("end", Box::new(ScrollToEnd), Some("Editor")),
+        on("end", Box::new(CrLastPage), Some("ColdRead")),
+        on("pageup", Box::new(ScrollPageUp), Some("Editor")),
+        on("pagedown", Box::new(ScrollPageDown), Some("Editor")),
         on("cmd-backspace", Box::new(DeleteToLineStart), Some("Editor")),
         on("cmd-backspace", Box::new(CrRefuse), Some("ColdRead")),
         on("ctrl-k", Box::new(DeleteToLineEnd), Some("Editor")),
@@ -2070,6 +2078,10 @@ impl Render for Editor {
                     .on_action(cx.listener(Self::select_to_doc_start))
                     .on_action(cx.listener(Self::select_to_doc_end))
                     .on_action(cx.listener(Self::page_up))
+                    .on_action(cx.listener(Self::scroll_to_start))
+                    .on_action(cx.listener(Self::scroll_to_end))
+                    .on_action(cx.listener(Self::scroll_page_up))
+                    .on_action(cx.listener(Self::scroll_page_down))
                     .on_action(cx.listener(Self::page_down))
                     .on_action(cx.listener(Self::select_page_up))
                     .on_action(cx.listener(Self::select_page_down))

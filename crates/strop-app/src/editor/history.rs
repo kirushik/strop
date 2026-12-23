@@ -357,6 +357,7 @@ impl Editor {
             // The diff of two geometries takes the NEWER side's seam
             // (time-persistence 5, same rule as the block styles above).
             boundary: new_blocks_boundary,
+            page: Default::default(),
         });
     }
 
@@ -1262,6 +1263,9 @@ pub(super) struct PreviewDoc {
     /// two-geometry diff takes the newer side's (the same rule its block
     /// styles follow). Drawn read-only; None = no seam at that moment.
     pub(super) boundary: Option<(strop_core::document::BoundaryEra, usize)>,
+    /// `text` and `kinds` as a document, for the caret to walk. Made at the
+    /// first step; clones share it.
+    pub(super) page: std::rc::Rc<std::cell::OnceCell<Document>>,
 }
 
 pub(super) fn compare_selected_text(

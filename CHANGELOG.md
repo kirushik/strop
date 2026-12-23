@@ -37,7 +37,8 @@ versions may still break things).
   that moment.
 - **macOS shortcuts are a Mac's.** ⌘ instead of ⌃, with ⌥ for words, ⌘ and
   the arrows for lines and the document, the ⌃A/⌃E/⌃K layer, and ⌘W, ⌘M, ⌘H,
-  ⌘Q and ⌘, as in any other app. Where a plain swap would have run into the
+  ⌘Q and ⌘, as in any other app. Home, End and the page keys scroll and leave
+  the caret alone. Where a plain swap would have run into the
   system: find and replace is ⌥⌘F, a margin note ⌥⌘M, history ⌘Y, a footnote
   ⇧⌘F, a quote ⇧⌘9, the formatting menu ⌘T. Menus, tooltips, the keyboard
   map and the welcome guide show the shortcuts of the system they run on.

@@ -119,6 +119,11 @@ impl DiskCopy {
         self.seen.is_some()
     }
 
+    /// Nothing of ours is on disk, not even from a write that failed late.
+    pub(crate) fn untouched(&self) -> bool {
+        self.seen.is_none() && self.attempted.is_none()
+    }
+
     /// Replace the file, unless it holds something we have never seen.
     pub fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.check(path)?;
@@ -399,22 +404,21 @@ fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
+    // The temp is in the destination directory, so on the same volume.
+    move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+}
+
+#[cfg(windows)]
+fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: both buffers are live, NUL-terminated UTF-16 paths; the temp is
-    // in the destination directory and therefore on the same volume.
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
+    // SAFETY: both buffers are live, NUL-terminated UTF-16 paths.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
@@ -425,24 +429,85 @@ fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// renaming would leave a gap in which a sync client can put a file there,
 /// and a plain rename buries it.
 pub fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
-    // A second name for the same file is refused when the name is taken, in
-    // one step. Not every filesystem has them (FAT, some FUSE mounts).
+    let settled = |e: &io::Error| matches!(
+        e.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound | io::ErrorKind::CrossesDevices
+    );
+    // Not every filesystem knows how (NFS, some FUSE mounts), nor has hard
+    // links; both refuse a taken name in one step.
+    match rename_if_free(from, to) {
+        Err(e) if !settled(&e) => {}
+        done => return done,
+    }
     match fs::hard_link(from, to) {
         Ok(()) => fs::remove_file(from).inspect_err(|_| {
             // Two names for one document would be two documents later.
             let _ = fs::remove_file(to);
         }),
-        Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => {
-            Err(e)
-        }
+        Err(e) if settled(&e) => Err(e),
         Err(_) => rename_without_links(from, to),
     }
+}
+
+/// The system's own rename that refuses a taken name. Any error but a taken
+/// name, a missing file or another disk means only "try something else".
+#[cfg(target_os = "linux")]
+fn rename_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // By number: the C library's own wrapper is younger than some we run on.
+    // SAFETY: both are live, NUL-terminated paths.
+    let failed = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if failed == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // SAFETY: both are live, NUL-terminated paths.
+    let failed = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if failed == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(windows)]
+fn rename_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
+    move_file(from, to, MOVEFILE_WRITE_THROUGH)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_if_free(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::CString::new(path.as_os_str().as_bytes())?)
 }
 
 /// The name is claimed with an empty file, which is refused in one step when
 /// the name is taken; the rename then replaces only that.
 fn rename_without_links(from: &Path, to: &Path) -> io::Result<()> {
     fs::File::options().write(true).create_new(true).open(to)?;
+    take_claimed(from, to)
+}
+
+/// A claim with something in it is no longer ours. What stays open is the
+/// moment between this look and the rename, and only on a disk that has
+/// neither of the better ways.
+fn take_claimed(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::metadata(to).is_ok_and(|claim| claim.len() > 0) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     fs::rename(from, to).inspect_err(|_| {
         if fs::metadata(to).is_ok_and(|claim| claim.len() == 0) {
             let _ = fs::remove_file(to);
@@ -613,6 +678,19 @@ mod tests {
         assert!(!a.exists());
         assert_eq!(fs::read(&c).unwrap(), b"a");
         assert_eq!(rename_to_free(&a, &a).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    /// The claim is an empty file. A sync client that replaced it since has
+    /// the name.
+    #[test]
+    fn a_claim_someone_wrote_over_is_theirs() {
+        let dir = dir("claimed");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        fs::write(&from, "ours").unwrap();
+        fs::write(&to, "theirs").unwrap();
+        assert_eq!(take_claimed(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&from).unwrap(), b"ours");
+        assert_eq!(fs::read(&to).unwrap(), b"theirs");
     }
 
     /// Two files after one name, on a disk that has no hard links (a FAT

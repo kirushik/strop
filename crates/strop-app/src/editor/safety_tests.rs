@@ -20,6 +20,7 @@ fn park(editor: &mut Editor, past: &str) {
         spans_bytes: Vec::new(),
         kinds: vec![BlockKind::default()],
         boundary: None,
+        page: Default::default(),
     });
 }
 
@@ -888,6 +889,71 @@ fn a_file_that_was_not_made_is_news(cx: &mut gpui::TestAppContext) {
         assert_eq!(editor.saving.file_news, None);
         assert!(dir.join("essay.md").is_file());
     });
+}
+
+#[gpui::test]
+fn a_rename_that_works_takes_the_bad_news_back(cx: &mut gpui::TestAppContext) {
+    let dir = home("renamed-after-all");
+    let editor = stored(cx, &dir.join("essay.strop"));
+    cx.update_entity(&editor, |editor, _| {
+        editor.doc.edit_bytes(0..0, "words");
+        editor.flush_saves().unwrap();
+        editor.file_failed("Not renamed", &std::io::Error::other("the disk was away"));
+        editor.move_document(dir.join("novel.strop")).unwrap();
+        assert!(dir.join("novel.strop").is_file());
+        assert_eq!(editor.saving.file_news, None);
+    });
+}
+
+#[gpui::test]
+fn looking_around_leaves_the_caret(cx: &mut gpui::TestAppContext) {
+    let text = "a line\n".repeat(400);
+    let (editor, window) = cx.add_window_view(|window, cx| {
+        let editor = Editor::new(cx, &text, SpanSet::default(), BlockMap::default());
+        window.focus(&editor.focus_handle, cx);
+        editor
+    });
+    window.run_until_parked();
+    let at = |window: &mut gpui::VisualTestContext| {
+        window.run_until_parked();
+        editor.read_with(window, |editor, _| (editor.scroll_top, editor.selected_range.clone()))
+    };
+    let (top, caret) = at(window);
+    window.dispatch_action(ScrollPageDown);
+    let (page, _) = at(window);
+    assert!(page > top);
+    window.dispatch_action(ScrollToEnd);
+    let (end, _) = at(window);
+    assert!(end > page);
+    window.dispatch_action(ScrollPageUp);
+    assert!(at(window).0 < end);
+    window.dispatch_action(ScrollToStart);
+    assert_eq!(at(window), (px(0.), caret));
+}
+
+/// docs/keymap-baseline.md §10.3: there, these keys look around and leave
+/// the caret where the writer was. In the reading room they turn pages.
+#[test]
+fn on_a_mac_home_and_end_do_not_move_the_caret() {
+    let there = bindings(Os::Mac);
+    let does = |chord: &str, place: &str| {
+        there.iter().find(|b| {
+            b.keystrokes()[0].inner().unparse() == chord
+                && b.predicate().is_some_and(|p| p.to_string() == place)
+        }).map(|b| b.action().name().rsplit("::").next().unwrap().to_owned())
+    };
+    for (chord, looks, turns) in [
+        ("home", "ScrollToStart", "CrFirstPage"),
+        ("end", "ScrollToEnd", "CrLastPage"),
+        ("pageup", "ScrollPageUp", "CrPrevPage"),
+        ("pagedown", "ScrollPageDown", "CrNextPage"),
+    ] {
+        assert_eq!(does(chord, "Editor").as_deref(), Some(looks), "{chord}");
+        assert_eq!(does(chord, "ColdRead").as_deref(), Some(turns), "{chord}");
+    }
+    for field in ["NoteInput", "NoteComposer", "PaletteInput", "SettingsInput"] {
+        assert_eq!((does("home", field), does("end", field)), (None, None), "{field}");
+    }
 }
 
 /// On either system: a chord does one thing in one place, and in the
