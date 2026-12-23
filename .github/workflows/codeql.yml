@@ -1,0 +1,75 @@
+# CodeQL code scanning, in place of GitHub's "default setup".
+#
+# The default setup scans every language on every pull request. Of its 14
+# minutes there, Rust took all but one (measured 2026-12-23): 5 to load the
+# manifest with the whole gpui tree, 3 to read the sources, 5 for queries. CI
+# itself is done in 5, so each merge waited for CodeQL alone.
+#
+#   quick — the workflows and the Python script: half a minute, on every PR.
+#   rust  — after each merge to main, once a week, and by hand. What it finds
+#           is then on main already; clippy, the tests and cargo-deny still
+#           stand before the merge (ci.yml).
+#
+# The two setups exclude each other: GitHub refuses results from this file
+# while the default setup is on (Settings → Advanced Security).
+#
+# Deliberately no cache for Rust: nobody waits for that job, and ci.yml's
+# caches already fill the repository's 10 GB.
+
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+# A new push to the same ref cancels superseded, still-running jobs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  quick:
+    name: CodeQL — ${{ matrix.language }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # uploads the results
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, python]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  rust:
+    name: CodeQL — rust
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write # uploads the results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          languages: rust
+          build-mode: none
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          category: "/language:rust"
