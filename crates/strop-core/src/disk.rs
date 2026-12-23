@@ -255,6 +255,30 @@ fn write_then(
     Ok(made)
 }
 
+/// Copy to a name nobody has, no more open to others than the original.
+pub(crate) fn copy_to_free(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = fs::File::open(from)?;
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    let standing = source.metadata()?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(standing.mode() & 0o777);
+    }
+    let mut copy = options.open(to)?;
+    // Best effort: some mounts (FAT, FUSE) have no modes to keep.
+    #[cfg(unix)]
+    let _ = copy.set_permissions(standing);
+    if let Err(e) = io::copy(&mut source, &mut copy).and_then(|_| sync_file(&copy)) {
+        drop(copy);
+        let _ = fs::remove_file(to); // ours, and half-made
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn follow_link(path: &Path) -> PathBuf {
     if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return path.to_owned();
@@ -375,6 +399,23 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Moving to another disk is a copy, and a private document stays one.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_to_another_disk_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir("copy-private");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        fs::write(&from, "words").unwrap();
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o600)).unwrap();
+        copy_to_free(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"words");
+        assert_eq!(fs::metadata(&to).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::write(&to, "someone's").unwrap();
+        assert!(copy_to_free(&from, &to).is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"someone's");
     }
 
     #[test]

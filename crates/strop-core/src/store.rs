@@ -1046,13 +1046,7 @@ impl Store {
             // rename can't, copy-then-remove can. If the remove fails,
             // keep both files — two copies beat zero.
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                let mut from = fs::File::open(&self.path)?;
-                let mut to = fs::File::options().write(true).create_new(true).open(&new_path)?;
-                if let Err(e) = io::copy(&mut from, &mut to).and_then(|_| sync_file(&to)) {
-                    drop(to);
-                    let _ = fs::remove_file(&new_path); // ours, and half-made
-                    return Err(e);
-                }
+                crate::disk::copy_to_free(&self.path, &new_path)?;
                 if let Err(e) = fs::remove_file(&self.path) {
                     eprintln!("strop: rename left the old file behind: {e}");
                 }
