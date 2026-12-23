@@ -565,6 +565,8 @@ fn main() {
         // without littering it (quit-without-edits is byte-identical).
         let md_import: Option<(String, SpanSet, BlockMap)> = if let Some(arg) = &doc_path
             && open_plan.as_ref().is_some_and(|(_, import)| *import)
+            // It may have arrived since we looked, and then it wins.
+            && store.as_ref().is_some_and(|(_, existing)| existing.is_none())
         {
             match std::fs::read_to_string(arg) {
                 Ok(md) => {

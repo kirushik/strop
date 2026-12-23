@@ -155,7 +155,8 @@ impl Editor {
 
     pub(super) fn save_copy_to(&mut self, path: &std::path::Path) -> std::io::Result<()> {
         // What was typed while the dialog was up goes too, words and marks.
-        self.save_now()?;
+        // A document that cannot be saved needs its copy all the more.
+        let _ = self.save_now();
         let Some(store) = &self.store else { return Ok(()) };
         // An import nobody has touched is not in the store yet, and a copy
         // of it is no reason to put the original on disk.
@@ -353,7 +354,16 @@ impl Editor {
                 Err(e) => eprintln!("strop: single-instance check failed: {e}"),
             }
         }
-        store.rename_file(new_path).map_err(|e| match e.kind() {
+        let mut renamed = store.rename_file(new_path.clone());
+        // Someone else wrote to the file: one document first, then its name.
+        if renamed.as_ref().is_err_and(strop_core::disk::is_changed_on_disk) {
+            self.saving.file_changed = true;
+            self.merge_changed_file(true);
+            self.flush_saves().map_err(RenameRefused::Failed)?;
+            let Some(store) = &mut self.store else { return Ok(()) };
+            renamed = store.rename_file(new_path);
+        }
+        renamed.map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => {
                 RenameRefused::Taken("another file has this name")
             }
@@ -364,7 +374,9 @@ impl Editor {
         }
         // The old file was already gone, so the rename moved nothing and the
         // words exist only here: write them under the new name promptly.
-        if self.saving.pending_birth.is_none() && store.needs_save(self.doc.journal()) {
+        if self.saving.pending_birth.is_none()
+            && self.store.as_ref().is_some_and(|s| s.needs_save(self.doc.journal()))
+        {
             self.mark_dirty();
         }
         Ok(())

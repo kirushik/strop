@@ -3517,6 +3517,33 @@ impl Document {
         self.notes.set_body(id, body);
     }
 
+    /// The composer is done with a note that said `before` when it opened.
+    /// One step back is the note as it was then: the drafts mirrored in
+    /// between are nobody's version. A new note (nothing before) is one step
+    /// with its own arrival, and an emptied one goes.
+    pub fn finish_note(&mut self, id: u64, before: &str, body: String) {
+        if before.is_empty() {
+            self.set_note_body_draft(id, body);
+            self.record_card_edited(id);
+            return;
+        }
+        self.set_note_body_draft(id, before.to_owned());
+        if body == before {
+            return;
+        }
+        if body.trim().is_empty() {
+            self.begin();
+            self.notes.remove(id);
+            self.journal.record_event(crate::journal::JournalEvent::CardClosed {
+                t: crate::journal::now_ms(),
+                id,
+                resolved: false,
+            });
+        } else {
+            self.set_note_body(id, body);
+        }
+    }
+
     /// Current persisted body of a note, for change-detection on the draft
     /// autosave path (skip the write — and the dirty flag — when unchanged).
     pub fn note_body(&self, id: u64) -> Option<&str> {
@@ -3759,6 +3786,18 @@ impl Document {
         text: &str,
         rich: &RichPaste,
     ) -> usize {
+        self.paste_rich_over(byte_range, text, rich, None)
+    }
+
+    /// `paste_rich` that also files the words it replaces in the graveyard,
+    /// in the same step: `filed` is their origin quote and the time.
+    pub fn paste_rich_over(
+        &mut self,
+        byte_range: Range<usize>,
+        text: &str,
+        rich: &RichPaste,
+        filed: Option<(String, i64)>,
+    ) -> usize {
         let at = byte_range.start;
         let destination_line = self.rope().byte_to_line(at.min(self.len_bytes()));
         let destination_start = self.rope().line_to_byte(destination_line);
@@ -3774,7 +3813,12 @@ impl Document {
         insertion.push_str(text);
         if suffix != 0 && !text.ends_with(lines::is_break) { insertion.push('\n'); }
 
-        self.edit_bytes_verbatim(byte_range, &insertion);
+        match filed {
+            Some((quote, unix)) => {
+                self.replace_to_graveyard(byte_range, &insertion, true, quote, unix);
+            }
+            None => self.edit_bytes_verbatim(byte_range, &insertion),
+        }
         let char_base = self.rope().byte_to_char(at + prefix);
         let text_chars = text.chars().count();
         for span in &rich.spans {
@@ -3810,7 +3854,15 @@ impl Document {
                 && !text[source.range.clone()].ends_with(lines::is_break);
             if starts_own_line && !shares_right {
                 let block = self.rope().byte_to_line(at + prefix + source.range.start);
-                self.blocks.set_kind(block, source.kind.clone());
+                // Words neither bring a picture along (a whole one travels as
+                // Markdown) nor turn the one they land in into prose.
+                let kind = match &source.kind {
+                    BlockKind::Image { .. } => BlockKind::Paragraph,
+                    kind => kind.clone(),
+                };
+                if !self.blocks.kind(block).is_furniture() {
+                    self.blocks.set_kind(block, kind);
+                }
             }
         }
         at + insertion.len()
@@ -3917,7 +3969,10 @@ impl Document {
         let cursor_char = rope.byte_to_char(cursor_byte.min(self.len_bytes()));
         let line = rope.char_to_line(cursor_char);
         let par_end_byte = line_text_end_bytes(rope, line);
-        let has_following = par_end_byte < rope.len_bytes();
+        // The line that divides the piece from the Scraps is no place to
+        // stand: with only that below, the piece ends here.
+        let has_following = par_end_byte < rope.len_bytes()
+            && self.boundary().is_none_or(|(_, seam)| seam != line + 1);
         // "\n" opens the image's own block (its line text = the caption)
         // between this paragraph and the next; when nothing follows, the
         // trailing "\n" ALSO opens the empty paragraph the caret needs to

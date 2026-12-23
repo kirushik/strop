@@ -961,6 +961,15 @@ impl Editor {
             field.update_checked(cx, |_, fcx| fcx.emit(TextFieldEvent::Commit(text)));
         }
         self.cr_commit_input_inner(cx);
+        self.resolve_strip_name_draft(cx);
+    }
+
+    /// Would removing `range` in one stroke file it in the graveyard?
+    fn files_itself(&self, range: &Range<usize>) -> bool {
+        let rope = self.doc.rope();
+        !range.is_empty()
+            && self.marked_range.is_none()
+            && auto_cut_qualifies(rope.byte_to_char(range.end) - rope.byte_to_char(range.start))
     }
 
     /// The single selection-change hook feeding LAW 1 (called from the caret
@@ -1592,11 +1601,7 @@ impl Editor {
         // marked range exempts the op; typograph substitutions are tiny
         // direct edits that never pass through here. See
         // `auto_cut_qualifies` for the pure predicate.
-        let auto_cut = !range.is_empty() && self.marked_range.is_none() && {
-            let start_char = self.doc.rope().byte_to_char(range.start);
-            let end_char = self.doc.rope().byte_to_char(range.end);
-            auto_cut_qualifies(end_char - start_char)
-        };
+        let auto_cut = self.files_itself(&range);
         if auto_cut && new_text.is_empty() {
             // The auto path never collapses the seam itself: the caret
             // ends inside the emptied pile, and the retype-race guard

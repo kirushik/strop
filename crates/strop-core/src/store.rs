@@ -1031,6 +1031,17 @@ impl Store {
         if let Some(dir) = new_path.parent() {
             fs::create_dir_all(dir)?;
         }
+        // A file under our name that we neither read nor wrote is not ours to
+        // carry along. Never saved, this document just takes the new name;
+        // otherwise the caller merges first.
+        let ours = lock(&self.disk).check(&self.path);
+        match ours {
+            Err(e) if crate::disk::is_changed_on_disk(&e) && !lock(&self.disk).exists() => {
+                self.path = new_path;
+                return Ok(());
+            }
+            checked => checked?,
+        }
         // The file may not exist yet (brand-new doc before first save) —
         // that's fine, the path is still just where saves will land.
         match crate::disk::rename_to_free(&self.path, &new_path) {
@@ -1338,8 +1349,9 @@ impl Store {
     }
 
     /// `add_checkpoint` with the state supplied by a caller that already
-    /// holds it (open-time sealing) — skips re-deriving it from the doc.
-    fn add_checkpoint_with_state(
+    /// holds it — skips re-deriving it from the doc, which has the words but
+    /// not yet the formatting of anything done since the last save.
+    pub fn add_checkpoint_with_state(
         &self,
         name: &str,
         manual: bool,
@@ -1959,7 +1971,9 @@ mod tests {
         let _ = fs::remove_file(&old);
         let (mut store, loaded) = Store::open(&old).unwrap();
         assert!(loaded.is_none());
-        fs::write(&old, b"the manuscript").unwrap();
+        store.seed("the manuscript");
+        store.save().unwrap();
+        let written = fs::read(&old).unwrap();
         let far_dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/strop-test-rename");
         fs::create_dir_all(&far_dir).unwrap();
@@ -1968,7 +1982,7 @@ mod tests {
 
         store.rename_file(&new).unwrap();
         assert_eq!(store.path(), new);
-        assert_eq!(fs::read(&new).unwrap(), b"the manuscript");
+        assert_eq!(fs::read(&new).unwrap(), written);
         assert!(!old.exists());
         let _ = fs::remove_file(&new);
     }

@@ -318,7 +318,7 @@ impl Editor {
     }
 
     /// What is selected in the past version on the page, if one is there.
-    fn preview_selection(&self) -> Option<String> {
+    pub(super) fn preview_selection(&self) -> Option<String> {
         let p = self.history_preview.as_ref()?;
         let range = self.selected_range.start.min(p.text.len())
             ..self.selected_range.end.min(p.text.len());
@@ -549,10 +549,18 @@ impl Editor {
         }
         if let Some((text, rich)) = &rich
             && !rich.blocks.is_empty()
+            && self.image_sel_live().is_none() // words for its caption
         {
             let range = self.marked_range.clone().unwrap_or(self.selected_range.clone());
             if !self.selection_spans_seam(&range) {
-                let caret = self.doc.paste_rich(range.clone(), text, rich);
+                let filed = self
+                    .files_itself(&range)
+                    .then(|| (self.origin_quote_before(range.start), now_unix()));
+                if filed.is_some() {
+                    self.grave_flash = Some(Instant::now());
+                    self.schedule_flash_clear(cx);
+                }
+                let caret = self.doc.paste_rich_over(range.clone(), text, rich, filed);
                 self.selected_range = caret..caret;
                 self.selection_reversed = false;
                 self.marked_range = None;
@@ -611,9 +619,9 @@ impl Editor {
                             (imported, refused)
                         }).await;
                         this.update(cx, |editor: &mut Editor, cx| {
-                            for image in imported {
-                                editor.insert_imported_image(image, "", "", cx);
-                            }
+                            editor.when_present(cx, move |editor, cx| {
+                                editor.insert_imported_images(imported, cx);
+                            });
                             if refused { editor.pulse_strip(cx); }
                         }).ok();
                     }).detach();
@@ -674,7 +682,14 @@ impl Editor {
             && strop_core::lines::is_break(rope.char(rope.byte_to_char(range.end)));
         let (final_text, stamps) =
             plan_image_line_rebuild(text, images, at_line_start, at_line_end);
-        self.doc.edit_bytes_verbatim(range.clone(), &final_text);
+        if self.files_itself(&range) {
+            let quote = self.origin_quote_before(range.start);
+            self.doc.replace_to_graveyard(range.clone(), &final_text, true, quote, now_unix());
+            self.grave_flash = Some(Instant::now());
+            self.schedule_flash_clear(cx);
+        } else {
+            self.doc.edit_bytes_verbatim(range.clone(), &final_text);
+        }
         let base_line = self.doc.rope().byte_to_line(range.start);
         for (line_ix, line, spans) in &stamps {
             let block = base_line + line_ix;

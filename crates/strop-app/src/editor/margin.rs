@@ -235,7 +235,8 @@ pub(super) enum CardFocus {
     /// A note's body is open in the composer. The draft mirror and the
     /// composer render read the target id from here, so neither can ever
     /// address a different card.
-    Composing { id: u64, input: Entity<TextField> },
+    /// `before` is what the note said when the composer opened.
+    Composing { id: u64, before: String, input: Entity<TextField> },
 }
 
 impl CardFocus {
@@ -300,10 +301,14 @@ impl Editor {
         // input come from the same `Composing` variant, so the draft can never
         // follow a clicked AI card or another note's anchor (that once leaked
         // the note's text onto AI cards and persisted it).
-        let CardFocus::Composing { id, input } = &self.focus else {
+        let CardFocus::Composing { id, before, input } = &self.focus else {
             return;
         };
         let (id, body) = (*id, input.read(cx).content.clone());
+        // Emptied is a decision for the exit, not for a crash.
+        if body.trim().is_empty() && !before.is_empty() {
+            return;
+        }
         if self.doc.note_body(id).is_some_and(|cur| cur != body.as_str()) {
             self.doc.set_note_body_draft(id, body);
             self.mark_dirty();
@@ -353,20 +358,23 @@ impl Editor {
     /// commit — and settle CardFocus accordingly. Focus and notify are the
     /// callers' to own; returns whether a composer was actually open.
     pub(super) fn resolve_composer_draft(&mut self, cx: &mut Context<Self>) -> bool {
-        let (id, body) = match &self.focus {
-            CardFocus::Composing { id, input } => (*id, input.read(cx).content.clone()),
+        let (id, before, body) = match &self.focus {
+            CardFocus::Composing { id, before, input } => {
+                (*id, before.clone(), input.read(cx).content.clone())
+            }
             _ => return false,
         };
         self.composer_return = None;
-        if body.trim().is_empty() {
+        if body.trim().is_empty() && before.is_empty() {
             // Undo-aligned cancel: drops the add's paired empty undo step when
             // still topmost, else scrubs history so no undo/redo resurrects a
             // blank card (review finding 4).
             self.doc.cancel_provisional_note(id);
             self.focus = CardFocus::Idle;
         } else {
-            self.doc.set_note_body(id, body);
-            self.focus = CardFocus::Selected(id);
+            let emptied = body.trim().is_empty();
+            self.doc.finish_note(id, &before, body);
+            self.focus = if emptied { CardFocus::Idle } else { CardFocus::Selected(id) };
         }
         self.mark_dirty();
         true
@@ -450,6 +458,7 @@ impl Editor {
         if self.resolve_composer_draft(cx) {
             window.focus(&self.focus_handle, cx);
         }
+        let before = body.clone();
         let input = cx.new(|cx| TextField::multiline(cx, body));
         cx.subscribe_in(
             &input,
@@ -508,7 +517,7 @@ impl Editor {
             .detach();
         let input_focus = input.read(cx).focus_handle.clone();
         window.focus(&input_focus, cx);
-        self.focus = CardFocus::Composing { id, input };
+        self.focus = CardFocus::Composing { id, before, input };
     }
 
     pub(super) fn set_note_status(

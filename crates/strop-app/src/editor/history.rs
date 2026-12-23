@@ -481,7 +481,8 @@ impl Editor {
         // what the arc says).
         let _ = self.save_now();
         let Some(store) = &self.store else { return };
-        store.add_checkpoint("Before restore", false);
+        let now = (self.doc.text(), self.doc.spans().clone(), self.doc.blocks().clone());
+        store.add_checkpoint_with_state("Before restore", false, now);
         self.doc.restore_state(&text, spans, blocks);
         self.selected_range = 0..0;
         self.selection_reversed = false;
@@ -545,7 +546,8 @@ impl Editor {
         // checkpoint together — a crash between two saves must never leave
         // the record with a restore it cannot replay past.
         if let Some(store) = &self.store {
-            store.add_checkpoint("Restored", false);
+            let restored = (self.doc.text(), self.doc.spans().clone(), self.doc.blocks().clone());
+            store.add_checkpoint_with_state("Restored", false, restored);
         }
         let _ = self.save_now();
         // F3, the strip epilogue (hoisted from `strip_restore` so EVERY

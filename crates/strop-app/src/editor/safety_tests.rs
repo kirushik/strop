@@ -942,3 +942,279 @@ fn deleting_to_the_edge_of_a_line_and_past_it(cx: &mut gpui::TestAppContext) {
         assert_eq!(editor.doc.text(), "onethree");
     });
 }
+
+// ---- Pictures and paste ------------------------------------------------------
+
+fn picture() -> BlockKind {
+    BlockKind::Image { src: "asset:a.png".into(), alt: String::new() }
+}
+
+fn with_kinds(
+    cx: &mut gpui::TestAppContext,
+    text: &str,
+    kinds: Vec<BlockKind>,
+) -> gpui::Entity<Editor> {
+    cx.new(|cx| Editor::new(cx, text, SpanSet::default(), BlockMap::from_kinds(kinds)))
+}
+
+fn copy_range(editor: &mut Editor, range: Range<usize>, cx: &mut Context<Editor>) {
+    let item = editor.clipboard_item(&range);
+    cx.write_to_clipboard(item);
+}
+
+#[gpui::test]
+fn prose_pasted_at_a_picture_leaves_the_picture(cx: &mut gpui::TestAppContext) {
+    for selected in [true, false] {
+        let p = BlockKind::Paragraph;
+        let editor = with_kinds(cx, "a word\n\nafter", vec![p.clone(), picture(), p]);
+        cx.update_entity(&editor, |editor, cx| {
+            copy_range(editor, 2..6, cx);
+            if selected {
+                editor.enter_image_sel(1, None, None, cx);
+            } else {
+                editor.selected_range = 7..7;
+            }
+            editor.paste_from_clipboard(false, cx);
+            assert_eq!(editor.doc.text(), "a word\nword\nafter", "selected: {selected}");
+            assert_eq!(editor.doc.blocks().kind(1), &picture(), "selected: {selected}");
+        });
+    }
+}
+
+#[gpui::test]
+fn words_from_a_caption_do_not_bring_a_picture(cx: &mut gpui::TestAppContext) {
+    let p = BlockKind::Paragraph;
+    let editor = with_kinds(cx, "the caption\n\nafter", vec![picture(), p.clone(), p.clone()]);
+    cx.update_entity(&editor, |editor, cx| {
+        copy_range(editor, 4..11, cx);
+        editor.selected_range = 12..12;
+        editor.paste_from_clipboard(false, cx);
+        assert_eq!(editor.doc.text(), "the caption\ncaption\nafter");
+        assert_eq!(editor.doc.blocks().kinds(), [picture(), p.clone(), p]);
+    });
+}
+
+#[gpui::test]
+fn a_rich_paste_over_a_long_selection_keeps_it_in_the_graveyard(cx: &mut gpui::TestAppContext) {
+    let long = "x".repeat(120);
+    let editor = editor(cx, &format!("word\n{long}"));
+    cx.update_entity(&editor, |editor, cx| {
+        copy_range(editor, 0..4, cx);
+        editor.selected_range = 5..125;
+        editor.paste_from_clipboard(false, cx);
+        assert_eq!(editor.doc.text(), "word\nword");
+        assert_eq!(editor.doc.graveyard().entries()[0].text, long);
+        editor.doc.undo();
+        assert_eq!(editor.doc.text(), format!("word\n{long}"));
+        assert!(editor.doc.graveyard().is_empty());
+    });
+}
+
+/// The caret after a new picture stands in the piece, not on the line that
+/// divides it from the Scraps.
+#[gpui::test]
+fn typing_after_a_picture_above_the_scraps_stays_in_the_piece(cx: &mut gpui::TestAppContext) {
+    let editor = editor(cx, "last words\n\na scrap");
+    cx.update_entity(&editor, |editor, _| {
+        editor.doc.set_scrap_line(Some(1));
+        let caret = editor.doc.insert_image_block(4, "asset:a.png".into());
+        editor.doc.edit_bytes(caret..caret, "typed");
+        assert_eq!(editor.doc.manuscript_slice().0, "last words\n\ntyped");
+        let pile = editor.doc.scraps_char_range().unwrap();
+        assert_eq!(editor.doc.rope().slice(pile).to_string(), "a scrap");
+        assert_eq!(editor.doc.blocks().kind(1), &picture());
+    });
+}
+
+fn dropped(n: usize) -> Vec<strop_core::images::Imported> {
+    (0..n).map(|i| strop_core::images::Imported {
+        bytes: vec![i as u8; 4], ext: "png", width: 1, height: 1,
+    }).collect()
+}
+
+/// Decoding takes a moment, and by then the past may be on the page or a
+/// dead key half-way.
+#[gpui::test]
+fn a_dropped_picture_waits_for_the_present(cx: &mut gpui::TestAppContext) {
+    let editor = stored(cx, &home("late-drop").join("a.strop"));
+    cx.update_entity(&editor, |editor, cx| {
+        editor.doc.edit_bytes(0..0, "live text");
+        park(editor, "the past");
+        editor.land_when_present(dropped(1), None, cx);
+    });
+    cx.run_until_parked();
+    cx.update_entity(&editor, |editor, _| {
+        assert_eq!(editor.doc.text(), "live text");
+        editor.strip.parked = false;
+        editor.history_preview = None;
+        editor.marked_range = Some(0..4);
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_entity(&editor, |editor, _| {
+        assert_eq!(editor.doc.text(), "live text", "not under a composition");
+        editor.marked_range = None;
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_entity(&editor, |editor, _| assert_eq!(editor.doc.text(), "\nlive text"));
+}
+
+#[gpui::test]
+fn several_pasted_pictures_stand_together(cx: &mut gpui::TestAppContext) {
+    let editor = stored(cx, &home("paste-many").join("a.strop"));
+    cx.update_entity(&editor, |editor, cx| {
+        editor.doc.edit_bytes(0..0, "A\nB\nC");
+        editor.selected_range = 1..1;
+        editor.insert_imported_images(dropped(2), cx);
+        assert_eq!(editor.doc.text(), "A\n\n\nB\nC");
+        let src = |ix| match editor.doc.blocks().kind(ix) {
+            BlockKind::Image { src, .. } => editor.store.as_ref().unwrap().get_asset(src).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((src(1), src(2)), (vec![0; 4], vec![1; 4]));
+        assert_eq!(editor.selected_range, 4..4, "the caret is past them all");
+    });
+}
+
+// ---- The Scraps ----------------------------------------------------------------
+
+#[gpui::test]
+fn replace_all_never_reaches_across_into_the_scraps(cx: &mut gpui::TestAppContext) {
+    let editor = editor(cx, "end\n\nstart, and the end\n\nstart of a scrap");
+    in_window(cx, &editor, |editor, window, cx| {
+        editor.doc.set_scrap_line(Some(3));
+        editor.open_omni("end\n\nstart".into(), window, cx);
+        editor.replace(&Replace, window, cx);
+        editor.omni.replace_input.clone().unwrap()
+            .update_checked(cx, |field, _| field.content = "X".into());
+        editor.replace_all(cx);
+        assert_eq!(editor.doc.text(), "X, and the end\n\nstart of a scrap");
+        assert!(editor.doc.boundary().is_some());
+    });
+}
+
+// ---- Notes ---------------------------------------------------------------------
+
+#[gpui::test]
+fn an_edited_note_can_be_undone(cx: &mut gpui::TestAppContext) {
+    for new in ["B", ""] {
+        let editor = editor(cx, "some words");
+        in_window(cx, &editor, |editor, window, cx| {
+            let id = editor.doc.add_note(0..4, "A".into(), 1);
+            editor.open_composer(id, "A".into(), window, cx);
+            let CardFocus::Composing { input, .. } = &editor.focus else { panic!() };
+            input.clone().update_checked(cx, |field, _| field.content = new.into());
+            editor.sync_active_note_draft(cx); // the heartbeat
+            editor.finish_composing(window, cx);
+            assert_eq!(editor.doc.note_body(id), Some(new).filter(|b| !b.is_empty()));
+            editor.doc.undo();
+            assert_eq!(editor.doc.note_body(id), Some("A"), "undoing {new:?}");
+            editor.doc.redo();
+            assert_eq!(editor.doc.note_body(id), Some(new).filter(|b| !b.is_empty()));
+        });
+    }
+}
+
+// ---- The past --------------------------------------------------------------------
+
+/// "Restored" is what later restores and Compare start from: it has to have
+/// the formatting and the pictures, not only the words.
+#[gpui::test]
+fn the_restored_version_is_recorded_whole(cx: &mut gpui::TestAppContext) {
+    let editor = stored(cx, &home("restored").join("a.strop"));
+    cx.update_entity(&editor, |editor, cx| {
+        editor.doc.edit_bytes(0..0, "plain now");
+        editor.flush_saves().unwrap();
+        let mut spans = SpanSet::default();
+        spans.add(0..5, InlineAttr::Strong);
+        let blocks = BlockMap::from_kinds(vec![BlockKind::Heading(1), picture()]);
+        editor.restore_to_state("title\ncap".into(), spans.clone(), blocks.clone(), 1, cx);
+        let last = editor.store.as_ref().unwrap().checkpoints().pop().unwrap();
+        assert_eq!(last.name, "Restored");
+        let state = last.state.unwrap();
+        assert_eq!((state.text.as_str(), state.spans, state.blocks), ("title\ncap", spans, blocks));
+    });
+}
+
+#[gpui::test]
+fn selecting_in_a_longer_past_takes_its_words(cx: &mut gpui::TestAppContext) {
+    let editor = editor(cx, "short");
+    in_window(cx, &editor, |editor, window, cx| {
+        park(editor, "a much longer past\nwith a second line");
+        assert_eq!(editor.word_range_at(8), 7..13);
+        assert_eq!(editor.paragraph_bounds(22), (19, 37));
+        editor.selected_range = 26..32;
+        editor.find(&Find, window, cx);
+        assert_eq!(editor.omni.query, "second");
+        editor.close_palette(window, cx);
+        editor.select_all(&SelectAll, window, cx);
+        assert_eq!(editor.selected_range, 0..37);
+    });
+}
+
+#[gpui::test]
+fn no_diagnosis_from_the_past(cx: &mut gpui::TestAppContext) {
+    let editor = editor(cx, "live text");
+    in_window(cx, &editor, |editor, window, cx| {
+        park(editor, "past");
+        editor.run_diagnosis(&RunDiagnosis, window, cx);
+        editor.run_believing(&RunBelieving, window, cx);
+        assert!(editor.ai.status.is_none() && editor.ai.pending.is_none());
+    });
+}
+
+// ---- Files of other people's -------------------------------------------------------
+
+/// The document was never saved, and a sync service put another one under
+/// its name. Renaming ours must not carry theirs along.
+#[gpui::test]
+fn renaming_an_unborn_document_moves_no_file(cx: &mut gpui::TestAppContext) {
+    let dir = home("rename-unborn");
+    let (old, new) = (dir.join("essay.strop"), dir.join("mine.strop"));
+    let editor = stored(cx, &old);
+    std::fs::write(&old, "someone else's").unwrap();
+    cx.update_entity(&editor, |editor, _| {
+        assert!(editor.move_document(new.clone()).is_ok());
+        assert_eq!(std::fs::read(&old).unwrap(), b"someone else's");
+        assert!(!new.exists());
+        editor.doc.edit_bytes(0..0, "ours");
+        editor.flush_saves().unwrap();
+    });
+    assert_eq!(text_at(&new), "ours");
+}
+
+#[gpui::test]
+fn renaming_a_changed_file_merges_it_first(cx: &mut gpui::TestAppContext) {
+    let (old, editor) = conflicted(cx, "rename-changed");
+    let new = old.with_file_name("renamed.strop");
+    cx.update_entity(&editor, |editor, _| {
+        assert!(editor.move_document(new.clone()).is_ok());
+        assert_eq!(editor.doc.text(), "theirs base");
+        editor.doc.edit_bytes(0..0, "ours ");
+        editor.flush_saves().unwrap();
+    });
+    assert_eq!(text_at(&new), "ours theirs base");
+}
+
+/// Naming the version on the page must not take it away from Restore.
+#[gpui::test]
+fn a_past_version_can_be_named_and_then_restored(cx: &mut gpui::TestAppContext) {
+    let editor = stored(cx, &home("name-past").join("a.strop"));
+    in_window(cx, &editor, |editor, window, cx| {
+        editor.doc.edit_bytes(0..0, "the old words");
+        editor.sync_mutations();
+        editor.store.as_ref().unwrap().add_checkpoint("Session start", false);
+        let then = strop_core::journal::now_ms();
+        std::thread::sleep(Duration::from_millis(5));
+        editor.doc.edit_bytes(0..13, "new");
+        editor.sync_mutations();
+        editor.open_strip(window, cx);
+        editor.strip_save_live_locus();
+        editor.strip.parked = true;
+        editor.strip_scrub_to(then, true, cx);
+        assert!(editor.commit_strip_name_core("First try", cx));
+        editor.strip_restore(cx);
+        assert_eq!(editor.doc.text(), "the old words");
+    });
+}

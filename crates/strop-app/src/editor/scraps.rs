@@ -836,8 +836,8 @@ impl Editor {
     /// era-aware via the core's one region source). A caret ON the seam
     /// (transiently possible mid-gesture) scopes to the manuscript.
     pub(super) fn caret_region_bytes(&self) -> (usize, usize) {
-        let len = self.doc.len_bytes();
-        if self.doc.boundary().is_none() {
+        let len = self.page_len();
+        if self.doc.boundary().is_none() || self.history_preview.is_some() {
             return (0, len);
         }
         let cursor = self.doc.rope().byte_to_char(self.cursor_offset().min(len));
@@ -866,9 +866,9 @@ impl Editor {
     /// `down` picks the landing side when the offset is exactly on the seam:
     /// toward the pile (true) or back to the manuscript end (false).
     pub(super) fn snap_off_seam(&self, byte: usize, down: bool) -> usize {
-        let Some(_) = self.doc.boundary() else {
+        if self.doc.boundary().is_none() || self.history_preview.is_some() {
             return byte;
-        };
+        }
         let ch = self.doc.rope().byte_to_char(byte.min(self.doc.len_bytes()));
         if self.doc.region_of_char(ch) != strop_core::document::Region::Seam {
             return byte;

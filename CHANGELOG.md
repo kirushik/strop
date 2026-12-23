@@ -59,6 +59,27 @@ versions may still break things).
   where every save reported a failure. On Windows, documents from the oldest
   versions of Strop can be saved again.
 - Flatpak before 1.13 threw away undo and recovery copies at quit.
+- Pasting formatted words onto a picture no longer deletes the picture, and
+  words copied out of a caption no longer turn a paragraph into one. Pasting
+  over a long passage keeps the passage in the graveyard, as typing over it
+  always did.
+- A picture added just above Scraps leaves the caret in the piece: the next
+  words went into the line between the two. Several pictures pasted at once
+  stay together, and one still loading while you read an older version waits
+  until you are back.
+- **Replace All** leaves alone a match that begins in the piece and ends in
+  Scraps, where it used to join the two.
+- Editing or emptying a margin note can be undone.
+- A version you restored is recorded with its formatting and pictures, not
+  only its words. Naming an older version no longer disarms Restore, and a
+  name still being typed when the window closes is kept.
+- Selecting words in an older version longer than the present one could crash
+  Strop, or copy the wrong words.
+- Renaming a document never takes along a file that someone else put under
+  its old name.
+- A Markdown import is no longer added to a document that arrived beside it
+  at the same moment.
+- **Save a Copy** works when the document itself cannot be saved.
 - Looking at an older version, no command changes the present text any more.
   Footnote, Send to the Graveyard, Replace, Add Margin Note, Backspace on a
   heading and composed input (dead keys included) all could.
