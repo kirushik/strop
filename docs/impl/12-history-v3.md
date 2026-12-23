@@ -3,7 +3,8 @@
 *(Design doc: `docs/history-strip.md` v3 — LAW; when this brief and
 the spec disagree, the spec wins and the divergence is reported, not
 coded around. Supersedes spec 01's layout facts where they conflict.
-Status: build in progress on branch `history-v3`.)*
+Status: SHIPPED in PR #27, then amended by round two —
+`13-history-round2.md`.)*
 
 ## Build order (waves; each lands green before the next starts)
 

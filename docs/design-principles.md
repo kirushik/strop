@@ -62,6 +62,43 @@ absorbed; any UI whose purpose is to make the writer do writing
 *Demands:* that every capability have a calm, findable resting place —
 the drill notch — and that discovery happen in use, not in dialogue.
 
+### P15. The writer's words are sacred
+
+*(Numbered in order of arrival: P-numbers are addresses and never
+move. It belongs here, beside P1.)*
+
+P1 keeps the interface off the text. This one keeps the text in
+existence. **Nothing the writer wrote is lost unless the writer deleted
+it, and Strop never asks which of their words should survive.** "Keep
+this version or that one?" is not a choice, it is a loss with a button
+on it: whichever they press, some of their writing leaves the document,
+and the work of stitching it back together is theirs. Setting the loser
+aside in a file does not redeem the question.
+
+So when two versions of a document meet (two computers, one sync
+folder), Strop does the work:
+
+1. If they share a past, they **merge**. What either side added stays;
+   what one side deleted and the other left alone goes. Notes,
+   formatting, Scraps and the graveyard merge by the same rule. If both
+   sides rewrote one note, both texts stay.
+2. Each side's whole version stays reachable in History, because a merge
+   can be lossless and still read badly at the seam.
+3. If there is no shared past, or no honest merge, **both documents stay
+   whole**, side by side under two names. Neither replaces the other.
+
+In doubt, keep more: a paragraph that shows up twice costs a keystroke,
+a paragraph that is gone costs the paragraph.
+
+*Born from:* the first cure for silent overwriting (December 2026), a
+dialog offering "Keep this version" and "Use the other version", the way
+iCloud does it. Kirill: "Either of choices loses *some* of the user's
+writing — and those are **sacred**."
+
+*Forbids:* version pickers; last-writer-wins; a save that replaces bytes
+it has not seen; any error path that ends with the words only in memory
+and nobody told.
+
 ## The ontology
 
 ### P3. Everything the writer owns is text

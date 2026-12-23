@@ -44,10 +44,22 @@ pub fn config_dir() -> PathBuf {
 /// `~/.local/state/strop` (XDG_STATE_HOME). macOS and Windows have no distinct
 /// state location, so it falls back to the data directory there.
 pub fn state_dir() -> PathBuf {
+    // A test must never reach the developer's own recents and carets, nor
+    // those of a test on another thread.
+    #[cfg(test)]
+    return std::env::temp_dir()
+        .join(format!("strop-state-{}", std::process::id()))
+        .join(format!("{:?}", std::thread::current().id()));
+    #[cfg(not(test))]
     match project() {
         Some(p) => p.state_dir().unwrap_or_else(|| p.data_dir()).to_path_buf(),
         None => fallback_root().join("state"),
     }
+}
+
+/// Undo stacks waiting for their documents (strop-core's store/undo.rs).
+pub fn undo_dir() -> PathBuf {
+    state_dir().join("undo")
 }
 
 /// Per-user data directory. The legacy hidden scratch lived here.
@@ -78,8 +90,27 @@ pub fn documents_dir() -> PathBuf {
 /// Ephemeral rendezvous directory for the single-instance socket. Lin
 /// `$XDG_RUNTIME_DIR/strop` (tmpfs, cleared on logout); macOS and Windows have
 /// no runtime dir, so the OS temp dir stands in. On Windows the path is only a
-/// source for the named-pipe name — nothing is written there.
+/// source for the named-pipe name and the lock file beside it.
+///
+/// Older Flatpaks give every instance a runtime dir of its own, where two
+/// windows of one document would never meet. `app/$FLATPAK_ID` is the one folder
+/// under it that Flatpak shares between instances of the same app.
 pub fn runtime_dir() -> PathBuf {
+    // One test redirects XDG_RUNTIME_DIR for the whole process. Two claims
+    // on one document must not look for each other in different folders.
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("strop-runtime-{}", std::process::id()));
+    #[cfg(not(test))]
+    runtime_dir_of_the_session()
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn runtime_dir_of_the_session() -> PathBuf {
+    if let (Some(base), Some(id)) =
+        (std::env::var_os("XDG_RUNTIME_DIR"), std::env::var_os("FLATPAK_ID"))
+    {
+        return PathBuf::from(base).join("app").join(id);
+    }
     project()
         .and_then(|p| p.runtime_dir().map(Path::to_path_buf))
         .unwrap_or_else(std::env::temp_dir)

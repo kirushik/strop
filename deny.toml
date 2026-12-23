@@ -37,13 +37,24 @@ ignore = [
     # input reaches it. No upgrade exists. REVISIT if hyphenation moves off
     # bincode.
     "RUSTSEC-2025-0141",
-    # `im` and its internals `bitmaps`/`sized-chunks` unmaintained (announced
-    # 2026-08) — transitive (loro-internal → im), loro's internal immutable
-    # state. No upgrade exists short of loro moving off im upstream. REVISIT
-    # when the loro pin moves.
-    "RUSTSEC-2026-0247", # bitmaps
-    "RUSTSEC-2026-0248", # im
-    "RUSTSEC-2026-0251", # sized-chunks
+    # (`im` and its internals `bitmaps`/`sized-chunks` — RUSTSEC-2026-0247,
+    # -0248, -0251 — left the graph when loro 1.21 moved to `imbl`; the
+    # ignores are gone so deny fails loudly if they ever return.)
+    # `chrono` unmaintained (announced 2026-12) — transitive only, through
+    # gpui, its scheduler and zlog; Strop itself never depends on it. No
+    # upgrade exists (every version is affected): the move to jiff or time
+    # is an upstream one, through kirushik/zed. REVISIT by 2027-03, or when
+    # the gpui pin moves.
+    "RUSTSEC-2026-0543",
+    # `zbus_names`, `zvariant` and `zvariant_derive` "unmaintained" (announced
+    # 2026-10) — not abandoned but folded into zbus 6.0 as its own modules.
+    # Every zbus here is 5.x and arrives through gpui_linux (accesskit_unix,
+    # oo7, ashpd); none of those has a zbus 6 release to move to, so the move
+    # is an upstream one, through kirushik/zed. REVISIT by 2027-01, or when
+    # the gpui pin moves.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
 ]
 
 [licenses]
