@@ -157,7 +157,7 @@ fn target_triple() -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use minisign::{KeyPair, sign};
+    use minisign::{KeyAlgorithm, KeyPair, sign};
     use serde_json::{Value, json};
     use super::*;
 
@@ -250,8 +250,10 @@ mod tests {
     #[test]
     fn any_trusted_key_and_signature_pair_is_enough() {
         let message = b"signed manifest bytes";
-        let first = KeyPair::generate_unencrypted_keypair().unwrap();
-        let second = KeyPair::generate_unencrypted_keypair().unwrap();
+        // Named, not defaulted: the release key is Ed25519, while the
+        // signer now defaults to a post-quantum scheme.
+        let first = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let second = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
         let signature = sign(None, &second.sk, Cursor::new(message), None, None)
             .unwrap().into_string().into_bytes();
         let keys = [&first.pk, &second.pk].into_iter().map(|pk|
