@@ -191,7 +191,7 @@ pub fn load() -> Config {
 pub fn try_load() -> Result<Config, String> {
     let text = std::fs::read_to_string(config_path())
         .map_err(|error| error.to_string())?;
-    toml::from_str(&text).map_err(|error| error.to_string())
+    toml_edit::de::from_str(&text).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn parses_partial_config() {
-        let config: Config = toml::from_str(
+        let config: Config = toml_edit::de::from_str(
             "auto_copy_selection = true\nlanguage = \"ru\"\n\n[ai]\nbase_url = \"https://api.poe.com/v1\"\nmodel = \"Claude-Sonnet-4.5\"\n",
         )
         .unwrap();
@@ -211,7 +211,7 @@ mod tests {
         assert!(config.ai.api_key.is_empty());
         assert!(config.ai.language.is_empty(), "old configs default to auto");
         // Empty/missing input is fine too.
-        let default: Config = toml::from_str("").unwrap();
+        let default: Config = toml_edit::de::from_str("").unwrap();
         assert!(!default.auto_copy_selection);
     }
 }
@@ -222,7 +222,7 @@ mod template_tests {
 
     #[test]
     fn template_parses_as_valid_config() {
-        let config: Config = toml::from_str(TEMPLATE).expect("template must stay valid TOML");
+        let config: Config = toml_edit::de::from_str(TEMPLATE).expect("template must stay valid TOML");
         assert!(!config.ai.configured(), "template starts unconfigured");
         assert_eq!(config.ai.language, "auto");
         assert_eq!(config.ai.mode, "line");
@@ -255,7 +255,7 @@ mod save_tests {
         assert!(out.contains("unknown_knob = 3"), "{out}");
         assert!(out.contains("auto_copy_selection = true"), "{out}");
         assert!(out.contains("mode = \"copy\""), "{out}");
-        let parsed: Config = toml::from_str(&out).unwrap();
+        let parsed: Config = toml_edit::de::from_str(&out).unwrap();
         assert_eq!(parsed.ai.base_url, "https://api.poe.com/v1");
         assert_eq!(parsed.ai.api_key, "sk-new");
         assert_eq!(parsed.ai.model, "Claude-Sonnet-4.5");
@@ -263,7 +263,7 @@ mod save_tests {
         // api_key: None (STROP_API_KEY active) leaves the stored key alone.
         save_ai_to(&path, "https://api.poe.com/v1", None, "second-model").unwrap();
         let parsed: Config =
-            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            toml_edit::de::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed.ai.api_key, "sk-new");
         assert_eq!(parsed.ai.model, "second-model");
 
@@ -272,7 +272,7 @@ mod save_tests {
         save_ai_to(&fresh, "http://localhost:11434/v1", Some("k"), "llama3").unwrap();
         let out = std::fs::read_to_string(&fresh).unwrap();
         assert!(out.contains("# Strop configuration"), "{out}");
-        let parsed: Config = toml::from_str(&out).unwrap();
+        let parsed: Config = toml_edit::de::from_str(&out).unwrap();
         assert!(parsed.ai.configured());
         assert_eq!(parsed.ai.mode, "line", "template's mode default kept");
 
