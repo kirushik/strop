@@ -11,6 +11,7 @@ use gpui::prelude::*;
 use crate::editor::{Editor, EscapeMode, ShowShortcuts};
 use crate::draw_guard::EntityUpdateExt as _;
 use crate::aux_window;
+use crate::keys::{self, Os};
 
 pub const DEFAULT_WIDTH: f32 = 900.;
 const HEADER_HEIGHT: f32 = aux_window::HEADER_HEIGHT;
@@ -46,21 +47,35 @@ pub type KeymapSection = (String, Vec<KeymapRow>);
 /// The non-command editing vocabulary has one owner, shared by the model and
 /// renderer instead of living as an inline appendix in a paint method.
 pub fn editing_baseline() -> Vec<KeymapRow> {
-    [
-        ("Move by word / paragraph", "ctrl-arrows"),
-        ("Select by word / paragraph", "ctrl-shift-arrows"),
-        ("Document start / end", "ctrl-home / ctrl-end"),
-        ("Select all", "ctrl-a"),
-        ("Copy / Cut / Paste", "ctrl-c / x / v"),
-        ("Markdown headings", "# ## ### + space"),
-        ("Escape any mode", "escape"),
-    ]
-    .into_iter()
-    .map(|(action, keys)| KeymapRow {
-        action: action.to_owned(),
-        keys: keys.to_owned(),
-    })
-    .collect()
+    editing_baseline_on(keys::HERE)
+}
+
+fn editing_baseline_on(os: Os) -> Vec<KeymapRow> {
+    let rows: &[(&str, &str)] = match os {
+        Os::Other => &[
+            ("Move by word / paragraph", "ctrl-arrows"),
+            ("Select by word / paragraph", "ctrl-shift-arrows"),
+            ("Document start / end", "ctrl-home / ctrl-end"),
+            ("Select all", "ctrl-a"),
+            ("Copy / Cut / Paste", "ctrl-c / x / v"),
+            ("Markdown headings", "# ## ### + space"),
+            ("Escape any mode", "escape"),
+        ],
+        Os::Mac => &[
+            ("Move by word / paragraph", "⌥ + arrows"),
+            ("Select by word / paragraph", "⌥⇧ + arrows"),
+            ("Line start / end", "⌘← / ⌘→"),
+            ("Document start / end", "⌘↑ / ⌘↓"),
+            ("Delete word / to line start", "⌥⌫ / ⌘⌫"),
+            ("Select all", "⌘A"),
+            ("Copy / Cut / Paste", "⌘C / X / V"),
+            ("Markdown headings", "# ## ### + space"),
+            ("Escape any mode", "esc"),
+        ],
+    };
+    rows.iter()
+        .map(|(action, keys)| KeymapRow { action: (*action).to_owned(), keys: (*keys).to_owned() })
+        .collect()
 }
 
 pub fn keymap_sections() -> Vec<KeymapSection> {
@@ -68,7 +83,7 @@ pub fn keymap_sections() -> Vec<KeymapSection> {
     for command in crate::commands::all() {
         let row = KeymapRow {
             action: command.label.to_owned(),
-            keys: command.keys.unwrap_or("palette").to_owned(),
+            keys: command.keys.map_or("palette".to_owned(), |k| keys::label(k).to_string()),
         };
         match sections.iter_mut().find(|(name, _)| name == command.section) {
             Some((_, rows)) => rows.push(row),

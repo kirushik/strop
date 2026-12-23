@@ -33,6 +33,10 @@ finish-args:
   # 2026-07-26). §7's red line is --filesystem=home, which this is not:
   # one well-known directory, the one Strop already promises files live in.
   - --filesystem=xdg-documents
+  # Undo, recovery copies and the separate copies made when two versions
+  # cannot merge live in the state folder. Flatpak keeps that one by itself
+  # only since 1.13; before, it is on the same tmpfs as the rest of $HOME.
+  - --persist=.local/state
 modules:
   - name: strop
     buildsystem: simple
@@ -47,7 +51,7 @@ modules:
     sources:
       - type: archive
         url: https://github.com/kirushik/strop/releases/download/v0.3.1/strop-0.3.1-x86_64-unknown-linux-gnu-flathub.tar.gz
-        sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+        sha256: "d8b3819f1dd1ef4784480ef1a3f1373762d5ccdce83608d750968611898b5547"
         only-arches: [x86_64]
         x-checker-data:
           type: json

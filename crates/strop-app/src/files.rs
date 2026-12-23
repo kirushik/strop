@@ -151,7 +151,7 @@ pub fn resolve_portal_path(path: impl Into<PathBuf>) -> PathBuf {
     not(any(target_os = "linux", target_os = "freebsd")),
     allow(unused_variables)
 )]
-fn is_portal_path(path: &Path) -> bool {
+pub(crate) fn is_portal_path(path: &Path) -> bool {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         return is_portal_path_at(path, Path::new(&runtime_dir));
@@ -236,7 +236,7 @@ pub fn migrate_scratch() -> Option<PathBuf> {
         target = dir.join(format!("Scratch {n}.strop"));
         n += 1;
     }
-    match std::fs::rename(&old, &target) {
+    match strop_core::disk::rename_to_free(&old, &target) {
         Ok(()) => {
             eprintln!(
                 "strop: moved the old hidden scratch document to {}",
@@ -582,7 +582,10 @@ pub fn open_in_new_window(path: &Path) {
 /// A fresh Untitled in its own window.
 pub fn new_window_blank() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--new").spawn();
+        let _ = std::process::Command::new(exe)
+            .env_remove("STROP_REQUIRE_EXISTING") // ours, not a new document's
+            .arg("--new")
+            .spawn();
     }
 }
 
@@ -603,7 +606,10 @@ pub fn welcome_path() -> PathBuf {
 /// A fresh tutorial in its own window (reopenable from the palette).
 pub fn open_welcome_window() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--welcome").spawn();
+        let _ = std::process::Command::new(exe)
+            .env_remove("STROP_REQUIRE_EXISTING")
+            .arg("--welcome")
+            .spawn();
     }
 }
 

@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use strop_core::document::{BlockKind, BlockMap, InlineAttr, SpanSet};
+use strop_core::lines::is_break;
 use strop_core::typograph::{self, Lang};
 
 // ---- Parameters (research-linebreak §4, the spec table) -------------------
@@ -398,16 +399,6 @@ pub fn chapter_start(text: &str, blocks: &BlockMap, caret: usize) -> Option<usiz
 
 // ---- Pipeline entry ----------------------------------------------------------
 
-/// Ropey's line-break set — the same one `strop_core` splits blocks by. A line
-/// carries its OWN terminator, and it is not always '\n': markdown's hard break
-/// sets U+2028, and a paste of PDF- or classic-Mac-copied text arrives ended by
-/// CR / VT / FF / NEL / U+2028 / U+2029. None of them may reach the shaper.
-fn is_line_break(c: char) -> bool {
-    matches!(c,
-        '\n' | '\r' | '\u{000B}' | '\u{000C}'
-        | '\u{0085}' | '\u{2028}' | '\u{2029}')
-}
-
 /// Paginate a manuscript slice triple (the output of `manuscript_slice_of` —
 /// F1) into a book. Pure over the two oracles; same input → same layout,
 /// bit for bit (the determinism gate).
@@ -428,7 +419,7 @@ pub fn paginate(
     let lang = metrics.language.unwrap_or_else(|| typograph::detect_lang(rope.chars()));
     let em = metrics.em;
     let raw: Vec<String> = (0..rope.len_lines())
-        .map(|i| rope.line(i).chars().take_while(|&c| !is_line_break(c)).collect())
+        .map(|i| rope.line(i).chars().take_while(|&c| !is_break(c)).collect())
         .collect();
     let shaped_lists = shaped_list_paragraphs(&raw, blocks.kinds(), false);
     let mut refs: Vec<(Range<usize>, String)> = spans
@@ -461,7 +452,7 @@ pub fn paginate(
         // pop leaves VT / FF / NEL / U+2028 / U+2029 standing, and the set
         // line would carry a break character into the shaper (a caption's
         // width check and its ellipsis would measure it too).
-        while ptext.ends_with(is_line_break) {
+        while ptext.ends_with(is_break) {
             ptext.pop();
         }
         if !matches!(kind, BlockKind::ListItem { .. }) {

@@ -5,6 +5,8 @@
 
 use similar::{ChangeTag, TextDiff};
 
+use crate::lines;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffOp {
     Same,
@@ -74,9 +76,9 @@ fn word_diff(out: &mut Vec<DiffSeg>, old: &str, new: &str) {
 /// new one's — byte-exact, so formatting can be projected through.
 #[derive(Debug, PartialEq)]
 pub struct BlockDiff {
-    /// Index into `old.split('\n')`, if this block existed in the old text.
+    /// Index into the old text's lines, if this block existed in the old text.
     pub old_par: Option<usize>,
-    /// Index into `new.split('\n')`, if it exists in the new text.
+    /// Index into the new text's lines, if it exists in the new text.
     pub new_par: Option<usize>,
     pub segs: Vec<DiffSeg>,
 }
@@ -134,12 +136,12 @@ fn block(old_par: Option<usize>, new_par: Option<usize>, segs: Vec<DiffSeg>) -> 
     }
 }
 
-/// Two-pass prose diff with block provenance. Input texts use '\n' as the
-/// block separator (Strop's document model); one BlockDiff per line of the
-/// merged reading view.
+/// Two-pass prose diff with block provenance. A block is a line
+/// (`lines`), so an index here is an index into the block map; one
+/// BlockDiff per line of the merged reading view.
 pub fn prose_diff_blocks(old: &str, new: &str) -> Vec<BlockDiff> {
-    let old_pars: Vec<&str> = old.split('\n').collect();
-    let new_pars: Vec<&str> = new.split('\n').collect();
+    let old_pars: Vec<&str> = lines::split(old).collect();
+    let new_pars: Vec<&str> = lines::split(new).collect();
     let diff = TextDiff::from_slices(&old_pars, &new_pars);
     let mut out = Vec::new();
     let seg = |op: DiffOp, text: &str| {
@@ -279,6 +281,14 @@ mod tests {
         let (ins, del) = word_delta(&segs);
         assert_eq!((ins, del), (1, 0));
         assert!(merged(&segs).contains("два"));
+    }
+
+    /// Provenance is a block index, and blocks end at every break.
+    #[test]
+    fn a_hard_break_ends_a_block_here_too() {
+        let blocks = prose_diff_blocks("a\u{2028}b\nc", "a\u{2028}b\nc");
+        let pars: Vec<_> = blocks.iter().map(|b| b.new_par).collect();
+        assert_eq!(pars, vec![Some(0), Some(1), Some(2)]);
     }
 
     #[test]

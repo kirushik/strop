@@ -146,6 +146,9 @@ Round 1:
   rewrite" field (supplying text is the homogenizing anchor); the future
   editorial agreement may only learn what to *stop* flagging, in the open and
   ratified; no auto-merge of competing drafts.
+  *(2026-12-22: this means drafts the writer forked on purpose. One
+  document that sync or a second computer split in two was never two
+  drafts; it merges by itself — design-principles P15.)*
 
 ## Open items
 
