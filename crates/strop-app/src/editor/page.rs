@@ -1839,21 +1839,27 @@ impl Element for EditorElement {
             // §11: under, never on; the old shared-origin paint was the
             // typover). An empty caption paints nothing: no chrome, no
             // placeholder (§3).
-            if let Some((src, sz)) = &par.image
-                && let Some(render) = prepaint.pictures.get(src)
-            {
+            if let Some((src, sz)) = &par.image {
                 let img_x =
                     par.indent + ((bounds.size.width - par.indent - sz.width) / 2.).max(px(0.));
                 let at = Bounds::new(bounds.origin + point(img_x, y), *sz);
-                if let Err(e) = window.paint_image(
-                    at,
-                    at,
-                    Corners::default(),
-                    render.clone(),
-                    0,
-                    false,
-                ) {
-                    eprintln!("strop: paint image: {e}");
+                match prepaint.pictures.get(src) {
+                    Some(render) => {
+                        if let Err(e) = window.paint_image(
+                            at,
+                            at,
+                            Corners::default(),
+                            render.clone(),
+                            0,
+                            false,
+                        ) {
+                            eprintln!("strop: paint image: {e}");
+                        }
+                    }
+                    // On its way, or damaged past its header: the reading
+                    // room's quiet box, so the space never looks like a hole
+                    // in the text.
+                    None => window.paint_quad(fill(at, rgb(crate::theme::STALE_BG))),
                 }
             }
             if let Some(shaped) = &par.marker {

@@ -956,8 +956,8 @@ pub(super) fn caption_enter_opens_above(at_start: bool, caption_empty: bool) -> 
 /// neither surface wants any more is let go.
 #[derive(Default)]
 pub(super) struct HeldPictures {
-    page: HashMap<String, Arc<gpui::Image>>,
-    book: HashMap<String, Arc<gpui::Image>>,
+    pub(super) page: HashMap<String, Arc<gpui::Image>>,
+    pub(super) book: HashMap<String, Arc<gpui::Image>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
