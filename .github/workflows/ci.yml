@@ -100,7 +100,7 @@ jobs:
             ~/.cargo/advisory-dbs
           key: cargo-deny-${{ hashFiles('Cargo.lock', 'deny.toml') }}
           restore-keys: cargo-deny-
-      - uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           # cargo-about is pinned to an exact version on purpose. Its output is
           # compared byte-for-byte against a committed file, so an upstream
