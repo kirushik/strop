@@ -254,6 +254,30 @@ fn both_graveyards_are_kept() {
     agrees(&path, &ours);
 }
 
+/// The same words, cut in the same second, but in two places: two cuts.
+#[test]
+fn cuts_alike_but_from_two_places_are_two() {
+    let (path, mut ours, mut theirs) = two("twins", "same\nmiddle\nsame", |_| {});
+    for (window, at) in [(&mut ours, 0..5), (&mut theirs, 12..16)] {
+        window.document.exile_to_graveyard(at, String::new(), 7, true);
+        assert_eq!(window.document.graveyard().entries()[0].text.trim(), "same");
+    }
+    let alike = |w: &mut Window| {
+        // What could tell them apart besides the place.
+        let mut cuts = w.document.graveyard().entries().to_vec();
+        cuts[0].text = "same".into();
+        cuts[0].kinds.truncate(1);
+        w.document.set_graveyard(Graveyard::from_records(cuts));
+    };
+    alike(&mut ours);
+    alike(&mut theirs);
+    theirs.save().unwrap();
+    ours.save_merging();
+    assert_eq!(ours.text(), "middle");
+    assert_eq!(ours.document.graveyard().len(), 2);
+    agrees(&path, &ours);
+}
+
 /// Scraps are private: a merge must not carry one into the piece.
 #[test]
 fn scraps_stay_below_the_seam() {

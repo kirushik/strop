@@ -26,6 +26,7 @@ mod editor;
 mod hyphen;
 mod icons;
 mod keymap_window;
+mod keys;
 mod files;
 mod paths;
 mod single_instance;
@@ -42,7 +43,7 @@ mod xdg_recents;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    App, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, actions, prelude::*, px, size,
 };
 use strop_core::Store;
@@ -51,7 +52,13 @@ use strop_core::document::{BlockMap, SpanSet};
 use draw_guard::EntityUpdateExt as _;
 use editor::Editor;
 
-actions!(strop, [Quit, AboutStrop, CheckForUpdates, DockNewDocument]);
+actions!(
+    strop,
+    [
+        Quit, AboutStrop, CheckForUpdates, DockNewDocument, HideStrop, HideOthers, Minimize,
+        ToggleFullScreen,
+    ]
+);
 
 /// Minimal %XX decoder for the file:// URLs the OS hands to
 /// `on_open_urls`. Any malformed escape rejects the whole URL — better
@@ -72,6 +79,15 @@ fn percent_decode(input: &str) -> Result<String, ()> {
         }
     }
     String::from_utf8(out).map_err(|_| ())
+}
+
+/// Deferred: an action arrives while its window is already being updated.
+fn in_front(cx: &mut App, act: impl FnOnce(&mut gpui::Window) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(window) = cx.active_window() {
+            window.update(cx, |_, window, _| act(window)).ok();
+        }
+    });
 }
 
 fn register_unhandled_quit(
@@ -403,8 +419,12 @@ fn main() {
         }
 
         editor::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
         register_unhandled_quit(cx, |cx| cx.quit());
+        // Bound on a Mac only (editor::bindings).
+        cx.on_action(|_: &HideStrop, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &Minimize, cx| in_front(cx, |window| window.minimize_window()));
+        cx.on_action(|_: &ToggleFullScreen, cx| in_front(cx, |window| window.toggle_fullscreen()));
         cx.on_action(|_: &DockNewDocument, _| files::new_window_blank());
         // macOS only: gpui's Windows backend turns a dock menu into Jump
         // List tasks whose argv (`--dock-action N`) our CLI would parse as
@@ -545,6 +565,8 @@ fn main() {
         // without littering it (quit-without-edits is byte-identical).
         let md_import: Option<(String, SpanSet, BlockMap)> = if let Some(arg) = &doc_path
             && open_plan.as_ref().is_some_and(|(_, import)| *import)
+            // It may have arrived since we looked, and then it wins.
+            && store.as_ref().is_some_and(|(_, existing)| existing.is_none())
         {
             match std::fs::read_to_string(arg) {
                 Ok(md) => {

@@ -67,6 +67,9 @@ pub(super) enum SelectGranularity {
     Paragraph,
 }
 
+/// More pages than any document has; both ends clamp.
+const ALL_THE_WAY: f32 = 1e6;
+
 impl Editor {
     pub(super) fn cursor_offset(&self) -> usize {
         if self.selection_reversed {
@@ -108,7 +111,8 @@ impl Editor {
         }) {
             self.focus = CardFocus::Idle;
         }
-        if self.doc.region_of_char(ch) == strop_core::document::Region::Manuscript {
+        if self.history_preview.is_none()
+            && self.doc.region_of_char(ch) == strop_core::document::Region::Manuscript {
             self.last_manuscript_caret = offset;
         }
         // The provenance one-liner's caret gate (surfaces-attention 5): the
@@ -207,12 +211,10 @@ impl Editor {
         } else {
             self.selected_range.start
         };
+        let anchor = self.place_on_page(anchor);
         let offset = self.clamp_to_region(anchor, offset);
-        if self.selection_reversed {
-            self.selected_range.start = offset;
-        } else {
-            self.selected_range.end = offset;
-        }
+        self.selected_range =
+            if self.selection_reversed { offset..anchor } else { anchor..offset };
         if self.selected_range.end < self.selected_range.start {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
@@ -237,9 +239,31 @@ impl Editor {
 
     // -- Boundary helpers (byte offsets) ------------------------------------
 
+    /// Read the text on the page: the past's own while it is shown, whose
+    /// offsets are the ones a selection there counts in.
+    fn on_page<R>(&self, read: impl FnOnce(&Document) -> R) -> R {
+        match &self.history_preview {
+            Some(p) => read(p.page.get_or_init(|| {
+                Document::new(&p.text, SpanSet::default(), BlockMap::from_kinds(p.kinds.clone()))
+            })),
+            None => read(&self.doc),
+        }
+    }
+
+    /// `offset`, or the nearest place before it that the page has: the caret
+    /// comes to a shorter past from where it was in the present.
+    fn place_on_page(&self, offset: usize) -> usize {
+        self.history_preview.as_ref().map_or(offset, |p| p.text.floor_char_boundary(offset))
+    }
+
+    pub(super) fn page_len(&self) -> usize {
+        self.history_preview.as_ref().map_or_else(|| self.doc.len_bytes(), |p| p.text.len())
+    }
+
     /// Start/end of the *paragraph* (rope line) containing `offset`.
     pub(super) fn paragraph_bounds(&self, offset: usize) -> (usize, usize) {
-        paragraph_bounds_in(&self.doc, offset)
+        let offset = self.place_on_page(offset);
+        self.on_page(|doc| paragraph_bounds_in(doc, offset.min(doc.len_bytes())))
     }
 
     /// Start/end of the *visual* line under the cursor, with the affinity
@@ -260,61 +284,68 @@ impl Editor {
     }
 
     pub(super) fn previous_boundary(&self, offset: usize) -> usize {
+        let offset = self.place_on_page(offset);
         if offset == 0 {
             return 0;
         }
         let (start, _) = self.paragraph_bounds(offset);
         if offset == start {
-            return previous_line_end_in(&self.doc, offset);
+            return self.on_page(|doc| previous_line_end_in(doc, offset));
         }
-        let line = self.doc.slice_bytes(start..offset);
+        let line = self.on_page(|doc| doc.slice_bytes(start..offset));
         line.grapheme_indices(true)
             .next_back()
             .map_or(start, |(ix, _)| start + ix)
     }
 
     pub(super) fn next_boundary(&self, offset: usize) -> usize {
-        let len = self.doc.len_bytes();
+        let offset = self.place_on_page(offset);
+        let len = self.page_len();
         if offset >= len {
             return len;
         }
         let (_, end) = self.paragraph_bounds(offset);
         if offset >= end {
-            return next_line_start_in(&self.doc, offset);
+            return self.on_page(|doc| next_line_start_in(doc, offset));
         }
-        let line = self.doc.slice_bytes(offset..end);
+        let line = self.on_page(|doc| doc.slice_bytes(offset..end));
         line.grapheme_indices(true)
             .nth(1)
             .map_or(end, |(ix, _)| offset + ix)
     }
 
     pub(super) fn previous_word_boundary(&self, offset: usize) -> usize {
-        previous_word_boundary(&self.doc, offset)
+        let offset = self.place_on_page(offset);
+        self.on_page(|doc| previous_word_boundary(doc, offset))
     }
 
     pub(super) fn next_word_boundary(&self, offset: usize) -> usize {
-        next_word_boundary(&self.doc, offset)
+        let offset = self.place_on_page(offset);
+        self.on_page(|doc| next_word_boundary(doc, offset))
     }
 
     /// GTK/Windows paragraph motion: to start of current paragraph, or of
     /// the previous one when already at a start.
     pub(super) fn previous_paragraph_boundary(&self, offset: usize) -> usize {
-        previous_paragraph_boundary_in(&self.doc, offset)
+        let offset = self.place_on_page(offset);
+        self.on_page(|doc| previous_paragraph_boundary_in(doc, offset))
     }
 
     /// To end of current paragraph, or of the next one when already at an end.
     pub(super) fn next_paragraph_boundary(&self, offset: usize) -> usize {
-        next_paragraph_boundary_in(&self.doc, offset)
+        let offset = self.place_on_page(offset);
+        self.on_page(|doc| next_paragraph_boundary_in(doc, offset))
     }
 
     /// Word-bound segment containing `offset` (for double-click selection).
     pub(super) fn word_range_at(&self, offset: usize) -> Range<usize> {
+        let offset = self.place_on_page(offset);
         let (start, end) = self.paragraph_bounds(offset);
         if start == end {
             return start..end;
         }
         let local = (offset - start).min(end - start - 1);
-        let line = self.doc.slice_bytes(start..end);
+        let line = self.on_page(|doc| doc.slice_bytes(start..end));
         for (ix, seg) in line.split_word_bound_indices() {
             if ix <= local && local < ix + seg.len() {
                 return start + ix..start + ix + seg.len();
@@ -539,7 +570,7 @@ impl Editor {
         // an audience surface wearing a hand's glove).
         let (start, end) = self.caret_region_bytes();
         if self.selected_range == (start..end) && self.doc.boundary().is_some() {
-            self.selected_range = 0..self.doc.len_bytes();
+            self.selected_range = 0..self.page_len();
             self.selection_reversed = false;
             self.publish_primary(cx);
             cx.notify();
@@ -573,12 +604,39 @@ impl Editor {
         self.extend_cursor(end, affinity, cx);
     }
 
+    /// A Mac's ctrl-a and ctrl-e go by the paragraph, however it is wrapped.
+    pub(super) fn paragraph_start(&mut self, _: &ToParagraphStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.paragraph_bounds(self.cursor_offset()).0, cx);
+    }
+
+    pub(super) fn paragraph_end(&mut self, _: &ToParagraphEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.paragraph_bounds(self.cursor_offset()).1, cx);
+    }
+
+    pub(super) fn select_to_paragraph_start(
+        &mut self,
+        _: &SelectToParagraphStart,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(self.paragraph_bounds(self.cursor_offset()).0, cx);
+    }
+
+    pub(super) fn select_to_paragraph_end(
+        &mut self,
+        _: &SelectToParagraphEnd,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_to(self.paragraph_bounds(self.cursor_offset()).1, cx);
+    }
+
     pub(super) fn doc_start(&mut self, _: &DocStart, _: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, cx);
     }
 
     pub(super) fn doc_end(&mut self, _: &DocEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.doc.len_bytes(), cx);
+        self.move_to(self.page_len(), cx);
     }
 
     pub(super) fn select_to_doc_start(
@@ -591,7 +649,7 @@ impl Editor {
     }
 
     pub(super) fn select_to_doc_end(&mut self, _: &SelectToDocEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.doc.len_bytes(), cx);
+        self.select_to(self.page_len(), cx);
     }
 
     pub(super) fn page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -619,6 +677,43 @@ impl Editor {
     }
 
     // -- Scrolling ------------------------------------------------------------
+
+    /// A Mac's Home, End and page keys: they look around, and the caret
+    /// stays where the writer left it (docs/keymap-baseline.md §10.3).
+    pub(super) fn scroll_to_start(&mut self, _: &ScrollToStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.look_by(-ALL_THE_WAY, cx);
+    }
+
+    pub(super) fn scroll_to_end(&mut self, _: &ScrollToEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.look_by(ALL_THE_WAY, cx);
+    }
+
+    pub(super) fn scroll_page_up(&mut self, _: &ScrollPageUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.look_by(-1., cx);
+    }
+
+    pub(super) fn scroll_page_down(&mut self, _: &ScrollPageDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.look_by(1., cx);
+    }
+
+    fn look_by(&mut self, pages: f32, cx: &mut Context<Self>) {
+        if self.compare.preview.is_some() {
+            self.compare_page_by(pages, cx);
+            return;
+        }
+        if self.cold_read.is_some() || self.omni.input.is_some() || self.ai_settings.is_some() {
+            return;
+        }
+        if !self.drafting {
+            self.flush_deferred_pass(cx);
+        }
+        self.lane.departing.clear();
+        let Some(frame) = self.last_frame.as_ref() else { return };
+        let page = (frame.viewport_height - frame.line_height).max(frame.line_height);
+        self.scroll_top = (self.scroll_top + page * pages).clamp(px(0.), frame.max_scroll());
+        self.decay_image_sel();
+        cx.notify();
+    }
 
     pub(super) fn on_scroll_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         // F6: the wheel is eaten while the reading room is up — BEFORE the
@@ -1078,7 +1173,9 @@ impl Editor {
                 // the root's no-dead-zones resolver (C4) and commit the very
                 // field it just opened.
                 let block = self.doc.block_of_byte(ix.min(self.doc.len_bytes()));
-                if matches!(self.doc.blocks().kind(block), BlockKind::Image { .. }) {
+                if self.history_preview.is_none()
+                    && matches!(self.doc.blocks().kind(block), BlockKind::Image { .. })
+                {
                     cx.stop_propagation();
                     self.edit_image_alt(block, window, cx);
                     return;

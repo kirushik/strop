@@ -73,13 +73,14 @@ impl Render for Tip {
 }
 
 /// Build a `.tooltip(…)` closure: hovering the element reveals its name and
-/// shortcut. `chord` is the canonical key string from commands.rs, verbatim.
+/// shortcut. `chord` is the key string of commands.rs, shown as this system
+/// writes it.
 pub(super) fn tip(
     label: impl Into<SharedString>,
     chord: Option<&'static str>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let label = label.into();
-    let chord = chord.map(SharedString::from);
+    let chord = chord.map(keys::label);
     move |_window, cx| {
         let (label, chord) = (label.clone(), chord.clone());
         cx.new(|_| Tip { label, chord }).into()
@@ -755,7 +756,9 @@ impl Editor {
                             "Now a separate copy",
                             "A different file took the old name; both are kept",
                         ),
+                        FileNews::Failed(what, why) => (*what, &why[..]),
                     };
+                    let failed = matches!(news, FileNews::Failed(..));
                     bar.child(
                         div()
                             .id("file-news")
@@ -764,8 +767,8 @@ impl Editor {
                             .min_w(px(0.))
                             .truncate()
                             .cursor(CursorStyle::PointingHand)
-                            .text_color(rgb(MUTED_COLOR))
-                            .tooltip(tip(more, None))
+                            .text_color(rgb(if failed { ERROR } else { MUTED_COLOR }))
+                            .tooltip(tip(more.to_owned(), None))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|editor, _: &MouseDownEvent, window, cx| {
@@ -1028,7 +1031,7 @@ impl Editor {
                             // One chord notation everywhere (extraction audit
                             // #12): the tooltips and palette rows all speak
                             // lowercase "ctrl-f"; the hint matches them.
-                            .child("ctrl-f"),
+                            .child(keys::label("ctrl-f")),
                     )
                     .into_any_element(),
             })
@@ -1740,7 +1743,7 @@ impl Editor {
                                 .border_color(rgb(RULE_COLOR))
                                 .rounded(px(4.))
                                 .bg(rgb(BG_COLOR))
-                                .child(chord),
+                                .child(keys::label(chord)),
                         )
                     }),
             );

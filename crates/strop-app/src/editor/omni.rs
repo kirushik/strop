@@ -30,6 +30,9 @@ pub(super) struct Omni {
     /// ordering): loaded from disk at palette open, written through on
     /// every palette execution — the palette becomes *your* instrument.
     pub(super) freq: HashMap<String, u32>,
+    /// The recent documents as listed when the omnibar opened: another
+    /// window reordering them must not change what a click opens.
+    pub(super) recents: Vec<std::path::PathBuf>,
     /// Replace field (ctrl-h adds it under the omnibox query): Enter on it
     /// replaces the current match; the All button replaces every match (one
     /// undo). The current-match index is `omni.selected` (find mode).
@@ -48,6 +51,7 @@ impl Omni {
             query: String::new(),
             came_from: None,
             freq: HashMap::new(),
+            recents: Vec::new(),
             replace_input: None,
             replace_result: None,
         }
@@ -171,6 +175,7 @@ impl Editor {
         // Read once per open, not per keystroke; executions write through to
         // disk AND to this copy, so the session stays self-consistent.
         self.omni.freq = crate::files::load_palette_freq();
+        self.omni.recents = crate::files::recents();
         if !initial.is_empty() && matches!(omni_mode(&initial).0, OmniMode::Find) {
             self.omni_apply_match(0, cx);
         }
@@ -188,7 +193,8 @@ impl Editor {
         } else {
             // The seam never enters the query (scopes-search 2): a spanning
             // selection seeds the joined fragments, separator stripped.
-            self.selection_text(&self.selected_range.clone())
+            self.preview_selection()
+                .unwrap_or_else(|| self.selection_text(&self.selected_range.clone()))
         };
         self.open_omni(seed, window, cx);
     }
@@ -341,7 +347,7 @@ impl Editor {
                         .map(OmniRow::Cmd),
                 );
                 let current = self.store.as_ref().map(|s| s.path().to_owned());
-                for p in crate::files::recents() {
+                for p in self.omni.recents.iter().cloned() {
                     if Some(&p) == current.as_ref() {
                         continue;
                     }
@@ -525,7 +531,7 @@ impl Editor {
             // (find's line number / heading's level indent).
             let (label, right, lead): (String, Option<String>, Option<String>) = match row {
                 OmniRow::Cmd(cmd) | OmniRow::Frequent(cmd) => {
-                    (cmd.label.to_owned(), cmd.keys.map(|k| k.to_owned()), None)
+                    (cmd.label.to_owned(), cmd.keys.map(|k| keys::label(k).to_string()), None)
                 }
                 OmniRow::Recent(p) => {
                     let mut stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_owned();
@@ -835,6 +841,11 @@ impl Editor {
         }
         let ix = self.omni.selected % matches.len();
         let target = matches[ix].clone();
+        if self.selection_spans_seam(&target) {
+            self.omni.replace_result = Some("Not replaced: half of it is in the scraps".into());
+            cx.notify();
+            return;
+        }
         self.doc.replace_each(std::slice::from_ref(&target), &replacement);
         let cursor = target.start + replacement.len();
         self.selected_range = cursor..cursor;
@@ -873,7 +884,7 @@ impl Editor {
         // Replace All sweeps the MANUSCRIPT only (08 §2; 07 R5): bulk
         // mutation respects the seam like every other bulk operation. Single
         // Replace (a watched, caret-precise edit — the writer's hands) works
-        // everywhere; classification is by match start. The announcement
+        // everywhere; a match reaching across the seam is left alone. The announcement
         // strings are Wave B; the count here stays honest meanwhile.
         let (mstart, mend) = {
             let r = self.doc.manuscript_char_range();
@@ -881,7 +892,7 @@ impl Editor {
         };
         let (sweep, untouched): (Vec<Range<usize>>, Vec<Range<usize>>) = matches
             .into_iter()
-            .partition(|m| m.start >= mstart && m.start < mend);
+            .partition(|m| m.start >= mstart && m.end <= mend);
         self.doc.replace_each(&sweep, &replacement);
         let count = sweep.len();
         let skipped = untouched.len();

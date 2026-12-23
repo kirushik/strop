@@ -198,6 +198,16 @@ fn import_failure(error: loro::LoroError) -> io::Error {
     io::Error::new(kind, error.to_string())
 }
 
+/// Is this an unfinished file, or one with nothing `doc` does not have?
+fn adds_nothing(doc: &LoroDoc, bytes: &[u8]) -> bool {
+    let left = LoroDoc::new();
+    left.config_text_style(style_config());
+    match left.import(bytes) {
+        Ok(_) => left.oplog_vv() <= doc.oplog_vv(),
+        Err(e) => import_failure(e).kind() == io::ErrorKind::InvalidData,
+    }
+}
+
 /// Everything a reopened document restores.
 pub struct Loaded {
     pub text: String,
@@ -1018,7 +1028,12 @@ impl Store {
     /// Rename/move the on-disk file; subsequent saves follow. Refuses to
     /// overwrite — renaming is never allowed to destroy another document.
     pub fn rename_file(&mut self, new_path: impl Into<PathBuf>) -> io::Result<()> {
-        let new_path = new_path.into();
+        self.rename_file_after(new_path.into(), || ())
+    }
+
+    /// `gap` runs when the last look is over, where a test puts what a sync
+    /// client might do before the rename.
+    fn rename_file_after(&mut self, new_path: PathBuf, gap: impl FnOnce()) -> io::Result<()> {
         if new_path == self.path {
             return Ok(());
         }
@@ -1031,10 +1046,38 @@ impl Store {
         if let Some(dir) = new_path.parent() {
             fs::create_dir_all(dir)?;
         }
+        // Never on disk, there is nothing to move, whatever is there by now.
+        if lock(&self.disk).untouched() {
+            gap();
+            self.path = new_path;
+            return Ok(());
+        }
+        // A file under our name that we neither read nor wrote is not ours to
+        // carry along. No save of ours known, we just take the new name;
+        // otherwise the caller merges first.
+        let ours = lock(&self.disk).check(&self.path);
+        match ours {
+            Err(e) if crate::disk::is_changed_on_disk(&e) && !lock(&self.disk).exists() => {
+                self.path = new_path;
+                return Ok(());
+            }
+            checked => checked?,
+        }
+        gap();
         // The file may not exist yet (brand-new doc before first save) —
         // that's fine, the path is still just where saves will land.
         match crate::disk::rename_to_free(&self.path, &new_path) {
-            Ok(()) => {}
+            // A file can replace ours after that look. Whatever moved is
+            // looked at once more, and a stranger's goes back.
+            Ok(()) => match lock(&self.disk).check(&new_path) {
+                Err(e) if crate::disk::is_changed_on_disk(&e) => {
+                    if let Err(e) = crate::disk::rename_to_free(&new_path, &self.path) {
+                        eprintln!("strop: another program's file stays renamed: {e}");
+                    }
+                    return Err(e);
+                }
+                _ => {}
+            },
             // Unborn — or born and then deleted under us, and then the words
             // live only in this window until the next save writes them.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1047,7 +1090,12 @@ impl Store {
             // keep both files — two copies beat zero.
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
                 crate::disk::copy_to_free(&self.path, &new_path)?;
-                if let Err(e) = fs::remove_file(&self.path) {
+                let mut disk = lock(&self.disk);
+                if let Err(e) = disk.check(&new_path) {
+                    let _ = fs::remove_file(&new_path); // our own copy
+                    return Err(e);
+                }
+                if let Err(e) = disk.check(&self.path).and_then(|_| fs::remove_file(&self.path)) {
                     eprintln!("strop: rename left the old file behind: {e}");
                 }
             }
@@ -1084,6 +1132,9 @@ impl Store {
                     Compat::ReadWrite => None,
                     Compat::ReadOnly(reason) => Some(reason),
                 };
+                if write_gate.is_none() {
+                    crate::disk::settle_half_written(&path, |left| adds_nothing(&doc, left));
+                }
                 let save_blocked = if source_schema < CURRENT_SCHEMA_VERSION {
                     backup_destination.and_then(|destination| {
                         durable_backup(
@@ -1245,21 +1296,25 @@ impl Store {
                     }),
                 ))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((
-                Self {
-                    doc,
-                    path,
-                    disk: Default::default(),
-                    saved: Default::default(),
-                    journal_saved: Default::default(),
-                    // An empty doc over a missing file: the default (empty)
-                    // frontiers already say "nothing to flush".
-                    saved_frontiers: Default::default(),
-                    save_blocked: None,
-                    undo: None,
-                },
-                None,
-            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // The first save of all may have been the one cut short.
+                crate::disk::settle_half_written(&path, |left| adds_nothing(&doc, left));
+                Ok((
+                    Self {
+                        doc,
+                        path,
+                        disk: Default::default(),
+                        saved: Default::default(),
+                        journal_saved: Default::default(),
+                        // An empty doc over a missing file: the default (empty)
+                        // frontiers already say "nothing to flush".
+                        saved_frontiers: Default::default(),
+                        save_blocked: None,
+                        undo: None,
+                    },
+                    None,
+                ))
+            }
             Err(e) => Err(e),
         }
     }
@@ -1337,8 +1392,9 @@ impl Store {
     }
 
     /// `add_checkpoint` with the state supplied by a caller that already
-    /// holds it (open-time sealing) — skips re-deriving it from the doc.
-    fn add_checkpoint_with_state(
+    /// holds it — skips re-deriving it from the doc, which has the words but
+    /// not yet the formatting of anything done since the last save.
+    pub fn add_checkpoint_with_state(
         &self,
         name: &str,
         manual: bool,
@@ -1944,7 +2000,7 @@ mod tests {
         fs::write(&path, b"old").unwrap();
         atomic_write(&path, b"new snapshot").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new snapshot");
-        assert!(!sidecar_path(&path, ".tmp").exists());
+        assert!(crate::disk::half_written(&path).is_empty());
         let _ = fs::remove_file(path);
     }
 
@@ -1958,7 +2014,9 @@ mod tests {
         let _ = fs::remove_file(&old);
         let (mut store, loaded) = Store::open(&old).unwrap();
         assert!(loaded.is_none());
-        fs::write(&old, b"the manuscript").unwrap();
+        store.seed("the manuscript");
+        store.save().unwrap();
+        let written = fs::read(&old).unwrap();
         let far_dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/strop-test-rename");
         fs::create_dir_all(&far_dir).unwrap();
@@ -1967,9 +2025,42 @@ mod tests {
 
         store.rename_file(&new).unwrap();
         assert_eq!(store.path(), new);
-        assert_eq!(fs::read(&new).unwrap(), b"the manuscript");
+        assert_eq!(fs::read(&new).unwrap(), written);
         assert!(!old.exists());
         let _ = fs::remove_file(&new);
+    }
+
+    /// A file that lands under our name between the look and the rename is
+    /// not ours to move: not when we never saved, nor when it replaced what
+    /// we did save, on this disk or on the way to another.
+    #[test]
+    fn a_rename_leaves_a_file_that_arrived_meanwhile() {
+        let unsaved = born("rename-gap-unsaved", "whatever");
+        fs::remove_file(&unsaved).unwrap();
+        let (mut store, _) = Store::open(&unsaved).unwrap();
+        let to = unsaved.with_file_name("new.strop");
+        store.rename_file_after(to.clone(), || fs::write(&unsaved, "theirs").unwrap()).unwrap();
+        assert_eq!(fs::read(&unsaved).unwrap(), b"theirs");
+        assert!(!to.exists());
+        assert_eq!(store.path(), to);
+
+        let far = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/strop-test-rename");
+        fs::create_dir_all(&far).unwrap();
+        let far = far.join(format!("gap-{}.strop", std::process::id()));
+        let _ = fs::remove_file(&far);
+        let saved = born("rename-gap-saved", "ours");
+        let (mut store, _) = Store::open(&saved).unwrap();
+        for to in [to.with_file_name("other.strop"), far] {
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            let before = fs::read(&saved).unwrap();
+            let gap = || fs::write(&saved, "theirs").unwrap();
+            let refused = store.rename_file_after(to.clone(), gap).unwrap_err();
+            assert!(crate::disk::is_changed_on_disk(&refused));
+            assert_eq!(fs::read(&saved).unwrap(), b"theirs");
+            assert!(!to.exists());
+            assert_eq!(store.path(), saved);
+            fs::write(&saved, before).unwrap();
+        }
     }
 
     /// A private directory with one saved document in it.
@@ -2009,6 +2100,54 @@ mod tests {
         assert_eq!(text_on_disk(&path), "two hours of work base");
         assert!(ours.save().is_err(), "and keep refusing on retry");
         assert_eq!(text_on_disk(&path), "two hours of work base");
+    }
+
+    /// The power goes when the new version is whole and not yet in place.
+    #[test]
+    fn a_save_cut_short_keeps_words_the_document_never_got() {
+        let path = born("cut-short", "base");
+        let old_bytes = fs::read(&path).unwrap();
+        let (store, _) = Store::open(&path).unwrap();
+        type_at_start(&store, "the last hour ");
+        store.save().unwrap();
+        let newer = fs::read(&path).unwrap();
+        let date = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        let leave = |id: &str, bytes: &[u8]| {
+            let file = path.with_file_name(format!("essay.strop.{id}.tmp"));
+            fs::write(&file, bytes).unwrap();
+            fs::File::options().write(true).open(&file).unwrap().set_modified(date).unwrap();
+        };
+        fs::write(&path, &old_bytes).unwrap();
+        leave("0123456789abcdef", &newer);
+        leave("1123456789abcdef", &newer[..newer.len() / 2]);
+        leave("2123456789abcdef", &old_bytes);
+        assert_eq!(text_on_disk(&path), "base");
+        assert!(crate::disk::half_written(&path).is_empty());
+        let kept = path.with_file_name("essay (recovered).strop");
+        assert_eq!(text_on_disk(&kept), "the last hour base");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    /// The first save of all: there is no document to hold the words.
+    #[test]
+    fn a_first_save_cut_short_keeps_its_words() {
+        let path = born("first-cut-short", "all there is");
+        let whole = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let leave = |id: &str, bytes: &[u8], age: u64| {
+            let file = path.with_file_name(format!("essay.strop.{id}.tmp"));
+            fs::write(&file, bytes).unwrap();
+            let date = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            fs::File::options().write(true).open(&file).unwrap().set_modified(date).unwrap();
+        };
+        leave("0123456789abcdef", &whole, 0);
+        Store::open(&path).unwrap();
+        assert_eq!(crate::disk::half_written(&path).len(), 1, "it may be under way");
+        leave("0123456789abcdef", &whole, 300);
+        leave("1123456789abcdef", &whole[..whole.len() / 2], 300);
+        assert!(Store::open(&path).unwrap().1.is_none());
+        assert_eq!(text_on_disk(&path.with_file_name("essay (recovered).strop")), "all there is");
+        assert_eq!(crate::disk::half_written(&path).len(), 1, "half a file waits its day");
     }
 
     /// Two windows born on the same not-yet-existing path.
@@ -2137,7 +2276,7 @@ mod tests {
         assert!(atomic_write(&path, b"snapshot").is_err());
         assert!(!dir.exists());
         assert!(!path.exists());
-        assert!(!sidecar_path(&path, ".tmp").exists());
+        assert!(crate::disk::half_written(&path).is_empty());
     }
 
     #[test]
@@ -3684,7 +3823,7 @@ manuscript opens here");
         let history = History::default();
         let notes = Annotations::default();
         let mut graveyard = Graveyard::default();
-        graveyard.file("a cut sentence".into(), "origin".into(), 6, 111, SpanSet::default(), Vec::new(), GraveRegion::Manuscript, false, false);
+        graveyard.file("a cut sentence".into(), "origin".into(), 6, 111, SpanSet::default(), Vec::new(), GraveRegion::Manuscript, false, false, (false, false));
 
         store
             .save_with_state(&spans, &blocks, &history, &notes, &Journal::default(), &graveyard, &Provenance::default())

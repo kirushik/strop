@@ -517,6 +517,9 @@ impl Record for GraveEntry {
         self.text == o.text && self.cut_unix == o.cut_unix && self.kinds == o.kinds
     }
     fn both_needed(&self, o: &Self) -> bool { self.text != o.text || self.kinds != o.kinds }
+    fn elsewhere(&self, o: &Self) -> bool {
+        (self.origin_pos, self.region) != (o.origin_pos, o.region)
+    }
 }
 
 impl Record for ProvenanceRecord {
@@ -525,6 +528,7 @@ impl Record for ProvenanceRecord {
     fn same(&self, o: &Self) -> bool {
         self.origin_quote == o.origin_quote && self.parked_unix == o.parked_unix
     }
+    fn elsewhere(&self, o: &Self) -> bool { self.range != o.range }
 }
 
 /// `ours` and `theirs` come as (as it was, moved to the merged text). Our

@@ -263,6 +263,7 @@ impl Editor {
             store.rename_checkpoint(ix, name);
             let now = self.strip.bake.as_ref().map_or(ts, |b| b.now_ms);
             self.strip_bake(now);
+            self.strip_rebuild_parked();
             self.strip_ui.name_input = None;
             self.mark_dirty();
             cx.notify();
@@ -302,6 +303,7 @@ impl Editor {
         }
         let now = self.strip.bake.as_ref().map_or(timestamp_ms, |b| b.now_ms);
         self.strip_bake(now);
+        self.strip_rebuild_parked();
         self.strip_ui.name_input = None;
         self.dirty_since_checkpoint = false;
         self.mark_dirty();
@@ -412,6 +414,13 @@ impl Editor {
         self.strip.bake = Some(bake);
         self.strip.bakes += 1;
         self.strip.scratch = None; // re-anchor against the new bake
+    }
+
+    /// A bake lets go of the version on the page, and Restore needs it.
+    fn strip_rebuild_parked(&mut self) {
+        if self.strip.parked {
+            self.strip_reconstruct(self.strip.pos_ms);
+        }
     }
 
     /// Checkpoints reduced to draw/anchor metadata (`timestamp_ms`; legacy
@@ -955,6 +964,7 @@ impl Editor {
             // The scrubbed moment's own seam (time-persistence 2/5), evolved
             // by the replay's Seam events.
             boundary: scratch.replay.blocks.boundary(),
+            page: Default::default(),
         });
         self.strip.words_at = words;
     }
@@ -1158,6 +1168,7 @@ impl Editor {
             spans_bytes,
             kinds: replay.blocks.kinds().to_vec(),
             boundary: replay.blocks.boundary(),
+            page: Default::default(),
         })
     }
 

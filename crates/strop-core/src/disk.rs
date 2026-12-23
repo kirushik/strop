@@ -8,9 +8,10 @@
 //! replaces only bytes we have already seen — read at open, or written by
 //! us — and refuses with `ChangedOnDisk` for anything else.
 //!
-//! The usual save costs one open and `stat`. Only when that disagrees is the file
-//! read and compared by content, so a touch, or a sync client laying the
-//! very same bytes back down, is not mistaken for a change.
+//! The usual save costs an open and a `stat`. Only when that disagrees
+//! (on Windows, always: see `Stamp::of`) is the file read and compared by
+//! content, so a touch, or a sync client laying the very same bytes back
+//! down, is not mistaken for a change.
 //!
 //! No system offers "rename, if the target is still what I saw". The last
 //! look comes when only the rename is left, so what remains open is the
@@ -41,6 +42,7 @@ pub fn is_changed_on_disk(error: &io::Error) -> bool {
 /// Cheap identity of a file version. Equal stamps mean "nobody wrote since";
 /// unequal ones mean only "look closer".
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 struct Stamp {
     len: u64,
     modified: SystemTime,
@@ -53,15 +55,22 @@ struct Stamp {
 impl Stamp {
     /// `None` where the filesystem reports no mtime: such a file is compared
     /// by content every time.
+    #[cfg(unix)]
     fn of(meta: &fs::Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        let (inode, changed) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.ino(), (meta.ctime(), meta.ctime_nsec()))
-        };
-        #[cfg(not(unix))]
-        let (inode, changed) = (0, (0, 0));
-        Some(Self { len: meta.len(), modified: meta.modified().ok()?, inode, changed })
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    /// Windows tells us only length and date, and a tool can put both back.
+    /// The save thread reads the file instead.
+    #[cfg(not(unix))]
+    fn of(_: &fs::Metadata) -> Option<Self> {
+        None
     }
 
     /// A rename leaves everything but the change time.
@@ -110,6 +119,11 @@ impl DiskCopy {
         self.seen.is_some()
     }
 
+    /// Nothing of ours is on disk, not even from a write that failed late.
+    pub(crate) fn untouched(&self) -> bool {
+        self.seen.is_none() && self.attempted.is_none()
+    }
+
     /// Replace the file, unless it holds something we have never seen.
     pub fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.check(path)?;
@@ -153,6 +167,16 @@ impl DiskCopy {
     }
 }
 
+/// "name (label).ext", and from the second on "name (label 2).ext".
+fn name_beside(path: &Path, label: &str, n: u32) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    match n {
+        1 => format!("{stem} ({label}){ext}"),
+        n => format!("{stem} ({label} {n}){ext}"),
+    }
+}
+
 /// Write `bytes` into `dir` as "name (label).ext", numbering past any file
 /// already there and any name that is not `free`. Never replaces anything.
 pub(crate) fn write_beside(
@@ -162,15 +186,9 @@ pub(crate) fn write_beside(
     bytes: &[u8],
     mut free: impl FnMut(&Path) -> bool,
 ) -> io::Result<PathBuf> {
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut n = 1u32;
     loop {
-        let name = match n {
-            1 => format!("{stem} ({label}){ext}"),
-            n => format!("{stem} ({label} {n}){ext}"),
-        };
-        let candidate = dir.join(name);
+        let candidate = dir.join(name_beside(path, label, n));
         if candidate.exists() || !free(&candidate) {
             n += 1;
             continue;
@@ -221,12 +239,11 @@ fn write_then(
 ) -> io::Result<Option<Stamp>> {
     crate::store::backup_boundary("save")?;
     let target = follow_link(path);
-    let tmp = sidecar_path(&target, ".tmp");
+    // A name of its own for every save: with a shared one, two computers
+    // saving into one folder put each other's half-written file in place.
+    let tmp = sidecar_path(&target, &format!(".{:016x}.tmp", chance()));
     let mut options = fs::File::options();
     options.write(true).create_new(true);
-    // Left by a crash, or a link someone put there. Out of the way, never
-    // written through.
-    let _ = fs::remove_file(&tmp);
     #[cfg(unix)]
     let standing = fs::metadata(&target).ok().map(|meta| meta.permissions());
     #[cfg(unix)]
@@ -279,7 +296,62 @@ pub(crate) fn copy_to_free(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn follow_link(path: &Path) -> PathBuf {
+/// A number nobody else is using: every `RandomState` has keys of its own.
+fn chance() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::hash::RandomState::new().build_hasher().finish()
+}
+
+/// See to what saves cut short by a crash left beside the document. What is
+/// `spare` goes; whole words the document does not have get a name that
+/// people see and Strop opens. A day old at least: a younger one may be
+/// another computer's save under way. With no document there, the words may
+/// be nowhere else, and a minute is long enough.
+pub(crate) fn settle_half_written(path: &Path, spare: impl Fn(&[u8]) -> bool) {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+    let target = follow_link(path);
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else { return };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let name = name.to_string_lossy();
+    let missing = !target.exists();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        // "essay.strop.tmp" is what Strop up to 0.3.2 left.
+        let ours = file.strip_prefix(&*name).and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|id| id.is_empty() || id.strip_prefix('.').is_some_and(|id| {
+                id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
+            }));
+        let older = |than| entry.metadata().and_then(|meta| meta.modified())
+            .is_ok_and(|date| date.elapsed().is_ok_and(|age| age > than));
+        if !ours || !older(if missing { MINUTE } else { DAY }) {
+            continue;
+        }
+        let left = entry.path();
+        let Ok(bytes) = fs::read(&left) else { continue };
+        if spare(&bytes) {
+            if older(DAY) {
+                let _ = fs::remove_file(left);
+            }
+            continue;
+        }
+        let kept = (1..100).map(|n| dir.join(name_beside(&target, "recovered", n)))
+            .find_map(|to| match rename_to_free(&left, &to) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                done => Some(done.map(|()| to)),
+            });
+        match kept {
+            Some(Ok(to)) => eprintln!("strop: an interrupted save is now {}", to.display()),
+            Some(Err(e)) => eprintln!("strop: an interrupted save stays {}: {e}", left.display()),
+            None => {}
+        }
+    }
+}
+
+/// Where a write to `path` lands: a link is followed, even one whose target
+/// is yet to be written.
+pub fn follow_link(path: &Path) -> PathBuf {
     if !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return path.to_owned();
     }
@@ -289,6 +361,16 @@ fn follow_link(path: &Path) -> PathBuf {
             .map(|to| path.parent().unwrap_or(Path::new("")).join(to))
             .unwrap_or_else(|_| path.to_owned())
     })
+}
+
+/// Temp files of `path`'s saves, finished or not.
+#[cfg(test)]
+pub(crate) fn half_written(path: &Path) -> Vec<PathBuf> {
+    let name = format!("{}.", path.file_name().unwrap().to_string_lossy());
+    fs::read_dir(path.parent().unwrap()).into_iter().flatten().map(|e| e.unwrap().path()).filter(|p| {
+        let file = p.file_name().unwrap().to_string_lossy();
+        file.starts_with(&name) && file.ends_with(".tmp")
+    }).collect()
 }
 
 pub(crate) fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
@@ -349,22 +431,21 @@ fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
+    // The temp is in the destination directory, so on the same volume.
+    move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+}
+
+#[cfg(windows)]
+fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
     let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: both buffers are live, NUL-terminated UTF-16 paths; the temp is
-    // in the destination directory and therefore on the same volume.
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
+    // SAFETY: both buffers are live, NUL-terminated UTF-16 paths.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
@@ -375,19 +456,114 @@ fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// renaming would leave a gap in which a sync client can put a file there,
 /// and a plain rename buries it.
 pub fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
-    // A second name for the same file is refused when the name is taken, in
-    // one step. Not every filesystem has them (FAT, some FUSE mounts).
-    match fs::hard_link(from, to) {
-        Ok(()) => fs::remove_file(from).inspect_err(|_| {
-            // Two names for one document would be two documents later.
-            let _ = fs::remove_file(to);
-        }),
-        Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound) => {
-            Err(e)
-        }
-        Err(_) if fs::symlink_metadata(to).is_ok() => Err(io::ErrorKind::AlreadyExists.into()),
-        Err(_) => fs::rename(from, to),
+    // Windows' own rename refuses, everywhere. Its other errors (someone has
+    // the file open) would only leave a hard link behind.
+    #[cfg(windows)]
+    {
+        rename_if_free(from, to)
     }
+    // On Linux the link goes first: over SMB the kernel looks for the name
+    // and then tells the server to replace it, while a link is refused by
+    // the server itself. A Mac's rename is the better of its two.
+    #[cfg(not(windows))]
+    {
+        let [first, second] = if cfg!(target_os = "macos") {
+            [rename_if_free, rename_by_link]
+        } else {
+            [rename_by_link, rename_if_free]
+        };
+        for way in [first, second] {
+            match way(from, to) {
+                Err(e) if !matches!(
+                    e.kind(),
+                    io::ErrorKind::AlreadyExists
+                        | io::ErrorKind::NotFound
+                        | io::ErrorKind::CrossesDevices
+                ) => {}
+                done => return done,
+            }
+        }
+        rename_without_links(from, to)
+    }
+}
+
+/// A second name for the same file is refused when the name is taken. FAT
+/// and some FUSE mounts have none.
+#[cfg(not(windows))]
+fn rename_by_link(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from).inspect_err(|_| {
+        // Two names for one document would be two documents later.
+        let _ = fs::remove_file(to);
+    })
+}
+
+/// The system's own rename that refuses a taken name. Any error but a taken
+/// name, a missing file or another disk means only "try something else".
+#[cfg(target_os = "linux")]
+fn rename_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // By number: the C library's own wrapper is younger than some we run on.
+    // SAFETY: both are live, NUL-terminated paths.
+    let failed = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if failed == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // SAFETY: both are live, NUL-terminated paths.
+    let failed = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if failed == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(windows)]
+fn rename_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
+    move_file(from, to, MOVEFILE_WRITE_THROUGH)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_if_free(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::CString::new(path.as_os_str().as_bytes())?)
+}
+
+/// The name is claimed with an empty file, which is refused in one step when
+/// the name is taken; the rename then replaces only that.
+#[cfg(any(not(windows), test))]
+fn rename_without_links(from: &Path, to: &Path) -> io::Result<()> {
+    fs::File::options().write(true).create_new(true).open(to)?;
+    take_claimed(from, to)
+}
+
+/// A claim with something in it is no longer ours. What stays open is the
+/// moment between this look and the rename, and only on a disk that has
+/// neither of the better ways.
+#[cfg(any(not(windows), test))]
+fn take_claimed(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::metadata(to).is_ok_and(|claim| claim.len() > 0) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to).inspect_err(|_| {
+        if fs::metadata(to).is_ok_and(|claim| claim.len() == 0) {
+            let _ = fs::remove_file(to);
+        }
+    })
 }
 
 #[cfg(test)]
@@ -462,6 +638,60 @@ mod tests {
         assert_eq!(refused, 200, "saves that buried the other file: {}", 200 - refused);
     }
 
+    /// Two computers saving into one shared folder. Whoever is last wins,
+    /// but what stands there is always one of the two, whole.
+    #[test]
+    fn two_saves_at_once_never_mix() {
+        let path = dir("two-saves").join("a.strop");
+        let whole = [vec![b'a'; 300_000], vec![b'b'; 200_000]];
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for bytes in &whole {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..60 {
+                        // Windows may refuse a rename while the other's is
+                        // under way. Refused is fine; torn is not.
+                        let wrote = atomic_write(&path, bytes);
+                        assert!(cfg!(windows) || wrote.is_ok(), "{wrote:?}");
+                        if let Ok(found) = fs::read(&path) {
+                            assert!(whole.contains(&found), "torn: {} bytes", found.len());
+                        }
+                    }
+                });
+            }
+        });
+        assert!(half_written(&path).is_empty());
+    }
+
+    /// A crash leaves its temp file. Opening the document a day later
+    /// clears it; one that may still be in use, and a file of the writer's
+    /// own, stay.
+    #[test]
+    fn what_a_crash_left_is_cleared_a_day_later() {
+        let dir = dir("leftovers");
+        let path = dir.join("a.strop");
+        let old = SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        let put = |name: &str, date: Option<SystemTime>| {
+            let file = fs::File::create(dir.join(name)).unwrap();
+            if let Some(date) = date {
+                file.set_modified(date).unwrap();
+            }
+        };
+        put("a.strop.tmp", Some(old));
+        put("a.strop.0123456789abcdef.tmp", Some(old));
+        put("a.strop.fedcba9876543210.tmp", None);
+        put("a.strop.my notes.tmp", Some(old));
+        put("b.strop.0123456789abcdef.tmp", Some(old));
+        settle_half_written(&path, |_| true);
+        let mut left: Vec<_> = fs::read_dir(&dir).unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [
+            "a.strop.fedcba9876543210.tmp", "a.strop.my notes.tmp", "b.strop.0123456789abcdef.tmp",
+        ]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_where_the_temp_file_goes_is_not_written_through() {
@@ -475,7 +705,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"ours");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_rewrite_that_puts_the_date_back_is_seen() {
         let path = dir("mtime").join("a.strop");
@@ -500,5 +729,48 @@ mod tests {
         assert!(!a.exists());
         assert_eq!(fs::read(&c).unwrap(), b"a");
         assert_eq!(rename_to_free(&a, &a).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    /// The claim is an empty file. A sync client that replaced it since has
+    /// the name.
+    #[test]
+    fn a_claim_someone_wrote_over_is_theirs() {
+        let dir = dir("claimed");
+        let (from, to) = (dir.join("from"), dir.join("to"));
+        fs::write(&from, "ours").unwrap();
+        fs::write(&to, "theirs").unwrap();
+        assert_eq!(take_claimed(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&from).unwrap(), b"ours");
+        assert_eq!(fs::read(&to).unwrap(), b"theirs");
+    }
+
+    /// Two files after one name, on a disk that has no hard links (a FAT
+    /// stick): one gets it, and the other is still where it was.
+    #[test]
+    fn a_name_is_taken_once_even_without_hard_links() {
+        let dir = dir("no-links");
+        let to = dir.join("to");
+        let mut buried = 0;
+        for _ in 0..300 {
+            let start = std::sync::Barrier::new(2);
+            let won = std::thread::scope(|scope| {
+                ["a", "b"].map(|name| {
+                    let (start, to, from) = (&start, &to, dir.join(name));
+                    fs::write(&from, name).unwrap();
+                    scope.spawn(move || {
+                        start.wait();
+                        rename_without_links(&from, to).is_ok()
+                    })
+                }).map(|side| side.join().unwrap())
+            });
+            buried += usize::from(won == [true, true]);
+            assert!(won[0] || won[1]);
+            let _ = fs::remove_file(&to);
+        }
+        assert_eq!(buried, 0, "renames that buried the other file");
+        // Nothing to rename: no empty file is left under the name.
+        let gone = rename_without_links(&dir.join("gone"), &to).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        assert!(!to.exists());
     }
 }

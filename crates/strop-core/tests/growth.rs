@@ -54,7 +54,9 @@ fn a_long_session_costs_about_what_was_typed() {
     let per_save = (std::fs::metadata(&path).unwrap().len() - first) / SAVES;
     let _ = std::fs::remove_dir_all(&home);
     // Notes, graveyard and formatting are still rewritten whole when they
-    // move: 0.8 KB a save with Loro 1.17, 2.1 KB with 1.21, which packs such
-    // values less tightly. Undo in the document cost 44 KB.
+    // move: 0.8 KB a save with Loro 1.17, 2.1 KB with 1.21. Since then a
+    // string of 4096 bytes or more in a map opens a history block of its
+    // own, and blocks are compressed one by one, so its next version no
+    // longer packs against the last. Undo in the document cost 44 KB.
     assert!(per_save < 3 * 1024, "each autosave added {per_save} bytes");
 }

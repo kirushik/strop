@@ -16,16 +16,42 @@ versions may still break things).
   left alone, and this one goes on as a "separate copy" beside it. (A
   "conflicted copy" that the service itself puts beside the document is a
   file of its own, and stays one.)
+- A save that a crash or a power cut stopped at the last step is kept: a day
+  later, words the document never got appear beside it as “(recovered)”. If it
+  was the first save of all, they do the next time that document is opened.
+- Two computers saving into one shared folder at the same moment can no longer
+  leave a half-written document there.
 - Two versions that turned the same line into different things (a heading
   here, a quote there) keep this window's, and the other version is in
   History.
 - **One window per document holds up**: across a rename, across two launches
   at the same instant, and before a new document's first save.
+- **Markdown comes back as it went out.** Words that look like markup
+  (`1986. A good year`, `# `, `<u>`, `&amp;`), nested lists, line breaks in
+  quotes and lists, footnotes of several paragraphs, code with backticks in
+  it, addresses with spaces or brackets, and bold that starts or ends
+  mid-word all changed or fell apart in an exported file. On import, tables
+  and HTML keep their lines, `<b>`, `<i>` and `<br>` count, a picture no
+  longer brings an empty paragraph with it, and Windows line ends are fine.
 - **Export as Markdown** asks before replacing a file it did not write — most
   often the very `.md` the document was imported from.
 - Exported pictures never replace a file already in the `.assets` folder, and
   renaming a document never replaces one that appears under the new name at
   that moment.
+- **macOS shortcuts are a Mac's.** ⌘ instead of ⌃, with ⌥ for words, ⌘ and
+  the arrows for lines and the document, the ⌃A/⌃E/⌃K/⌃Y layer, and ⌘W, ⌘M, ⌘H,
+  ⌘Q and ⌘, as in any other app. Home, End and the page keys scroll and leave
+  the caret alone. Where a plain swap would have run into the
+  system: find and replace is ⌥⌘F, a margin note ⌥⌘M, history ⌘Y, a footnote
+  ⇧⌘F, a quote ⌥⌘B, lists ⌥⌘U and ⌥⌘O, the formatting menu ⌘T. Menus, tooltips, the keyboard
+  map and the welcome guide show the shortcuts of the system they run on.
+- The welcome guide no longer describes an outline and an “End Session” that
+  are gone.
+- **Put back** gives a passage its space again when the gap it left was
+  closed, instead of running two words together. A whole scrap comes home as
+  a paragraph of its own.
+- An export, copy, rename or file dialog that fails says so in the titlebar;
+  it used to tell only the terminal.
 - An uncaptioned picture no longer vanishes when the words beside it are set
   aside, put back or moved home, when it is alone in Scraps, or when its
   caption is given a `# `.
@@ -37,6 +63,27 @@ versions may still break things).
   where every save reported a failure. On Windows, documents from the oldest
   versions of Strop can be saved again.
 - Flatpak before 1.13 threw away undo and recovery copies at quit.
+- Pasting formatted words onto a picture no longer deletes the picture, and
+  words copied out of a caption no longer turn a paragraph into one. Pasting
+  over a long passage keeps the passage in the graveyard, as typing over it
+  always did.
+- A picture added just above Scraps leaves the caret in the piece: the next
+  words went into the line between the two. Several pictures pasted at once
+  stay together, and one still loading while you read an older version waits
+  until you are back.
+- **Replace All** leaves alone a match that begins in the piece and ends in
+  Scraps, where it used to join the two.
+- Editing or emptying a margin note can be undone.
+- A version you restored is recorded with its formatting and pictures, not
+  only its words. Naming an older version no longer disarms Restore, and a
+  name still being typed when the window closes is kept.
+- Selecting words in an older version longer than the present one could crash
+  Strop, or copy the wrong words.
+- Renaming a document never takes along a file that someone else put under
+  its old name.
+- A Markdown import is no longer added to a document that arrived beside it
+  at the same moment.
+- **Save a Copy** works when the document itself cannot be saved.
 - Looking at an older version, no command changes the present text any more.
   Footnote, Send to the Graveyard, Replace, Add Margin Note, Backspace on a
   heading and composed input (dead keys included) all could.

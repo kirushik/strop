@@ -141,6 +141,26 @@ fn without_edge_breaks(rope: &ropey::Rope, blocks: &BlockMap, passage: Range<usi
     start..end
 }
 
+fn whole_words(mid_word: &(bool, bool)) -> bool {
+    *mid_word == (false, false)
+}
+
+/// Whether each end of a cut `s..e` has something but space on both sides.
+fn cuts_words(rope: &ropey::Rope, s: usize, e: usize) -> (bool, bool) {
+    let solid = |at: usize| rope.get_char(at).is_some_and(|c| !c.is_whitespace());
+    if s >= e {
+        return (false, false);
+    }
+    (s > 0 && solid(s - 1) && solid(s), solid(e - 1) && solid(e))
+}
+
+/// Would `left` and `right`, put side by side, run two words into one?
+fn fuses(left: Option<char>, right: Option<char>) -> bool {
+    let ends = |c: char| c.is_alphanumeric() || ".,;:!?…)]»”’".contains(c);
+    let begins = |c: char| c.is_alphanumeric() || "([«“„".contains(c);
+    left.is_some_and(ends) && right.is_some_and(begins)
+}
+
 /// The breaks that open a Scraps pile at the end of the text. After an old
 /// Mac's lone CR the first of them would only complete a CRLF, so it takes
 /// one more.
@@ -1733,6 +1753,11 @@ pub struct GraveEntry {
     /// default false keeps older entries returning with a plain join.
     #[serde(default)]
     pub blank_sep: bool,
+    /// Which ends of the cut ran through a word: there, and only there, Put
+    /// back joins letter to letter again. Entries from before this field
+    /// say "neither", and get their space.
+    #[serde(default, skip_serializing_if = "whole_words")]
+    pub mid_word: (bool, bool),
 }
 
 /// The graveyard record: a side structure mirroring `Annotations` in every way
@@ -1817,6 +1842,7 @@ impl Graveyard {
         region: GraveRegion,
         whole_blocks: bool,
         blank_sep: bool,
+        mid_word: (bool, bool),
     ) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
@@ -1833,6 +1859,7 @@ impl Graveyard {
             region,
             whole_blocks,
             blank_sep,
+            mid_word,
         });
         id
     }
@@ -2456,7 +2483,7 @@ impl Document {
             // returned 0 is never a live entry id (`Graveyard::file` starts
             // at 1) and every caller ignores it.
             let mut id = 0;
-            for ((text, spans, kinds, region, whole), origin) in pending {
+            for ((text, spans, kinds, region, whole, mid_word), origin) in pending {
                 id = self.graveyard.file(
                     text,
                     origin_quote.clone(),
@@ -2467,6 +2494,7 @@ impl Document {
                     region,
                     whole,
                     false,
+                    mid_word,
                 );
             }
             if collapse_emptied && self.scraps_textless() {
@@ -2477,7 +2505,7 @@ impl Document {
         let rope = self.buffer.rope();
         let start_char = rope.byte_to_char(byte_range.start);
         let end_char = rope.byte_to_char(byte_range.end);
-        let (text, spans, kinds, region, whole) = self.grave_capture(start_char, end_char);
+        let (text, spans, kinds, region, whole, mid_word) = self.grave_capture(start_char, end_char);
         // The non-coalescing edit always opens a fresh transaction, so the
         // pre-cut snapshot is always taken and the filing below rides it.
         if machine {
@@ -2496,6 +2524,7 @@ impl Document {
             region,
             whole,
             false,
+            mid_word,
         );
         if collapse_emptied && self.scraps_textless() {
             self.evaporate_scraps_in_tx();
@@ -2520,7 +2549,7 @@ impl Document {
         &self,
         start_char: usize,
         end_char: usize,
-    ) -> (String, SpanSet, Vec<BlockKind>, GraveRegion, bool) {
+    ) -> (String, SpanSet, Vec<BlockKind>, GraveRegion, bool, (bool, bool)) {
         let rope = self.buffer.rope();
         let mut norm_end = end_char;
         let trailing_break = break_len_before(rope, norm_end);
@@ -2560,7 +2589,7 @@ impl Document {
             .take(n_blocks)
             .cloned()
             .collect();
-        (text, spans, kinds, region, whole)
+        (text, spans, kinds, region, whole, cuts_words(rope, start_char, end_char))
     }
 
     /// The exile verb's capture (papercuts-2026-07 §B1): interpret the
@@ -2712,6 +2741,7 @@ impl Document {
             region,
             true,
             blank_sep,
+            (false, false),
         );
         if collapse_emptied && self.scraps_textless() {
             self.evaporate_scraps_in_tx();
@@ -2767,6 +2797,8 @@ impl Document {
         let (above_spans, above_kinds) = side(a_s, &above_text);
         let (below_spans, below_kinds) = side(b_s, &below_text);
 
+        let rope = self.buffer.rope();
+        let (above_mid, below_mid) = (cuts_words(rope, a_s, a_e), cuts_words(rope, b_s, b_e));
         self.begin();
         // Below first, so the above offsets stay valid; then above, carrying
         // the replacement (manuscript-side by law).
@@ -2786,6 +2818,7 @@ impl Document {
                 GraveRegion::Manuscript,
                 false,
                 false,
+                above_mid,
             );
         }
         if capture && b_e - b_s >= capture_threshold && !below_text.is_empty() {
@@ -2802,6 +2835,7 @@ impl Document {
                 GraveRegion::Scraps,
                 false,
                 false,
+                below_mid,
             );
         }
         if self.scraps_textless() {
@@ -2835,7 +2869,11 @@ impl Document {
             },
         };
         let before_seam = self.blocks.scrap_line();
-        if !rebirth && entry.whole_blocks {
+        // A picture's line takes no loose words but those of its own caption:
+        // they would dress over it.
+        let host = self.blocks.kind(rope.char_to_line(at_char));
+        let framed = host.is_furniture() && entry.kinds.first() != Some(host);
+        if !rebirth && (entry.whole_blocks || framed) {
             // Rebuild the exile as its OWN standing block(s) (papercuts §B2):
             // snap the drifted origin to the nearest block boundary (never
             // mid-paragraph) and reconstruct the one bounding separator, so the
@@ -2964,11 +3002,24 @@ impl Document {
             self.journal_seam(before_seam);
             return Some(text_start + entry.text.chars().count());
         }
+        // The gap a cut leaves is soon tidied up, and with it goes the space
+        // the passage stood on. Only a cut made inside a word closes again
+        // without one.
+        let rope = self.buffer.rope();
+        let left = at_char.checked_sub(1).map(|at| rope.char(at));
+        let (cut_left, cut_right) = entry.mid_word;
+        let before = !cut_left && fuses(left, entry.text.chars().next());
+        let after = !cut_right && fuses(entry.text.chars().last(), rope.get_char(at_char));
+        let space = |on: bool| if on { " " } else { "" };
         let at_byte = self.buffer.char_to_byte(at_char);
         // Verbatim insert: the machine-insertion law protects partial entries
         // too — the resurrected splice never absorbs into a neighbour's
         // expanding span before its own spans re-add (papercuts §A3/§B2).
-        self.edit_bytes_verbatim(at_byte..at_byte, &entry.text);
+        self.edit_bytes_verbatim(
+            at_byte..at_byte,
+            &format!("{}{}{}", space(before), entry.text, space(after)),
+        );
+        let at_char = at_char + usize::from(before);
         // Re-stamp the cut's block kinds and re-add its spans (Bug D / P1): a
         // heading comes back a heading, bold comes back bold. These ride the
         // transaction `edit_bytes` opened (no new snapshot), so one undo peels
@@ -3288,14 +3339,32 @@ impl Document {
             .map(|n| (n.id, n.range.start - s2, n.range.end - s2))
             .collect();
         let mut dest = dest_char.min(self.manuscript_char_range().end);
-        // Never into a picture's own line, where the words would dress over
-        // it: they land on a line above, and the picture keeps its kind.
         let dest_line = rope.char_to_line(dest);
-        let pushed = Some(self.blocks.kind(dest_line).clone()).filter(BlockKind::is_furniture);
-        let join = if pushed.is_some() { "\n" } else { "" };
-        if pushed.is_some() {
-            dest = rope.line_to_char(dest_line);
-        }
+        let line_start = rope.line_to_char(dest_line);
+        let line_end = rope.byte_to_char(line_text_end_bytes(rope, dest_line));
+        let whole = s2 == rope.line_to_char(first_line)
+            && e2 == rope.byte_to_char(line_text_end_bytes(rope, first_line + n_blocks - 1));
+        let left = (dest > line_start).then(|| rope.char(dest - 1));
+        let (before, after) = if self.blocks.kind(dest_line).is_furniture() {
+            // Never into a picture's own line, where the words would dress
+            // over it: they land on a line above.
+            dest = line_start;
+            ("", "\n")
+        } else if line_start == line_end {
+            ("", "") // a vacant line is theirs
+        } else if whole && dest == line_start {
+            ("", "\n") // a paragraph comes home as a paragraph
+        } else if whole && dest == line_end {
+            ("\n", "")
+        } else {
+            let right = (dest < line_end).then(|| rope.char(dest));
+            let space = |on: bool| if on { " " } else { "" };
+            (
+                space(fuses(left, moved.chars().next())),
+                space(fuses(moved.chars().last(), right)),
+            )
+        };
+        let pushed = (after == "\n").then(|| self.blocks.kind(dest_line).clone());
 
         let before_seam = self.blocks.scrap_line();
         self.begin();
@@ -3305,7 +3374,8 @@ impl Document {
         let del_eb = self.buffer.char_to_byte(del_e);
         self.delete_bytes_whole_block(del_sb..del_eb, first_line, Step::Current, Hand::Machine);
         let dest_b = self.buffer.char_to_byte(dest);
-        self.splice(dest_b..dest_b, &format!("{moved}{join}"), Step::Current, Hand::Machine);
+        self.splice(dest_b..dest_b, &format!("{before}{moved}{after}"), Step::Current, Hand::Machine);
+        let dest = dest + before.len();
         // Re-stamp the captured structure at the landing.
         let insert_block = self.buffer.rope().char_to_line(dest);
         if let Some(kind) = pushed {
@@ -3445,6 +3515,30 @@ impl Document {
     pub fn set_note_body_draft(&mut self, id: u64, body: String) {
         self.revision += 1;
         self.notes.set_body(id, body);
+    }
+
+    /// The composer is done with a note that said `before` when it opened.
+    /// One step back is the note as it was then: the drafts mirrored in
+    /// between are nobody's version. A new note (`None`) is one step with its
+    /// own arrival, and an emptied one goes.
+    pub fn finish_note(&mut self, id: u64, before: Option<&str>, body: String) {
+        let Some(before) = before else {
+            self.set_note_body_draft(id, body);
+            self.record_card_edited(id);
+            return;
+        };
+        self.set_note_body_draft(id, before.to_owned());
+        if body.trim().is_empty() {
+            self.begin();
+            self.notes.remove(id);
+            self.journal.record_event(crate::journal::JournalEvent::CardClosed {
+                t: crate::journal::now_ms(),
+                id,
+                resolved: false,
+            });
+        } else if body != before {
+            self.set_note_body(id, body);
+        }
     }
 
     /// Current persisted body of a note, for change-detection on the draft
@@ -3689,6 +3783,18 @@ impl Document {
         text: &str,
         rich: &RichPaste,
     ) -> usize {
+        self.paste_rich_over(byte_range, text, rich, None)
+    }
+
+    /// `paste_rich` that also files the words it replaces in the graveyard,
+    /// in the same step: `filed` is their origin quote and the time.
+    pub fn paste_rich_over(
+        &mut self,
+        byte_range: Range<usize>,
+        text: &str,
+        rich: &RichPaste,
+        filed: Option<(String, i64)>,
+    ) -> usize {
         let at = byte_range.start;
         let destination_line = self.rope().byte_to_line(at.min(self.len_bytes()));
         let destination_start = self.rope().line_to_byte(destination_line);
@@ -3704,7 +3810,12 @@ impl Document {
         insertion.push_str(text);
         if suffix != 0 && !text.ends_with(lines::is_break) { insertion.push('\n'); }
 
-        self.edit_bytes_verbatim(byte_range, &insertion);
+        match filed {
+            Some((quote, unix)) => {
+                self.replace_to_graveyard(byte_range, &insertion, true, quote, unix);
+            }
+            None => self.edit_bytes_verbatim(byte_range, &insertion),
+        }
         let char_base = self.rope().byte_to_char(at + prefix);
         let text_chars = text.chars().count();
         for span in &rich.spans {
@@ -3740,7 +3851,15 @@ impl Document {
                 && !text[source.range.clone()].ends_with(lines::is_break);
             if starts_own_line && !shares_right {
                 let block = self.rope().byte_to_line(at + prefix + source.range.start);
-                self.blocks.set_kind(block, source.kind.clone());
+                // Words neither bring a picture along (a whole one travels as
+                // Markdown) nor turn the one they land in into prose.
+                let kind = match &source.kind {
+                    BlockKind::Image { .. } => BlockKind::Paragraph,
+                    kind => kind.clone(),
+                };
+                if !self.blocks.kind(block).is_furniture() {
+                    self.blocks.set_kind(block, kind);
+                }
             }
         }
         at + insertion.len()
@@ -3847,7 +3966,10 @@ impl Document {
         let cursor_char = rope.byte_to_char(cursor_byte.min(self.len_bytes()));
         let line = rope.char_to_line(cursor_char);
         let par_end_byte = line_text_end_bytes(rope, line);
-        let has_following = par_end_byte < rope.len_bytes();
+        // The line that divides the piece from the Scraps is no place to
+        // stand: with only that below, the piece ends here.
+        let has_following = par_end_byte < rope.len_bytes()
+            && self.boundary().is_none_or(|(_, seam)| seam != line + 1);
         // "\n" opens the image's own block (its line text = the caption)
         // between this paragraph and the next; when nothing follows, the
         // trailing "\n" ALSO opens the empty paragraph the caret needs to
@@ -5281,7 +5403,7 @@ mod tests {
     #[test]
     fn graveyard_apply_op_shifts_and_clamps_origin() {
         let mut g = Graveyard::default();
-        let id = g.file("cut".into(), "before".into(), 10, 0, SpanSet::default(), Vec::new(), GraveRegion::Manuscript, false, false);
+        let id = g.file("cut".into(), "before".into(), 10, 0, SpanSet::default(), Vec::new(), GraveRegion::Manuscript, false, false, (false, false));
         assert_eq!(g.get(id).unwrap().words, 1);
         // Insert before the origin → shifts right (10 → 12).
         g.apply_op(&op(0, 0, "xx"));
@@ -5342,7 +5464,7 @@ mod tests {
         let base = doc.manuscript_base_char();
         assert!(base > 0);
         let mut g = Graveyard::default();
-        let id = g.file("XX".into(), String::new(), 0, 0, SpanSet::default(), Vec::new(), GraveRegion::Manuscript, false, false); // origin drifted into the pile
+        let id = g.file("XX".into(), String::new(), 0, 0, SpanSet::default(), Vec::new(), GraveRegion::Manuscript, false, false, (false, false)); // origin drifted into the pile
         doc.set_graveyard(g);
         doc.put_back(id).unwrap();
         assert!(doc.text().starts_with("cc\n\n"), "compost untouched: {}", doc.text());
@@ -5614,6 +5736,67 @@ mod tests {
 
     // ---- exile widens over blank separators (adjudicated: shared with
     // ---- Set aside — the verbs still differ by destination and record) ----
+
+    #[test]
+    fn words_put_back_do_not_run_into_their_neighbours() {
+        for (text, cut, tidied, back) in [
+            // The gap was closed up after the cut.
+            ("a big dog", 2..5, Some((2..3, "")), "a big dog"),
+            ("One. Two. Three.", 5..9, Some((4..5, "")), "One. Two. Three."),
+            // Nothing touched: exactly as it was.
+            ("a big dog", 2..5, None, "a big dog"),
+            ("a big dog", 2..6, None, "a big dog"),
+            // Cut out of the middle of a word, it closes up again.
+            ("unbelievable", 2..8, None, "unbelievable"),
+            ("see (this) one", 5..9, None, "see (this) one"),
+        ] {
+            let mut doc = Document::new(text, SpanSet::default(), BlockMap::default());
+            let id = doc.cut_to_graveyard(cut, String::new(), 0, false);
+            if let Some((gap, with)) = tidied {
+                doc.edit_bytes(gap, with);
+            }
+            let end = doc.put_back(id).unwrap();
+            assert_eq!(doc.text(), back);
+            assert!(end <= doc.rope().len_chars());
+        }
+        // Typed over, then put back: it stands beside the new word.
+        let mut doc = Document::new("a big dog", SpanSet::default(), BlockMap::default());
+        let id = doc.replace_to_graveyard(2..5, "small", false, String::new(), 0);
+        doc.put_back(id).unwrap();
+        assert_eq!(doc.text(), "a big small dog");
+    }
+
+    #[test]
+    fn loose_words_put_back_leave_a_picture_be() {
+        let mut doc = pictured("some words here\n", 1);
+        let id = doc.cut_to_graveyard(5..11, String::new(), 0, false);
+        doc.edit_bytes(0..9, "");
+        doc.graveyard.entries[0].origin_pos = doc.rope().len_chars();
+        doc.put_back(id).unwrap();
+        assert_eq!(pictures(&doc).len(), 1);
+        assert_eq!(doc.rope().line(pictures(&doc)[0]).to_string().trim(), "");
+        assert!(doc.text().contains("words"));
+    }
+
+    #[test]
+    fn a_scrap_comes_home_as_a_paragraph_of_its_own() {
+        for (dest, back, landed) in [
+            (4, "one\nscrap\ntwo", 4..9), // before a line
+            (3, "one\nscrap\ntwo", 4..9), // after one
+            (5, "one\nt scrap wo", 6..11), // into one
+        ] {
+            let mut blocks = BlockMap::new(4);
+            blocks.set_kind(1, BlockKind::Heading(2));
+            blocks.set_scrap_line(Some(2));
+            let mut doc = Document::new("one\ntwo\n\nscrap", SpanSet::default(), blocks);
+            assert_eq!(doc.move_to_manuscript(9..14, dest), Some(landed));
+            assert_eq!(doc.text(), back);
+            if back.ends_with("two") {
+                assert_eq!(*doc.blocks().kind(1), BlockKind::Paragraph);
+                assert_eq!(*doc.blocks().kind(2), BlockKind::Heading(2));
+            }
+        }
+    }
 
     /// A document whose line `at` is a picture without a caption.
     fn pictured(text: &str, at: usize) -> Document {
@@ -7054,6 +7237,7 @@ mod tests {
             GraveRegion::Manuscript,
             false,
             false,
+            (true, false),
         );
         doc.set_graveyard(g);
         doc.put_back(id).unwrap();
@@ -7097,7 +7281,7 @@ mod tests {
         let pile_note = doc.add_note(4..7, "pile note".into(), 0); // "one"
         let manu_note = doc.add_note(22..27, "manu note".into(), 0); // "piece"
         let mut g = Graveyard::default();
-        let gid = g.file("corpse".into(), String::new(), 22, 0, SpanSet::default(), Vec::new(), GraveRegion::Manuscript, false, false);
+        let gid = g.file("corpse".into(), String::new(), 22, 0, SpanSet::default(), Vec::new(), GraveRegion::Manuscript, false, false, (false, false));
         doc.set_graveyard(g);
         // Give it an undo stack that could reach back across the flip.
         doc.edit_bytes(0..0, "Z");

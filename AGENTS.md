@@ -30,11 +30,13 @@ nix develop -c cargo <args>
   `document.rs` (text, spans, blocks, notes), `buffer.rs` (rope,
   undo), `store.rs` (the `.strop` file, on Loro), `journal.rs`
   (edit history), `markdown.rs`, `diagnose.rs` and `llm.rs` (AI).
-- `crates/strop-app`: the GPUI shell. `editor.rs` is about 30,000
-  lines, so search it rather than reading it through. `commands.rs`
-  is the one table of user-facing commands; `strip.rs` is the
-  history strip, `bookpage.rs` the cold read, `theme.rs` every
-  meaningful colour, `smoke.rs` the scripted-input harness.
+- `crates/strop-app`: the GPUI shell. `editor.rs` holds the editor's
+  state, and `editor/` its concerns, one file each (`saving.rs`,
+  `margin.rs`, `scraps.rs`, `time_strip.rs`…). `commands.rs` is the
+  one table of user-facing commands and `keys.rs` turns their chords
+  into each system's; `strip.rs` is the history strip, `bookpage.rs`
+  the cold read, `theme.rs` every meaningful colour, `smoke.rs` the
+  scripted-input harness.
 - `xtask`: release assets and packaging. `script/` is release
   tooling; `scripts/` is the visual rig.
 - `gpui` is pinned to our fork of Zed (`docs/gpui-fork.md`).

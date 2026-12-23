@@ -164,14 +164,17 @@ impl std::future::Future for SaveWakeWait {
     }
 }
 
-/// What became of a file that changed under this window, for the titlebar.
-/// Told once, asked never (P2, P15).
+/// What became of a file, for the titlebar: one that changed under this
+/// window, or one the writer asked for. Told once, asked never (P2, P15).
+#[derive(Debug, PartialEq)]
 pub(super) enum FileNews {
     /// Their words are in the text now. `both`: each version had something
     /// of its own, so the other one stands whole in History.
     Merged { both: bool },
     /// Nothing to merge on: this document goes on under a name of its own.
     Beside,
+    /// A file the writer asked for was not made: what, and why.
+    Failed(&'static str, String),
 }
 
 /// "essay (separate copy).strop"
@@ -681,6 +684,19 @@ impl Editor {
 
     // -- The file changed outside this window --------------------------------
 
+    /// Is this no moment to change the text from outside the writer's hands?
+    pub(super) fn page_is_busy(&self) -> bool {
+        self.cold_read.is_some()
+            || self.strip.is_parked()
+            || self.history_view.is_some()
+            || self.history_preview.is_some()
+            || self.marked_range.is_some()
+            // A field half-typed belongs to the text as it is now.
+            || matches!(self.focus, CardFocus::Composing { .. })
+            || self.link_input.is_some()
+            || self.alt_input.is_some()
+    }
+
     /// Someone else wrote to our file. Their words and ours become one
     /// document, or, with nothing in common to merge on, two documents side
     /// by side. Never a question, and never a choice between two people's
@@ -691,16 +707,8 @@ impl Editor {
         if !self.saving.file_changed || self.saving.file_released || self.saving.latest.is_some() {
             return;
         }
-        let elsewhere = self.cold_read.is_some()
-            || self.strip.is_parked()
-            || self.history_view.is_some()
-            || self.history_preview.is_some()
-            // A field half-typed belongs to the text as it is now.
-            || matches!(self.focus, CardFocus::Composing { .. })
-            || self.link_input.is_some()
-            || self.alt_input.is_some()
-            // The search knows its match by number.
-            || self.omni.input.is_some();
+        // The search knows its match by number.
+        let elsewhere = self.page_is_busy() || self.omni.input.is_some();
         // A window on its way out settles this itself (finish_quit_if_ready):
         // idle, it yields to the file and merges nothing.
         let leaving = matches!(
@@ -710,7 +718,7 @@ impl Editor {
         if !closing && leaving {
             return;
         }
-        if !closing && (elsewhere || self.marked_range.is_some() || self.is_selecting) {
+        if !closing && (elsewhere || self.is_selecting) {
             return;
         }
         self.sync_mutations();
@@ -850,7 +858,12 @@ impl Editor {
             eprintln!("strop: recovery dir failed too: {e}");
             return;
         }
-        let path = dir.join(format!("{stem} {}.strop", strop_core::journal::now_ms()));
+        // Two windows closing on the same logout must not share a name.
+        let path = dir.join(format!(
+            "{stem} {}-{}.strop",
+            strop_core::journal::now_ms(),
+            std::process::id(),
+        ));
         match store.prepare_copy_to(&path).map(|save| save.write()) {
             Ok(Ok(())) => eprintln!("strop: salvaged a full copy at {}", path.display()),
             Ok(Err(e)) | Err(e) => eprintln!("strop: recovery copy failed: {e}"),

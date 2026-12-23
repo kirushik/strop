@@ -289,8 +289,8 @@ impl Editor {
     /// The thesis, running: an editorial pass that names problems as
     /// queries in the margin and never rewrites a word.
     pub(super) fn run_diagnosis(&mut self, _: &RunDiagnosis, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
+        if self.read_only(cx) {
+            return; // notes on the present, from the present
         }
         // ctrl-shift-d honours the configured default. Menu rows pin their
         // own depth into a run without creating a second sticky mode.
@@ -298,8 +298,8 @@ impl Editor {
     }
 
     pub(super) fn run_believing(&mut self, _: &RunBelieving, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cr_guard(cx) {
-            return; // the reading room refuses with the pulse (F4 belt 2)
+        if self.read_only(cx) {
+            return;
         }
         self.run_pass(PassKind::Believing, cx);
     }
@@ -509,13 +509,20 @@ impl Editor {
         // the deliberate cost/quality ceiling — never a silent prefix.
         let manuscript = self.doc.manuscript_slice().0;
         let mrange = self.doc.manuscript_char_range();
-        let had_selection = !self.selected_range.is_empty();
+        // A queued pass can start while the past is on the page, and the
+        // selection there counts in that text.
+        let selected = if self.history_preview.is_some() {
+            self.strip.saved_sel.clone().unwrap_or(0..0)
+        } else {
+            self.selected_range.clone()
+        };
+        let had_selection = !selected.is_empty();
         let selection = if !had_selection {
             None
         } else {
             let rope = self.doc.rope();
-            let start = rope.byte_to_char(self.selected_range.start.min(rope.len_bytes()));
-            let end = rope.byte_to_char(self.selected_range.end.min(rope.len_bytes()));
+            let start = rope.byte_to_char(selected.start.min(rope.len_bytes()));
+            let end = rope.byte_to_char(selected.end.min(rope.len_bytes()));
             let start = start.max(mrange.start).min(mrange.end);
             let end = end.max(start).min(mrange.end);
             (start < end).then(|| (start - mrange.start)..(end - mrange.start))

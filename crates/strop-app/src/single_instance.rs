@@ -71,7 +71,8 @@ fn identity(file: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(file) {
         return canon;
     }
-    let absolute = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+    let file = strop_core::disk::follow_link(file);
+    let absolute = std::path::absolute(&file).unwrap_or(file);
     match (absolute.parent().map(std::fs::canonicalize), absolute.file_name()) {
         (Some(Ok(dir)), Some(name)) => dir.join(name),
         _ => absolute,
@@ -249,6 +250,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    /// A link to a document that is yet to be written is that document.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_keeps_its_identity_when_its_target_is_born() {
+        let (link, target) = (temp_doc("link"), temp_doc("target"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let before = socket_path(&link);
+        assert_eq!(before, socket_path(&target));
+        std::fs::write(&target, "born").unwrap();
+        assert_eq!(before, socket_path(&link));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
     }
 
     /// Claim with a bounded retry: after a guard drops, the accept loop releases

@@ -758,7 +758,11 @@ impl Editor {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(rgb(MUTED_COLOR))
-                                    .child("enter tests · ctrl-enter saves"),
+                                    .child(format!(
+                                        "{} tests · {} saves",
+                                        keys::label("enter"),
+                                        keys::label("ctrl-enter"),
+                                    )),
                             ),
                     ),
             )

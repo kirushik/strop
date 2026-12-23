@@ -357,6 +357,7 @@ impl Editor {
             // The diff of two geometries takes the NEWER side's seam
             // (time-persistence 5, same rule as the block styles above).
             boundary: new_blocks_boundary,
+            page: Default::default(),
         });
     }
 
@@ -481,7 +482,8 @@ impl Editor {
         // what the arc says).
         let _ = self.save_now();
         let Some(store) = &self.store else { return };
-        store.add_checkpoint("Before restore", false);
+        let now = (self.doc.text(), self.doc.spans().clone(), self.doc.blocks().clone());
+        store.add_checkpoint_with_state("Before restore", false, now);
         self.doc.restore_state(&text, spans, blocks);
         self.selected_range = 0..0;
         self.selection_reversed = false;
@@ -545,7 +547,8 @@ impl Editor {
         // checkpoint together — a crash between two saves must never leave
         // the record with a restore it cannot replay past.
         if let Some(store) = &self.store {
-            store.add_checkpoint("Restored", false);
+            let restored = (self.doc.text(), self.doc.spans().clone(), self.doc.blocks().clone());
+            store.add_checkpoint_with_state("Restored", false, restored);
         }
         let _ = self.save_now();
         // F3, the strip epilogue (hoisted from `strip_restore` so EVERY
@@ -1260,6 +1263,9 @@ pub(super) struct PreviewDoc {
     /// two-geometry diff takes the newer side's (the same rule its block
     /// styles follow). Drawn read-only; None = no seam at that moment.
     pub(super) boundary: Option<(strop_core::document::BoundaryEra, usize)>,
+    /// `text` and `kinds` as a document, for the caret to walk. Made at the
+    /// first step; clones share it.
+    pub(super) page: std::rc::Rc<std::cell::OnceCell<Document>>,
 }
 
 pub(super) fn compare_selected_text(

@@ -410,7 +410,9 @@ impl Editor {
                 .spawn(async move { strop_core::images::import_image(bytes) })
                 .await;
             this.update(cx, |editor: &mut Editor, cx| match result {
-                Ok(imported) => editor.insert_imported_image(imported, &alt, &caption_md, cx),
+                Ok(imported) => editor.when_present(cx, move |editor, cx| {
+                    editor.insert_imported_image(imported, &alt, &caption_md, cx);
+                }),
                 Err(e) => eprintln!("strop: {e}"),
             })
             .ok();
@@ -448,6 +450,21 @@ impl Editor {
         self.sync_mutations();
         self.bump_activity();
         cx.notify();
+    }
+
+    pub(super) fn insert_imported_images(
+        &mut self,
+        imported: Vec<strop_core::images::Imported>,
+        cx: &mut Context<Self>,
+    ) {
+        for (ix, image) in imported.into_iter().enumerate() {
+            if ix > 0 {
+                // The caret went past the picture; the next one follows it.
+                let end = self.cursor_offset().saturating_sub(1);
+                self.selected_range = end..end;
+            }
+            self.insert_imported_image(image, "", "", cx);
+        }
     }
 
     /// §4 replace-in-place, the async half: the §5b import runs
@@ -575,9 +592,52 @@ impl Editor {
                 })
                 .await;
             this.update(cx, |editor: &mut Editor, cx| {
-                editor.land_dropped_images(imported, anchor, cx);
+                editor.land_when_present(imported, anchor, cx);
             })
             .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn land_when_present(
+        &mut self,
+        imported: Vec<strop_core::images::Imported>,
+        anchor: Option<DropAnchor>,
+        cx: &mut Context<Self>,
+    ) {
+        self.when_present(cx, move |editor, cx| {
+            editor.land_dropped_images(imported, anchor, cx);
+        });
+    }
+
+    /// Decoding a picture takes a moment, and by then the writer may be
+    /// reading the past or half-way through a character. It waits for them.
+    pub(super) fn when_present(
+        &mut self,
+        cx: &mut Context<Self>,
+        land: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        if !self.page_is_busy() {
+            land(self, cx);
+            return;
+        }
+        let mut land = Some(land);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let waiting = this.update(cx, |editor: &mut Editor, cx| {
+                    if editor.page_is_busy() {
+                        return true;
+                    }
+                    if let Some(land) = land.take() {
+                        land(editor, cx);
+                    }
+                    false
+                });
+                if !waiting.unwrap_or(false) {
+                    return;
+                }
+            }
         })
         .detach();
     }

@@ -582,7 +582,10 @@ pub fn open_in_new_window(path: &Path) {
 /// A fresh Untitled in its own window.
 pub fn new_window_blank() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--new").spawn();
+        let _ = std::process::Command::new(exe)
+            .env_remove("STROP_REQUIRE_EXISTING") // ours, not a new document's
+            .arg("--new")
+            .spawn();
     }
 }
 
@@ -603,7 +606,10 @@ pub fn welcome_path() -> PathBuf {
 /// A fresh tutorial in its own window (reopenable from the palette).
 pub fn open_welcome_window() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--welcome").spawn();
+        let _ = std::process::Command::new(exe)
+            .env_remove("STROP_REQUIRE_EXISTING")
+            .arg("--welcome")
+            .spawn();
     }
 }
 
