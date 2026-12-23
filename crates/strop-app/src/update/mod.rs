@@ -211,8 +211,8 @@ mod channel_tests {
 
 /// The current manifest, once a trusted key vouches for it. Each signature
 /// file stands alone (§4 "The key"): `.minisig` carries the key 0.3.x
-/// trusts, `.minisig2` its successor, and either may be missing, late or of
-/// a kind this build can't read. The first that verifies ends the search.
+/// trusts, `.minisig2` its post-quantum successor, and either may be missing,
+/// late or of a kind this build can't read. The first that verifies ends the search.
 fn signed_manifest(fetcher: &dyn fetch::Fetcher, keys: &[minisign_verify::PublicKey])
     -> Result<Vec<u8>, String>
 {
@@ -611,7 +611,7 @@ mod rotation_tests {
     #[test]
     fn either_signature_file_is_enough_when_its_key_is_trusted() {
         let old = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
-        let new = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let new = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
         let first = (".minisig", signature(&old));
         let second = (".minisig2", signature(&new));
         let accepts = |files: &[&(&'static str, Vec<u8>)], keys: &[PublicKey]| {
