@@ -29,7 +29,6 @@ unicode-normalization = "0.1"
 unicode-segmentation = "1"
 serde_json = { workspace = true }
 serde = { workspace = true }
-toml = { workspace = true }
 toml_edit = { workspace = true }
 glob = { workspace = true }
 interprocess = "2.4.2"
@@ -64,7 +63,7 @@ ashpd = { version = "0.13.11", default-features = false,
 [target.'cfg(windows)'.dependencies]
 self-replace = "1"
 windows-sys = { workspace = true }
-windows = { version = "0.62.2", features = ["Win32_UI_Shell"] }
+windows = { version = "0.62.2", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 # Test-only minisign *signing* — production only ever verifies.

@@ -893,7 +893,7 @@ expect "a caret at the top reads from page 1"  0 "$(field "$CR2" page)"
 # graveyard census; pixels are judged by the stills at the end, never diffed.
 # Two limits stand recorded, untestable under the rig: real compositor
 # drag-and-drop (the rig synthesizes the FileDropEvent stream gpui's window
-# would translate — the translation itself is the fork's, not ours) and
+# would translate — the translation itself is gpui's, not ours) and
 # cross-document/cross-app clipboard travel (one process per document; Linux
 # offers text-only MIMEs cross-app — spec §9's recorded platform cost).
 

@@ -1505,7 +1505,7 @@ impl Editor {
                         editor.compare.active_b = is_b;
                         cx.notify();
                     }))
-                .on_scroll_wheel(cx.listener(move |editor, _: &ScrollWheelEvent, _, cx| {
+                .on_scroll(cx.listener(move |editor, _: &ScrollEvent, _, cx| {
                     editor.compare.active_b = is_b;
                     cx.notify();
                 }))

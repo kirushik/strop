@@ -197,9 +197,13 @@ pub fn show(failure: OpenFailure, cx: &mut App) {
         },
         |_, cx| cx.new(|_| failure),
     );
-    if let Err(error) = window {
-        eprintln!("strop: could not show the open-error window: {error}");
-    }
+    cx.spawn(async move |_| {
+        if let Err(error) = window.await {
+            eprintln!("strop: could not show the open-error window: {error}");
+            std::process::exit(1);
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]

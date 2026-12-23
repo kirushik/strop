@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use gpui::{Action, DummyKeyboardMapper, KeyBinding, KeyBindingContextPredicate, SharedString};
+use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, SharedString};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
@@ -88,15 +88,58 @@ fn chords(os: Os, chord: &str) -> Vec<Cow<'_, str>> {
 }
 
 /// `chord`, as Linux has it, bound to whatever keys it is on `os`.
-pub fn bind(os: Os, chord: &str, action: &dyn Action, context: Option<&str>) -> Vec<KeyBinding> {
-    chords(os, chord).iter().map(|chord| exactly(chord, action.boxed_clone(), context)).collect()
+pub fn bind(os: Os, chord: &str, action: &dyn Action, context: Option<&str>, cx: &App) -> Vec<KeyBinding> {
+    bind_as_named(os, chord, action, context, named_here, cx)
+}
+
+fn bind_as_named(
+    os: Os,
+    chord: &str,
+    action: &dyn Action,
+    context: Option<&str>,
+    named: impl Fn(char) -> Option<char> + Copy,
+    cx: &App,
+) -> Vec<KeyBinding> {
+    chords(os, chord)
+        .iter()
+        .flat_map(|chord| [Some(chord.to_string()), on_this_layout(chord, named)])
+        .flatten()
+        .map(|chord| exactly(&chord, action.boxed_clone(), context, cx))
+        .collect()
 }
 
 /// `chord` itself, for the ones only one system has.
-pub fn exactly(chord: &str, action: Box<dyn Action>, context: Option<&str>) -> KeyBinding {
+pub fn exactly(chord: &str, action: Box<dyn Action>, context: Option<&str>, cx: &App) -> KeyBinding {
     let context = context.map(|c| KeyBindingContextPredicate::parse(c).expect("bad key context"));
-    KeyBinding::load(chord, action, context.map(Into::into), false, None, &DummyKeyboardMapper)
+    KeyBinding::load(chord, action, context.map(Into::into), false, None, cx)
         .expect("bad chord")
+}
+
+/// A letter's chord belongs to the key, not to what the key types: under a
+/// Russian layout the P key still answers ctrl-shift-p, though GPUI may then
+/// call it "ctrl-shift-З". This is that second name, if there is one.
+fn on_this_layout(chord: &str, named: impl Fn(char) -> Option<char>) -> Option<String> {
+    let (modifiers, key) = chord.rsplit_once('-')?;
+    let letter = key.parse().ok().filter(char::is_ascii_lowercase)?;
+    let here = named(letter).filter(|here| *here != letter)?;
+    Some(format!("{modifiers}-{here}"))
+}
+
+/// What GPUI calls the key of this letter: on Windows it asks the layout in
+/// use, in just this way. Elsewhere it settles on the letter by itself.
+#[cfg(windows)]
+fn named_here(letter: char) -> Option<char> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyW};
+    // A letter's virtual-key code is its capital.
+    let code = u32::from(letter.to_ascii_uppercase());
+    // The high word only says whether it is a dead key.
+    let named = unsafe { MapVirtualKeyW(code, MAPVK_VK_TO_CHAR) } & 0xFFFF;
+    char::from_u32(named).filter(|c| *c != '\0').map(|c| c.to_ascii_lowercase())
+}
+
+#[cfg(not(windows))]
+fn named_here(_: char) -> Option<char> {
+    None
 }
 
 /// How a menu writes it: "ctrl-shift-e", or "⇧⌘E" on a Mac.
@@ -157,6 +200,45 @@ mod tests {
             assert_eq!(label_on(Os::Other, chord), chord);
         }
         assert_eq!(prose_on(Os::Other, "try `ctrl-b`"), "try `ctrl-b`");
+    }
+
+    #[test]
+    fn a_letters_chord_follows_its_key_to_another_layout() {
+        let russian = |letter| match letter {
+            'p' => Some('З'),
+            'c' => Some('С'),
+            latin => Some(latin),
+        };
+        for (chord, here) in [
+            ("ctrl-shift-p", Some("ctrl-shift-З")),
+            ("ctrl-c", Some("ctrl-С")),
+            // Named alike there, or no letter at all.
+            ("ctrl-q", None),
+            ("ctrl-1", None),
+            ("ctrl--", None),
+            ("ctrl-home", None),
+            ("escape", None),
+        ] {
+            assert_eq!(on_this_layout(chord, russian).as_deref(), here, "{chord}");
+        }
+        assert_eq!(on_this_layout("ctrl-c", |_| None), None);
+    }
+
+    /// The key answers by both names, the second as GPUI's Windows events
+    /// have it: the letter's capital, shift or no shift.
+    #[gpui::test]
+    fn a_chord_named_by_the_layout_answers_its_key(cx: &mut gpui::TestAppContext) {
+        for chord in ["ctrl-p", "ctrl-shift-p", "ctrl-alt-p"] {
+            let bound = cx.update(|cx| {
+                bind_as_named(Os::Other, chord, &crate::Quit, None, |_| Some('З'), cx)
+            });
+            for key in ["p", "З"] {
+                let mut typed = gpui::Keystroke::parse(chord).unwrap();
+                typed.key = key.into();
+                let answers = bound.iter().any(|b| b.match_keystrokes(&[&typed]) == Some(false));
+                assert!(answers, "{chord} typed as {key}");
+            }
+        }
     }
 
     #[test]

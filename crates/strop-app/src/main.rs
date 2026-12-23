@@ -101,6 +101,75 @@ fn register_unhandled_quit(
     cx.on_action(move |_: &Quit, cx| listener(cx));
 }
 
+/// The one way a document gets its window: with its last save already in
+/// place. Not once the window has opened: that arrives later (gpui opens
+/// windows in a task), and a quit in between would find a document and nobody
+/// to save it.
+fn open_document_window(
+    options: WindowOptions,
+    build: impl FnOnce(&mut gpui::Window, &mut App) -> gpui::Entity<Editor> + 'static,
+    cx: &mut App,
+) -> gpui::Task<gpui::Result<gpui::WindowHandle<Editor>>> {
+    cx.open_window(options, move |window, cx| {
+        let editor = build(window, cx);
+        save_at_quit(editor.clone(), window.window_handle(), cx);
+        editor
+    })
+}
+
+/// Normal quit paths preflight the newest save generation while the window is
+/// still alive. Quit observers cannot veto shutdown.
+fn save_at_quit(editor: gpui::Entity<Editor>, window: gpui::AnyWindowHandle, cx: &mut App) {
+    // AboutStrop is handled in the editor's render tree (the
+    // ShowShortcuts shape; editor.rs show_about) — window dispatch
+    // never reaches app-level on_action handlers in the real runtime,
+    // a fact this file once assumed the other way. The editor owns
+    // the one about-window slot.
+    cx.on_app_quit(move |cx| {
+        // Finding 7 / LAW 2: an open transient field must not lose its
+        // content to the quit. Flush the composer (synchronous doc mutation)
+        // and every single-line field (including link and cold-read
+        // reaction) in a SEPARATE update, so their resolution effects
+        // deliver — writing edits into the doc — BEFORE the save update
+        // below serializes it.
+        editor.update_checked(cx, |editor, cx| {
+            editor.commit_composer_no_focus(cx);
+            editor.commit_transient_fields_on_quit(cx);
+        });
+        editor.update_checked(cx, |editor, _| {
+            // The last-ditch write, for the quit paths that never reach
+            // `request_quit` (the smoke script, an unhandled Quit): those
+            // reach the process's end with no window left to hold open, so
+            // the guarantee has to be met HERE. It must WAIT, not enqueue —
+            // the worker owns the write now, and `save_now` alone would let
+            // the process exit with the bytes still in flight. A graceful
+            // quit has already saved by this point, and the fingerprint
+            // guards make this second call a no-op that writes nothing.
+            if let Err(e) = editor.flush_saves() {
+                // LAW 2's last line: the process may not exit with
+                // dirty bytes and no witness. Salvage a full snapshot
+                // into the state dir and say where it went.
+                eprintln!("strop: final save failed at quit: {e}");
+                editor.salvage_recovery_copy();
+            }
+            // Caret remembered for next open (resume mid-sentence);
+            // never a question, never a dialog (DESIGN §4b tension 6).
+            editor.record_exit_state();
+        });
+        let _ = window.update(cx, |_, window, _| {
+            let b = window.bounds();
+            save_bounds((
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            ));
+        });
+        async {}
+    })
+    .detach();
+}
+
 // The PT superfamily (ParaType, OFL): serif body, sans headings, mono code —
 // drawn as independent fonts with the four canonical styles per family, and
 // metrically harmonized with full Cyrillic. Replaced Literata after its
@@ -419,6 +488,10 @@ fn main() {
         }
 
         editor::bind_keys(cx);
+        // There a letter's chord depends on the layout (keys::on_this_layout).
+        if cfg!(windows) {
+            cx.on_keyboard_layout_change(editor::bind_keys).detach();
+        }
         register_unhandled_quit(cx, |cx| cx.quit());
         // Bound on a Mac only (editor::bindings).
         cx.on_action(|_: &HideStrop, cx| cx.hide());
@@ -656,7 +729,7 @@ fn main() {
                 .to_owned();
             format!("{stem} — Strop")
         };
-        let window = cx.open_window(
+        let window = open_document_window(
             WindowOptions {
                 app_id: Some("cc.pimenov.strop".to_owned()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -706,7 +779,7 @@ fn main() {
                 },
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title(&title);
                 let editor = cx.new(|cx| {
                     let mut editor = Editor::new(cx, &initial_text, initial_spans, initial_blocks);
@@ -780,68 +853,26 @@ fn main() {
                 });
                 editor
             },
-        )
-        .expect("failed to open window");
-
-        // Normal quit paths preflight the newest save generation while the
-        // window is still alive. Quit observers cannot veto shutdown.
-        let editor = window
-            .update(cx, |_, _, cx| cx.entity())
-            .expect("window just opened");
-        // AboutStrop is handled in the editor's render tree (the
-        // ShowShortcuts shape; editor.rs show_about) — window dispatch
-        // never reaches app-level on_action handlers in the real runtime,
-        // a fact this file once assumed the other way. The editor owns
-        // the one about-window slot.
-        let window_for_quit = window;
-        cx.on_app_quit(move |cx| {
-            // Finding 7 / LAW 2: an open transient field must not lose its
-            // content to the quit. Flush the composer (synchronous doc mutation)
-            // and every single-line field (including link and cold-read
-            // reaction) in a SEPARATE update, so their resolution effects
-            // deliver — writing edits into the doc — BEFORE the save update
-            // below serializes it.
-            editor.update_checked(cx, |editor, cx| {
-                editor.commit_composer_no_focus(cx);
-                editor.commit_transient_fields_on_quit(cx);
-            });
-            editor.update_checked(cx, |editor, _| {
-                // The last-ditch write, for the quit paths that never reach
-                // `request_quit` (the smoke script, an unhandled Quit): those
-                // reach the process's end with no window left to hold open, so
-                // the guarantee has to be met HERE. It must WAIT, not enqueue —
-                // the worker owns the write now, and `save_now` alone would let
-                // the process exit with the bytes still in flight. A graceful
-                // quit has already saved by this point, and the fingerprint
-                // guards make this second call a no-op that writes nothing.
-                if let Err(e) = editor.flush_saves() {
-                    // LAW 2's last line: the process may not exit with
-                    // dirty bytes and no witness. Salvage a full snapshot
-                    // into the state dir and say where it went.
-                    eprintln!("strop: final save failed at quit: {e}");
-                    editor.salvage_recovery_copy();
+            cx,
+        );
+        cx.spawn(async move |cx| {
+            let window = match window.await {
+                Ok(window) => window,
+                // No window, so no document either: its store and its claim
+                // went with the closure above.
+                Err(e) => {
+                    eprintln!("strop: failed to open window: {e}");
+                    std::process::exit(1);
                 }
-                // Caret remembered for next open (resume mid-sentence);
-                // never a question, never a dialog (DESIGN §4b tension 6).
-                editor.record_exit_state();
+            };
+            cx.update(|cx| {
+                smoke::maybe_run(window, cx);
+                if !smoke {
+                    cx.activate(true);
+                }
             });
-            let _ = window_for_quit.update(cx, |_, window, _| {
-                let b = window.bounds();
-                save_bounds((
-                    f32::from(b.origin.x),
-                    f32::from(b.origin.y),
-                    f32::from(b.size.width),
-                    f32::from(b.size.height),
-                ));
-            });
-            async {}
         })
         .detach();
-
-        smoke::maybe_run(window, cx);
-        if !smoke {
-            cx.activate(true);
-        }
     });
 }
 
@@ -851,7 +882,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{
-        FocusHandle, Focusable, IntoElement, Render, TestAppContext, VisualTestContext, Window, div,
+        EntityInputHandler as _, FocusHandle, Focusable, IntoElement, Render, TestAppContext, VisualTestContext, Window, div,
     };
 
     use super::*;
@@ -933,16 +964,10 @@ mod tests {
         cx: &mut TestAppContext,
         local_quits: Option<Rc<Cell<usize>>>,
     ) -> VisualTestContext {
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                let surface = cx.new(|cx| QuitSurface {
-                    local_quits,
-                    focus_handle: cx.focus_handle(),
-                });
-                window.focus(&surface.focus_handle(cx), cx);
-                surface
-            })
-            .unwrap()
+        let window = cx.add_window(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle, cx);
+            QuitSurface { local_quits, focus_handle }
         });
         VisualTestContext::from_window(window.into(), cx)
     }
@@ -972,6 +997,36 @@ mod tests {
             (strop.clone(), false),
             "a .strop opens as itself"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window's own task has not come back yet, and the words are saved.
+    #[gpui::test]
+    fn a_quit_right_after_the_window_opens_still_saves(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("strop-quit-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("draft.strop");
+        let (store, _) = Store::open(&path).unwrap();
+        cx.update(|cx| {
+            let build = move |window: &mut Window, cx: &mut App| {
+                let editor = cx.new(|cx| {
+                    let mut editor =
+                        Editor::new(cx, "", Default::default(), Default::default());
+                    editor.attach_store(store, cx);
+                    editor
+                });
+                editor.update_checked(cx, |editor, cx| {
+                    editor.replace_text_in_range(None, "first words", window, cx);
+                });
+                cx.defer(|cx| cx.shutdown());
+                editor
+            };
+            open_document_window(Default::default(), build, cx).detach();
+        });
+        cx.run_until_parked();
+        let (_, saved) = Store::open(&path).unwrap();
+        assert_eq!(saved.expect("a file was born").text, "first words");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

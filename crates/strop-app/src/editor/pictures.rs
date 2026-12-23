@@ -710,13 +710,12 @@ impl Editor {
     ) {
         // gpui's drop dispatch gates on `hitbox.is_hovered`, which reads
         // the input-modality flag — and FileDropEvent never updates it
-        // (fork window.rs:4529 maps only KeyDown/MouseDown/MouseMove), so
+        // (gpui's Window::dispatch_event does not count it as one), so
         // a drop right after TYPING would be silently refused: during a
         // drag the pointer is grabbed and no real MouseMove ever arrives
         // to flip the flag. Nudge it with exactly the event the platform
         // would have sent — deferred, never re-entering dispatch mid-event.
-        // Rig-proven (dragenter after ctrl-end); the fork-side modality
-        // fix is a named follow-up on the pending fork-push ceremony.
+        // Rig-proven (dragenter after ctrl-end); the real fix is gpui's.
         if window.last_input_was_keyboard() {
             let position = ev.event.position;
             window.defer(cx, move |window, cx| {

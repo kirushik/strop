@@ -928,12 +928,12 @@ fn a_rename_that_works_takes_the_bad_news_back(cx: &mut gpui::TestAppContext) {
 }
 
 /// Asked of GPUI itself, in the places as they are nested.
-#[test]
-fn on_a_mac_a_sheet_closes_without_the_app() {
-    let keymap = gpui::Keymap::new(bindings(Os::Mac));
+#[gpui::test]
+fn on_a_mac_a_sheet_closes_without_the_app(cx: &mut gpui::TestAppContext) {
+    let keymap = gpui::Keymap::new(cx.update(|cx| bindings(Os::Mac, cx)));
     let does = |chord: &str, places: &[&str]| {
         let stack: Vec<_> = places.iter().map(|p| gpui::KeyContext::parse(p).unwrap()).collect();
-        let (found, _) = keymap.bindings_for_input(&[gpui::Keystroke::parse(chord).unwrap()], &stack);
+        let (found, _) = keymap.bindings_for_input(&[gpui::Keystroke::parse_with_os(chord, gpui::OperatingSystem::Mac).unwrap()], &stack);
         found.first().map(|b| b.action().name().rsplit("::").next().unwrap().to_owned())
     };
     assert_eq!(does("cmd-w", &["AuxWindow"]).as_deref(), Some("EscapeMode"));
@@ -944,12 +944,12 @@ fn on_a_mac_a_sheet_closes_without_the_app() {
 }
 
 /// GPUI reports ⇧8 as whatever it types, "(" in Berlin and "*" in Boston.
-#[test]
-fn on_a_mac_no_chord_depends_on_the_digits_signs() {
-    for binding in bindings(Os::Mac) {
+#[gpui::test]
+fn on_a_mac_no_chord_depends_on_the_digits_signs(cx: &mut gpui::TestAppContext) {
+    for binding in cx.update(|cx| bindings(Os::Mac, cx)) {
         let key = binding.keystrokes()[0].inner().clone();
         let digit = key.modifiers.shift && key.key.chars().all(|c| c.is_ascii_digit());
-        assert!(!digit && !"!@#$%^&*()".contains(&key.key), "{}", key.unparse());
+        assert!(!digit && !"!@#$%^&*()".contains(&key.key), "{}", key.unparse(gpui::OperatingSystem::Linux));
     }
 }
 
@@ -1043,12 +1043,12 @@ fn looking_around_leaves_the_caret(cx: &mut gpui::TestAppContext) {
 
 /// docs/keymap-baseline.md §10.3: there, these keys look around and leave
 /// the caret where the writer was. In the reading room they turn pages.
-#[test]
-fn on_a_mac_home_and_end_do_not_move_the_caret() {
-    let there = bindings(Os::Mac);
+#[gpui::test]
+fn on_a_mac_home_and_end_do_not_move_the_caret(cx: &mut gpui::TestAppContext) {
+    let there = cx.update(|cx| bindings(Os::Mac, cx));
     let does = |chord: &str, place: &str| {
         there.iter().find(|b| {
-            b.keystrokes()[0].inner().unparse() == chord
+            b.keystrokes()[0].inner().unparse(gpui::OperatingSystem::Linux) == chord
                 && b.predicate().is_some_and(|p| p.to_string() == place)
         }).map(|b| b.action().name().rsplit("::").next().unwrap().to_owned())
     };
@@ -1068,13 +1068,13 @@ fn on_a_mac_home_and_end_do_not_move_the_caret() {
 
 /// On either system: a chord does one thing in one place, and in the
 /// reading room nothing that is bound anywhere is left without an answer.
-#[test]
-fn the_keymap_never_contradicts_itself() {
+#[gpui::test]
+fn the_keymap_never_contradicts_itself(cx: &mut gpui::TestAppContext) {
     for os in [Os::Mac, Os::Other] {
         let mut does: std::collections::HashMap<(String, String), String> = Default::default();
-        for binding in bindings(os) {
+        for binding in cx.update(|cx| bindings(os, cx)) {
             let place = binding.predicate().map_or(String::new(), |p| p.to_string());
-            let chord = binding.keystrokes()[0].inner().unparse();
+            let chord = binding.keystrokes()[0].inner().unparse(gpui::OperatingSystem::Linux);
             let action = binding.action().name().to_owned();
             let before = does.insert((chord.clone(), place.clone()), action.clone());
             assert!(

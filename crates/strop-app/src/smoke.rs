@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui::{
     AnyWindowHandle, App, AppContext as _, ClipboardItem, ExternalPaths, FileDropEvent, Keystroke,
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
-    ScrollDelta, ScrollWheelEvent, TouchPhase, WindowHandle, point, px,
+    ScrollDelta, ScrollEvent, TouchPhase, WindowHandle, point, px,
 };
 
 /// Clipboard TRANSPORT shim for the headless rig only: gpui's wayland
@@ -55,6 +55,8 @@ pub fn maybe_run(window: WindowHandle<Editor>, cx: &mut App) {
     let Ok(script) = std::env::var("STROP_SMOKE") else {
         return;
     };
+    // One script per process, and its words outlive this call.
+    let script: &'static str = script.leak();
     let any: AnyWindowHandle = window.into();
     cx.spawn(async move |cx| {
         // Let the first frames paint so the editor has layout geometry.
@@ -142,11 +144,12 @@ pub fn maybe_run(window: WindowHandle<Editor>, cx: &mut App) {
                 let (x, y, dy) = (next(), next(), next());
                 cx.update_window(any, |_, window, cx| {
                     window.dispatch_event(
-                        PlatformInput::ScrollWheel(ScrollWheelEvent {
+                        PlatformInput::Scroll(ScrollEvent {
                             position: point(px(x), px(y)),
                             delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
                             modifiers: Modifiers::default(),
                             touch_phase: TouchPhase::Moved,
+                            source: Default::default(),
                         }),
                         cx,
                     );

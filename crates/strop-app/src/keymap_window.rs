@@ -292,7 +292,7 @@ pub fn open(
     editor_window: AnyWindowHandle,
     editor_bounds: Bounds<Pixels>,
     cx: &mut App,
-) -> Option<WindowHandle<KeymapWindow>> {
+) -> gpui::Task<gpui::Result<WindowHandle<KeymapWindow>>> {
     let sections = keymap_sections();
     let (default_width, default_height) = static_window_size(&sections);
     let displays = cx.displays();
@@ -371,7 +371,6 @@ pub fn open(
             view
         },
     )
-    .ok()
 }
 
 #[cfg(test)]

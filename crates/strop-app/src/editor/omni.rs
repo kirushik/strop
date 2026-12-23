@@ -705,7 +705,7 @@ impl Editor {
                             cx.stop_propagation();
                             window.focus(&query_focus, cx);
                         })
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .when_some(self.omni.replace_input.clone(), |d, rep| {
                             d.child(
                                 div()

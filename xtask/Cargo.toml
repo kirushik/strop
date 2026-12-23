@@ -8,10 +8,8 @@ rust-version.workspace = true
 publish = false
 
 # The icon pipeline (docs/releasing.md §9): one master SVG in, every
-# platform format out. resvg 0.49 runs deliberately ahead of the 0.46 the
-# gpui fork still pins, so the lockfile carries both families for now —
-# the duplicate collapses whenever the fork pin moves (xtask is a
-# build-time tool; the cost is compile time, not shipped weight).
+# platform format out. resvg is the one gpui uses, so the lockfile carries a
+# single family; move it when gpui's moves.
 [dependencies]
 resvg = { version = "0.49", default-features = false }
 png = "0.18"

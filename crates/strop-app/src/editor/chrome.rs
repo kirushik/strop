@@ -466,6 +466,9 @@ impl Editor {
     }
 
     pub(super) fn show_shortcuts(&mut self, _: &ShowShortcuts, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keymap_opening {
+            return;
+        }
         if let Some(reference) = self.keymap_window {
             if reference.update(cx, |_, reference_window, _| {
                 match crate::keymap_window::toggle_decision(true) {
@@ -483,17 +486,27 @@ impl Editor {
             self.keymap_window = None;
         }
         let editor = cx.entity();
-        if let Some(reference) = crate::keymap_window::open(
+        let opening = crate::keymap_window::open(
             editor,
             window.window_handle(),
             window.bounds(),
             cx,
-        ) {
-            self.keymap_window = Some(reference);
-        }
+        );
+        self.keymap_opening = true;
+        cx.spawn(async move |editor, cx| {
+            let opened = opening.await;
+            editor.update(cx, |editor, _| {
+                editor.keymap_opening = false;
+                editor.keymap_window = opened.ok();
+            }).ok();
+        })
+        .detach();
     }
 
     pub(super) fn show_about(&mut self, _: &crate::AboutStrop, window: &mut Window, cx: &mut Context<Self>) {
+        if self.about_opening {
+            return;
+        }
         if let Some(reference) = self.about_window {
             if reference.update(cx, |_, reference_window, _| {
                 match crate::about::toggle_decision(true) {
@@ -510,8 +523,17 @@ impl Editor {
             }
             self.about_window = None;
         }
-        self.about_window = crate::about::open(
+        let opening = crate::about::open(
             cx.entity(), window.window_handle(), window.bounds(), cx);
+        self.about_opening = true;
+        cx.spawn(async move |editor, cx| {
+            let opened = opening.await;
+            editor.update(cx, |editor, _| {
+                editor.about_opening = false;
+                editor.about_window = opened.ok();
+            }).ok();
+        })
+        .detach();
     }
 
     pub(super) fn check_for_updates(
@@ -1882,7 +1904,7 @@ impl Editor {
                 .text_color(rgb(TEXT_COLOR))
                 // Contained like the palette/narrow panel: clicks/scroll stay in.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .px(px(12.))

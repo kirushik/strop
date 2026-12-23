@@ -96,17 +96,17 @@ fn main() {
                     ..Default::default()
                 },
                 |_, cx| cx.new(|_| AuditView),
-            )
-            .expect("open audit window");
-        window
-            .update(cx, |_, window, _| {
-                run_audit(window, &order);
-            })
-            .expect("audit window update");
-        // quit() before the event loop starts is a no-op in current gpui
-        // (the Linux platform's stop signal only lands once calloop runs),
-        // so defer it to a foreground task.
+            );
         cx.spawn(async move |cx| {
+            let window = window.await.expect("open audit window");
+            window
+                .update(cx, |_, window, _| {
+                    run_audit(window, &order);
+                })
+                .expect("audit window update");
+            // quit() before the event loop starts is a no-op in current gpui
+            // (the Linux platform's stop signal only lands once calloop runs),
+            // so defer it to a foreground task.
             cx.update(|cx| cx.quit());
         })
         .detach();

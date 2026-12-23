@@ -715,7 +715,7 @@ impl Editor {
         cx.notify();
     }
 
-    pub(super) fn on_scroll_wheel(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         // F6: the wheel is eaten while the reading room is up — BEFORE the
         // deferred-pass flush below (nothing inside the read flushes, F7)
         // and before any scroll. The takeover also stops propagation; this

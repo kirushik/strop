@@ -852,10 +852,10 @@ pub(crate) struct FieldMove {
 /// The shared caret-movement / selection / delete / clipboard bindings every
 /// text field honors. `FieldMove { motion, select }` collapses the 16 movement
 /// chords into one action.
-pub(crate) fn field_editing_bindings(os: Os, ctx: &'static str) -> Vec<KeyBinding> {
+pub(crate) fn field_editing_bindings(os: Os, ctx: &'static str, cx: &App) -> Vec<KeyBinding> {
     use Motion::*;
     let mv = |chord: &str, motion: Motion, select: bool| {
-        keys::bind(os, chord, &FieldMove { motion, select }, Some(ctx))
+        keys::bind(os, chord, &FieldMove { motion, select }, Some(ctx), cx)
     };
     vec![
         mv("left", Left, false),
@@ -874,41 +874,41 @@ pub(crate) fn field_editing_bindings(os: Os, ctx: &'static str) -> Vec<KeyBindin
         mv("ctrl-shift-home", DocStart, true),
         mv("ctrl-end", DocEnd, false),
         mv("ctrl-shift-end", DocEnd, true),
-        keys::bind(os, "delete", &FieldDelete, Some(ctx)),
-        keys::bind(os, "ctrl-delete", &FieldDeleteWord, Some(ctx)),
-        keys::bind(os, "ctrl-a", &FieldSelectAll, Some(ctx)),
-        keys::bind(os, "ctrl-c", &FieldCopy, Some(ctx)),
-        keys::bind(os, "ctrl-x", &FieldCut, Some(ctx)),
+        keys::bind(os, "delete", &FieldDelete, Some(ctx), cx),
+        keys::bind(os, "ctrl-delete", &FieldDeleteWord, Some(ctx), cx),
+        keys::bind(os, "ctrl-a", &FieldSelectAll, Some(ctx), cx),
+        keys::bind(os, "ctrl-c", &FieldCopy, Some(ctx), cx),
+        keys::bind(os, "ctrl-x", &FieldCut, Some(ctx), cx),
     ]
     .into_iter()
     .flatten()
-    .chain((os == Os::Mac).then(|| only_on_a_mac(ctx)).into_iter().flatten())
+    .chain((os == Os::Mac).then(|| only_on_a_mac(ctx, cx)).into_iter().flatten())
     .collect()
 }
 
-fn only_on_a_mac(ctx: &'static str) -> [KeyBinding; 7] {
+fn only_on_a_mac(ctx: &'static str, cx: &App) -> [KeyBinding; 7] {
     let to = |motion, select| Box::new(FieldMove { motion, select });
     [
-        keys::exactly("ctrl-a", to(Motion::LineStart, false), Some(ctx)),
-        keys::exactly("ctrl-e", to(Motion::LineEnd, false), Some(ctx)),
-        keys::exactly("ctrl-shift-a", to(Motion::LineStart, true), Some(ctx)),
-        keys::exactly("ctrl-shift-e", to(Motion::LineEnd, true), Some(ctx)),
-        keys::exactly("ctrl-y", Box::new(FieldYank), Some(ctx)),
-        keys::exactly("cmd-backspace", Box::new(FieldDeleteToLineStart), Some(ctx)),
-        keys::exactly("ctrl-k", Box::new(FieldDeleteToLineEnd), Some(ctx)),
+        keys::exactly("ctrl-a", to(Motion::LineStart, false), Some(ctx), cx),
+        keys::exactly("ctrl-e", to(Motion::LineEnd, false), Some(ctx), cx),
+        keys::exactly("ctrl-shift-a", to(Motion::LineStart, true), Some(ctx), cx),
+        keys::exactly("ctrl-shift-e", to(Motion::LineEnd, true), Some(ctx), cx),
+        keys::exactly("ctrl-y", Box::new(FieldYank), Some(ctx), cx),
+        keys::exactly("cmd-backspace", Box::new(FieldDeleteToLineStart), Some(ctx), cx),
+        keys::exactly("ctrl-k", Box::new(FieldDeleteToLineEnd), Some(ctx), cx),
     ]
 }
 
 /// Extras only the multi-line composer wants: vertical caret rows and hard line
 /// breaks. (Single-line fields use up/down for list-nav or nothing.)
-pub(crate) fn composer_only_bindings(os: Os, ctx: &'static str) -> Vec<KeyBinding> {
+pub(crate) fn composer_only_bindings(os: Os, ctx: &'static str, cx: &App) -> Vec<KeyBinding> {
     vec![
-        keys::bind(os, "up", &FieldMove { motion: Motion::Up, select: false }, Some(ctx)),
-        keys::bind(os, "shift-up", &FieldMove { motion: Motion::Up, select: true }, Some(ctx)),
-        keys::bind(os, "down", &FieldMove { motion: Motion::Down, select: false }, Some(ctx)),
-        keys::bind(os, "shift-down", &FieldMove { motion: Motion::Down, select: true }, Some(ctx)),
-        keys::bind(os, "shift-enter", &FieldNewline, Some(ctx)),
-        keys::bind(os, "ctrl-enter", &FieldNewline, Some(ctx)),
+        keys::bind(os, "up", &FieldMove { motion: Motion::Up, select: false }, Some(ctx), cx),
+        keys::bind(os, "shift-up", &FieldMove { motion: Motion::Up, select: true }, Some(ctx), cx),
+        keys::bind(os, "down", &FieldMove { motion: Motion::Down, select: false }, Some(ctx), cx),
+        keys::bind(os, "shift-down", &FieldMove { motion: Motion::Down, select: true }, Some(ctx), cx),
+        keys::bind(os, "shift-enter", &FieldNewline, Some(ctx), cx),
+        keys::bind(os, "ctrl-enter", &FieldNewline, Some(ctx), cx),
     ]
     .into_iter()
     .flatten()
@@ -1089,14 +1089,6 @@ impl Focusable for TextField {
 /// full mouse model.
 struct TextFieldElement {
     input: Entity<TextField>,
-}
-
-impl IntoElement for TextFieldElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl TextFieldElement {

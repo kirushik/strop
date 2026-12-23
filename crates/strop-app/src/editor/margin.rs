@@ -2639,7 +2639,7 @@ impl Editor {
                 .text_color(rgb(TEXT_COLOR))
                 // Contained like the palette: clicks/scroll stay inside.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(list)
                 .into_any_element(),
         )
