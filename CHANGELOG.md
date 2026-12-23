@@ -17,7 +17,8 @@ versions may still break things).
   "conflicted copy" that the service itself puts beside the document is a
   file of its own, and stays one.)
 - A save that a crash or a power cut stopped at the last step is kept: a day
-  later, words the document never got appear beside it as “(recovered)”.
+  later, words the document never got appear beside it as “(recovered)”. If it
+  was the first save of all, they do the next time that document is opened.
 - Two computers saving into one shared folder at the same moment can no longer
   leave a half-written document there.
 - Two versions that turned the same line into different things (a heading

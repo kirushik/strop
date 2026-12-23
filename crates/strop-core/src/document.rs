@@ -3519,18 +3519,15 @@ impl Document {
 
     /// The composer is done with a note that said `before` when it opened.
     /// One step back is the note as it was then: the drafts mirrored in
-    /// between are nobody's version. A new note (nothing before) is one step
-    /// with its own arrival, and an emptied one goes.
-    pub fn finish_note(&mut self, id: u64, before: &str, body: String) {
-        if before.is_empty() {
+    /// between are nobody's version. A new note (`None`) is one step with its
+    /// own arrival, and an emptied one goes.
+    pub fn finish_note(&mut self, id: u64, before: Option<&str>, body: String) {
+        let Some(before) = before else {
             self.set_note_body_draft(id, body);
             self.record_card_edited(id);
             return;
-        }
+        };
         self.set_note_body_draft(id, before.to_owned());
-        if body == before {
-            return;
-        }
         if body.trim().is_empty() {
             self.begin();
             self.notes.remove(id);
@@ -3539,7 +3536,7 @@ impl Document {
                 id,
                 resolved: false,
             });
-        } else {
+        } else if body != before {
             self.set_note_body(id, body);
         }
     }

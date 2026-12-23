@@ -368,6 +368,27 @@ fn export_asks_before_replacing_a_file_it_did_not_write(cx: &mut gpui::TestAppCo
     assert_eq!(std::fs::read_to_string(&elsewhere).unwrap().trim_end(), "a draft");
 }
 
+/// A dialog can stay up for as long as it likes.
+#[gpui::test]
+fn a_markdown_copy_has_what_was_typed_under_the_dialog(cx: &mut gpui::TestAppContext) {
+    let dir = home("typed-under");
+    std::fs::write(dir.join("essay.md"), "someone's").unwrap(); // so that Export asks
+    let editor = stored(cx, &dir.join("essay.strop"));
+    for (name, copy) in [("copy.md", true), ("export.md", false)] {
+        let to = dir.join(name);
+        in_window(cx, &editor, |editor, window, cx| match copy {
+            true => editor.save_copy_as(&SaveCopyAs, window, cx),
+            false => editor.export_markdown(&ExportMarkdown, window, cx),
+        });
+        cx.run_until_parked();
+        cx.update_entity(&editor, |editor, _| editor.doc.edit_bytes(0..0, "late "));
+        cx.simulate_new_path_selection(|_| Some(to.clone()));
+        cx.run_until_parked();
+        let words = cx.read_entity(&editor, |editor, _| editor.doc.text());
+        assert_eq!(std::fs::read_to_string(&to).unwrap().trim_end(), words.trim_end(), "{name}");
+    }
+}
+
 /// Exporting again after an edit is the ordinary rhythm, not a question —
 /// until someone else has touched the exported file.
 #[gpui::test]
@@ -1257,7 +1278,7 @@ fn an_edited_note_can_be_undone(cx: &mut gpui::TestAppContext) {
         let editor = editor(cx, "some words");
         in_window(cx, &editor, |editor, window, cx| {
             let id = editor.doc.add_note(0..4, "A".into(), 1);
-            editor.open_composer(id, "A".into(), window, cx);
+            editor.open_composer(id, Some("A".into()), window, cx);
             let CardFocus::Composing { input, .. } = &editor.focus else { panic!() };
             input.clone().update_checked(cx, |field, _| field.content = new.into());
             editor.sync_active_note_draft(cx); // the heartbeat
@@ -1269,6 +1290,26 @@ fn an_edited_note_can_be_undone(cx: &mut gpui::TestAppContext) {
             assert_eq!(editor.doc.note_body(id), Some(new).filter(|b| !b.is_empty()));
         });
     }
+}
+
+/// A crash can leave a note blank. Opened again it is an old note: what is
+/// written there is a step of its own, not part of whatever came before.
+#[gpui::test]
+fn a_note_a_crash_left_blank_is_edited_like_any_other(cx: &mut gpui::TestAppContext) {
+    let editor = editor(cx, "some words");
+    in_window(cx, &editor, |editor, window, cx| {
+        let id = editor.doc.add_note(0..4, String::new(), 1);
+        editor.open_composer(id, Some(String::new()), window, cx);
+        let CardFocus::Composing { input, .. } = &editor.focus else { panic!() };
+        input.clone().update_checked(cx, |field, _| field.content = "written".into());
+        editor.sync_active_note_draft(cx);
+        editor.finish_composing(window, cx);
+        assert_eq!(editor.doc.note_body(id), Some("written"));
+        editor.doc.undo();
+        assert_eq!(editor.doc.note_body(id), Some(""));
+        editor.doc.redo();
+        assert_eq!(editor.doc.note_body(id), Some("written"));
+    });
 }
 
 // ---- The past --------------------------------------------------------------------

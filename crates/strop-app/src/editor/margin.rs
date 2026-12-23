@@ -235,8 +235,9 @@ pub(super) enum CardFocus {
     /// A note's body is open in the composer. The draft mirror and the
     /// composer render read the target id from here, so neither can ever
     /// address a different card.
-    /// `before` is what the note said when the composer opened.
-    Composing { id: u64, before: String, input: Entity<TextField> },
+    /// `before` is what the note said when the composer opened; `None` is a
+    /// note made with it. (One left blank by a crash is not new again.)
+    Composing { id: u64, before: Option<String>, input: Entity<TextField> },
 }
 
 impl CardFocus {
@@ -306,7 +307,7 @@ impl Editor {
         };
         let (id, body) = (*id, input.read(cx).content.clone());
         // Emptied is a decision for the exit, not for a crash.
-        if body.trim().is_empty() && !before.is_empty() {
+        if body.trim().is_empty() && before.is_some() {
             return;
         }
         if self.doc.note_body(id).is_some_and(|cur| cur != body.as_str()) {
@@ -338,7 +339,7 @@ impl Editor {
         let id = self.doc.add_note(char_range, String::new(), now);
         self.mark_dirty();
         let saved = (self.selected_range.clone(), self.selection_reversed);
-        self.open_composer(id, String::new(), window, cx);
+        self.open_composer(id, None, window, cx);
         // Save the writer's selection so the composer's exit lands where thought
         // left off (LAW 2 split-exit; the keyboard/dead-zone exits restore it).
         // AFTER open_composer, whose internal resolve of any prior composer would
@@ -365,7 +366,7 @@ impl Editor {
             _ => return false,
         };
         self.composer_return = None;
-        if body.trim().is_empty() && before.is_empty() {
+        if body.trim().is_empty() && before.is_none() {
             // Undo-aligned cancel: drops the add's paired empty undo step when
             // still topmost, else scrubs history so no undo/redo resurrects a
             // blank card (review finding 4).
@@ -373,7 +374,7 @@ impl Editor {
             self.focus = CardFocus::Idle;
         } else {
             let emptied = body.trim().is_empty();
-            self.doc.finish_note(id, &before, body);
+            self.doc.finish_note(id, before.as_deref(), body);
             self.focus = if emptied { CardFocus::Idle } else { CardFocus::Selected(id) };
         }
         self.mark_dirty();
@@ -450,7 +451,7 @@ impl Editor {
     pub(super) fn open_composer(
         &mut self,
         id: u64,
-        body: String,
+        before: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -458,7 +459,7 @@ impl Editor {
         if self.resolve_composer_draft(cx) {
             window.focus(&self.focus_handle, cx);
         }
-        let before = body.clone();
+        let body = before.clone().unwrap_or_default();
         let input = cx.new(|cx| TextField::multiline(cx, body));
         cx.subscribe_in(
             &input,
@@ -2243,7 +2244,7 @@ impl Editor {
                                     // composer; clicking the one already being
                                     // composed is a no-op so the caret doesn't jump.
                                     if editor.focus.composing_id() != Some(id) {
-                                        editor.open_composer(id, body, window, cx);
+                                        editor.open_composer(id, Some(body), window, cx);
                                         cx.notify();
                                     }
                                 } else if editor.focus.active_id() != Some(id) {
@@ -2716,7 +2717,7 @@ impl Editor {
                     let note = editor.doc.notes().get(id);
                     if note.is_some_and(|n| n.kind == NoteKind::Note) {
                         let body = note.map(|n| n.body.clone()).unwrap_or_default();
-                        editor.open_composer(id, body, window, cx);
+                        editor.open_composer(id, Some(body), window, cx);
                     }
                 }),
             )

@@ -2,8 +2,7 @@
 
 use super::*;
 
-/// A manuscript-only Markdown export detached from the live editor so Save a
-/// Copy can finish after the asynchronous path prompt. Embedded assets travel
+/// A manuscript-only Markdown export of the moment it is prepared. Embedded assets travel
 /// with it; destination-specific relative links are written in `write_to`.
 pub(super) struct MarkdownExport {
     pub(super) markdown: String,

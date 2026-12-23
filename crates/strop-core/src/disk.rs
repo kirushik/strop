@@ -305,13 +305,16 @@ fn chance() -> u64 {
 /// See to what saves cut short by a crash left beside the document. What is
 /// `spare` goes; whole words the document does not have get a name that
 /// people see and Strop opens. A day old at least: a younger one may be
-/// another computer's save under way.
+/// another computer's save under way. With no document there, the words may
+/// be nowhere else, and a minute is long enough.
 pub(crate) fn settle_half_written(path: &Path, spare: impl Fn(&[u8]) -> bool) {
     const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
     let target = follow_link(path);
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else { return };
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     let name = name.to_string_lossy();
+    let missing = !target.exists();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let file = entry.file_name();
         let file = file.to_string_lossy();
@@ -320,15 +323,17 @@ pub(crate) fn settle_half_written(path: &Path, spare: impl Fn(&[u8]) -> bool) {
             .is_some_and(|id| id.is_empty() || id.strip_prefix('.').is_some_and(|id| {
                 id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
             }));
-        let old = || entry.metadata().and_then(|meta| meta.modified())
-            .is_ok_and(|date| date.elapsed().is_ok_and(|age| age > DAY));
-        if !ours || !old() {
+        let older = |than| entry.metadata().and_then(|meta| meta.modified())
+            .is_ok_and(|date| date.elapsed().is_ok_and(|age| age > than));
+        if !ours || !older(if missing { MINUTE } else { DAY }) {
             continue;
         }
         let left = entry.path();
         let Ok(bytes) = fs::read(&left) else { continue };
         if spare(&bytes) {
-            let _ = fs::remove_file(left);
+            if older(DAY) {
+                let _ = fs::remove_file(left);
+            }
             continue;
         }
         let kept = (1..100).map(|n| dir.join(name_beside(&target, "recovered", n)))

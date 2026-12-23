@@ -1121,7 +1121,6 @@ impl Store {
         match DiskCopy::read(&path) {
             Ok((mut disk, bytes)) => {
                 doc.import(&bytes).map_err(import_failure)?;
-                crate::disk::settle_half_written(&path, |left| adds_nothing(&doc, left));
                 let source_schema = schema_version_of(&doc)?;
                 // The compatibility verdict comes FIRST, before anything can
                 // touch the disk. A refusal that has already written a backup
@@ -1133,6 +1132,9 @@ impl Store {
                     Compat::ReadWrite => None,
                     Compat::ReadOnly(reason) => Some(reason),
                 };
+                if write_gate.is_none() {
+                    crate::disk::settle_half_written(&path, |left| adds_nothing(&doc, left));
+                }
                 let save_blocked = if source_schema < CURRENT_SCHEMA_VERSION {
                     backup_destination.and_then(|destination| {
                         durable_backup(
@@ -1294,21 +1296,25 @@ impl Store {
                     }),
                 ))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((
-                Self {
-                    doc,
-                    path,
-                    disk: Default::default(),
-                    saved: Default::default(),
-                    journal_saved: Default::default(),
-                    // An empty doc over a missing file: the default (empty)
-                    // frontiers already say "nothing to flush".
-                    saved_frontiers: Default::default(),
-                    save_blocked: None,
-                    undo: None,
-                },
-                None,
-            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // The first save of all may have been the one cut short.
+                crate::disk::settle_half_written(&path, |left| adds_nothing(&doc, left));
+                Ok((
+                    Self {
+                        doc,
+                        path,
+                        disk: Default::default(),
+                        saved: Default::default(),
+                        journal_saved: Default::default(),
+                        // An empty doc over a missing file: the default (empty)
+                        // frontiers already say "nothing to flush".
+                        saved_frontiers: Default::default(),
+                        save_blocked: None,
+                        undo: None,
+                    },
+                    None,
+                ))
+            }
             Err(e) => Err(e),
         }
     }
@@ -2120,6 +2126,28 @@ mod tests {
         let kept = path.with_file_name("essay (recovered).strop");
         assert_eq!(text_on_disk(&kept), "the last hour base");
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    /// The first save of all: there is no document to hold the words.
+    #[test]
+    fn a_first_save_cut_short_keeps_its_words() {
+        let path = born("first-cut-short", "all there is");
+        let whole = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let leave = |id: &str, bytes: &[u8], age: u64| {
+            let file = path.with_file_name(format!("essay.strop.{id}.tmp"));
+            fs::write(&file, bytes).unwrap();
+            let date = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            fs::File::options().write(true).open(&file).unwrap().set_modified(date).unwrap();
+        };
+        leave("0123456789abcdef", &whole, 0);
+        Store::open(&path).unwrap();
+        assert_eq!(crate::disk::half_written(&path).len(), 1, "it may be under way");
+        leave("0123456789abcdef", &whole, 300);
+        leave("1123456789abcdef", &whole[..whole.len() / 2], 300);
+        assert!(Store::open(&path).unwrap().1.is_none());
+        assert_eq!(text_on_disk(&path.with_file_name("essay (recovered).strop")), "all there is");
+        assert_eq!(crate::disk::half_written(&path).len(), 1, "half a file waits its day");
     }
 
     /// Two windows born on the same not-yet-existing path.

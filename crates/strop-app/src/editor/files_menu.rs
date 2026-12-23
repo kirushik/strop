@@ -71,6 +71,9 @@ impl Editor {
             let Some(path) = chosen(rx.await, "Not exported", &this, cx) else { return };
             let path = crate::files::resolve_portal_path_async(path).await;
             this.update(cx, |editor: &mut Editor, cx| {
+                // What was typed while the dialog was up goes too.
+                let Some(store) = &editor.store else { return };
+                let export = MarkdownExport::prepare(&editor.doc, store);
                 // Named in a dialog that asks before replacing: what stands
                 // there now is what the writer agreed to replace.
                 let (disk, result) = match DiskCopy::current(&path) {
@@ -201,12 +204,14 @@ impl Editor {
             store.path().file_stem().and_then(|s| s.to_str()).unwrap_or("document")
         );
         let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
-        let markdown = MarkdownExport::prepare(&self.doc, store);
         cx.spawn(async move |this, cx| {
             let Some(path) = chosen(rx.await, "Copy not saved", &this, cx) else { return };
             let path = crate::files::resolve_portal_path_async(path).await;
             this.update(cx, |editor: &mut Editor, cx| {
                 let copied = if path.extension().is_some_and(|e| e == "md") {
+                    // What was typed while the dialog was up goes too.
+                    let Some(store) = &editor.store else { return };
+                    let markdown = MarkdownExport::prepare(&editor.doc, store);
                     DiskCopy::current(&path)
                         .and_then(|mut disk| markdown.write_to(&path, &mut disk))
                 } else {
