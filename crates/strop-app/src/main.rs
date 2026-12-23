@@ -26,6 +26,7 @@ mod editor;
 mod hyphen;
 mod icons;
 mod keymap_window;
+mod keys;
 mod files;
 mod paths;
 mod single_instance;
@@ -40,10 +41,9 @@ mod update;
 mod xdg_recents;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Focusable, KeyBinding, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    App, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, actions, prelude::*, px, size,
 };
 use strop_core::Store;
@@ -52,7 +52,13 @@ use strop_core::document::{BlockMap, SpanSet};
 use draw_guard::EntityUpdateExt as _;
 use editor::Editor;
 
-actions!(strop, [Quit, AboutStrop, CheckForUpdates, DockNewDocument]);
+actions!(
+    strop,
+    [
+        Quit, AboutStrop, CheckForUpdates, DockNewDocument, HideStrop, HideOthers, Minimize,
+        ToggleFullScreen,
+    ]
+);
 
 /// Minimal %XX decoder for the file:// URLs the OS hands to
 /// `on_open_urls`. Any malformed escape rejects the whole URL — better
@@ -73,6 +79,15 @@ fn percent_decode(input: &str) -> Result<String, ()> {
         }
     }
     String::from_utf8(out).map_err(|_| ())
+}
+
+/// Deferred: an action arrives while its window is already being updated.
+fn in_front(cx: &mut App, act: impl FnOnce(&mut gpui::Window) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(window) = cx.active_window() {
+            window.update(cx, |_, window, _| act(window)).ok();
+        }
+    });
 }
 
 fn register_unhandled_quit(
@@ -404,8 +419,12 @@ fn main() {
         }
 
         editor::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
         register_unhandled_quit(cx, |cx| cx.quit());
+        // Bound on a Mac only (editor::bindings).
+        cx.on_action(|_: &HideStrop, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &Minimize, cx| in_front(cx, |window| window.minimize_window()));
+        cx.on_action(|_: &ToggleFullScreen, cx| in_front(cx, |window| window.toggle_fullscreen()));
         cx.on_action(|_: &DockNewDocument, _| files::new_window_blank());
         // macOS only: gpui's Windows backend turns a dock menu into Jump
         // List tasks whose argv (`--dock-action N`) our CLI would parse as
@@ -508,12 +527,16 @@ fn main() {
                         );
                         return;
                     }
-                    Ok(opened) => {
+                    Ok((mut store, mut existing)) => {
                         if !smoke {
-                            files::push_recent(opened.0.path());
-                            files::add_platform_recent(opened.0.path(), cx);
+                            files::push_recent(store.path());
+                            files::add_platform_recent(store.path(), cx);
                         }
-                        Some(opened)
+                        let undo = store.keep_undo_in(paths::undo_dir());
+                        if let Some(loaded) = &mut existing {
+                            loaded.history = loaded.history.take().or(undo);
+                        }
+                        Some((store, existing))
                     }
                     Err(e) => {
                         eprintln!("strop: cannot open {}: {e}", p.display());
@@ -542,6 +565,8 @@ fn main() {
         // without littering it (quit-without-edits is byte-identical).
         let md_import: Option<(String, SpanSet, BlockMap)> = if let Some(arg) = &doc_path
             && open_plan.as_ref().is_some_and(|(_, import)| *import)
+            // It may have arrived since we looked, and then it wins.
+            && store.as_ref().is_some_and(|(_, existing)| existing.is_none())
         {
             match std::fs::read_to_string(arg) {
                 Ok(md) => {
@@ -724,6 +749,9 @@ fn main() {
                     if let Some((store, _)) = store {
                         editor.attach_store(store, cx);
                     }
+                    if let Some(guard) = instance_guard {
+                        editor.hold_instance(guard, cx);
+                    }
                     // A shipped compost-at-top document migrates ONCE, here —
                     // after every channel is restored, before the first edit
                     // (docs/impl/08-compost-fresh.md §2 "Adoption &
@@ -809,24 +837,6 @@ fn main() {
             async {}
         })
         .detach();
-
-        // Surface this window when a later `strop <same file>` hands off
-        // (best-effort: app activation, which the Wayland backend maps to
-        // xdg-activation where the compositor honours it). The task owns the
-        // guard, so the rendezvous socket is released when the app quits.
-        if let Some(guard) = instance_guard {
-            cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(400))
-                        .await;
-                    if guard.pull_raise() {
-                        cx.update(|cx| cx.activate(true));
-                    }
-                }
-            })
-            .detach();
-        }
 
         smoke::maybe_run(window, cx);
         if !smoke {

@@ -205,6 +205,25 @@ become felt). That's the lens for prioritising what's left.
    5,000-block fixture, cap 50 is 3.01 MB / 4.56 ms and cap 200 is 12.03 MB /
    22.43 ms. The fix is cold reversible chunks, not a larger snapshot tail; see
    [cold-history.md](cold-history.md).
+   **Known limitation (2026-12-23), postponed on purpose:** formatting, notes,
+   block kinds and cut passages are each one JSON string, rewritten whole when
+   anything in them moves, and Loro keeps every version. Since 1.21 a string of
+   4096 bytes or more also gets a history block of its own, so its versions no
+   longer compress against each other. The file grows until the next open
+   compacts it. Simulated: 900 words an hour typed mid-text, 300 saves an hour,
+   `prepare_save_with_state` alone, on the desktop:
+
+   | words | file after 1 h / 4 h | UI thread per save, median 1 h / 4 h | worst |
+   |---|---|---|---|
+   | 5k | 0.2 / 1.2 MB | 0.6 / 1.1 ms | 3 ms |
+   | 20k | 3.3 / 13 MB | 1.7 / 10 ms | 18 ms |
+   | 50k | 6.8 / 26 MB | 3.2 / 17 ms | 38 ms |
+   | 100k | 12 / 45 MB | 5.5 / 57 ms | 70 ms |
+
+   A save waits for a second without typing, so this is felt only by whoever
+   resumes in that instant. The remedy when it matters: the lists in pieces
+   under 4 KB, which cut the growth to 0.5 MB an hour at 20k words and 2.5 MB
+   at 100k. Older files stay readable; `min_reader` must rise.
 3. **Undo RAM, first stage landed.** `Document` side-state frames now use
    transparent Arc/COW sharing, with no in-session depth cap. The 5,000-block ×
    2,000-frame probe keeps one block-map allocation (10 million `BlockKind` clones
