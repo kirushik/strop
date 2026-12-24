@@ -126,12 +126,8 @@ pub fn startup_apply_if_staged() {
         set_status(UpdateState::AppliedThisLaunch { from, to, notes_url });
         return;
     }
-    let staged = storage::find_ready().ok().flatten().filter(|(artifact, ready, _)| {
-        let newer = supersedes(&ready.version, env!("CARGO_PKG_VERSION"));
-        if !newer { let _ = storage::remove_stage_for(artifact); }
-        newer
-    });
-    let Some((artifact, ready, notes_url)) = staged else {
+    let staged = storage::find_ready().ok().flatten();
+    let Some((artifact, ready, notes_url)) = newer_stage(staged, env!("CARGO_PKG_VERSION")) else {
         if let Some(reason) = state.failed_reason {
             set_status(UpdateState::Failed { attempted: state.failed_attempted,
                 kept: env!("CARGO_PKG_VERSION").to_owned(), reason });
@@ -147,9 +143,19 @@ pub fn startup_apply_if_staged() {
     }
 }
 
+type Stage = (std::path::PathBuf, storage::Ready, String);
+
 /// A stage waits for the next launch, and the writer may install a newer
 /// Strop by hand meanwhile. Only a stage newer than the running build is
-/// worth applying; anything else would take Strop backwards.
+/// worth applying; anything else would take Strop backwards, so it goes.
+fn newer_stage(staged: Option<Stage>, running: &str) -> Option<Stage> {
+    staged.filter(|(artifact, ready, _)| {
+        let newer = supersedes(&ready.version, running);
+        if !newer { let _ = storage::remove_stage_for(artifact); }
+        newer
+    })
+}
+
 fn supersedes(staged: &str, running: &str) -> bool {
     match (semver::Version::parse(staged), semver::Version::parse(running)) {
         (Ok(staged), Ok(running)) => staged > running,
@@ -444,12 +450,16 @@ fn rewrite_display_version(version: &str) {
 
 fn recover_if_needed() -> Result<(), String> {
     let Some(journal) = storage::load_journal::<Journal>()? else { return Ok(()); };
+    // Another running Strop may have staged a later version since: that one
+    // is not this journal's to judge or consume.
+    #[cfg(any(windows, target_os = "macos"))]
+    let stage = storage::find_ready()?.filter(|(_, ready, _)| ready.version == journal.to);
     #[cfg(windows)]
     {
         let current = std::env::current_exe().map_err(|e| e.to_string())?;
         let previous = current.with_file_name("strop-prev.exe");
         let action = recovery::classify(journal.phase, recovery::Observed {
-            current: current.exists(), staged: storage::find_ready()?.is_some(),
+            current: current.exists(), staged: stage.is_some(),
             previous: previous.exists(),
         });
         match action {
@@ -459,7 +469,7 @@ fn recover_if_needed() -> Result<(), String> {
                 // Prepared spans three crash positions; whether the swap
                 // already happened is decided by content, not guesswork —
                 // the staged artifact IS the executable we would become.
-                let Some((artifact, ready, _)) = storage::find_ready()? else {
+                let Some((artifact, ready, _)) = stage else {
                     return Err("recovery expected a staged update".into());
                 };
                 let swapped = storage::verify_ready(&current, &ready).is_ok();
@@ -490,7 +500,7 @@ fn recover_if_needed() -> Result<(), String> {
                 let mut state = storage::load_state();
                 state.applied_from = Some(journal.from); state.applied_to = Some(journal.to);
                 state.applied_notes_url = Some(journal.notes_url); storage::save_state(&state)?;
-                if let Some((artifact, _, _)) = storage::find_ready()? {
+                if let Some((artifact, _, _)) = stage {
                     storage::remove_stage_for(&artifact)?;
                 }
                 storage::clear_journal()?;
@@ -508,12 +518,24 @@ fn recover_if_needed() -> Result<(), String> {
         let parent = bundle.parent().ok_or_else(|| "bundle has no parent".to_owned())?;
         let staged = parent.join("Strop.app.staged");
         let previous = parent.join("Strop.app.previous");
-        let action = recovery::classify(journal.phase, recovery::Observed {
+        // The exchange may have happened without its journal record: then the
+        // bundle in place already is the update, and the one it replaced
+        // still waits beside it to be kept as the previous version.
+        let phase = match (&stage, journal.phase) {
+            (Some((artifact, _, _)), recovery::Phase::Copied)
+                if storage::verify_content_manifest(artifact, bundle).is_ok() => recovery::Phase::Swapped,
+            (_, phase) => phase,
+        };
+        let action = recovery::classify(phase, recovery::Observed {
             current: bundle.exists(), staged: staged.exists(), previous: previous.exists(),
         });
         match action {
             recovery::Action::DiscardStaged => { if staged.exists() { std::fs::remove_dir_all(staged).map_err(|e| e.to_string())?; } }
             recovery::Action::SavePrevious => { if previous.exists() { std::fs::remove_dir_all(&previous).map_err(|e| e.to_string())?; } std::fs::rename(staged, previous).map_err(|e| e.to_string())?; }
+            // A rollback cut short leaves a whole bundle in place either way,
+            // the exchange being atomic: there is nothing left to restore,
+            // and refusing here would refuse every later update too.
+            recovery::Action::RestorePrevious if bundle.exists() => {}
             recovery::Action::RestorePrevious => { return Err("current application bundle is missing".into()); }
             recovery::Action::Fail => return Err("update recovery found no valid application bundle".into()),
             _ => {}
@@ -528,7 +550,7 @@ fn recover_if_needed() -> Result<(), String> {
             state.applied_to = Some(journal.to.clone());
             state.applied_notes_url = Some(journal.notes_url.clone());
             storage::save_state(&state)?;
-            if let Some((artifact, _, _)) = storage::find_ready()? {
+            if let Some((artifact, _, _)) = stage {
                 storage::remove_stage_for(&artifact)?;
             }
         }
@@ -583,6 +605,7 @@ fn rollback() {
 #[cfg(test)]
 mod rotation_tests {
     use std::io::Cursor;
+    use std::slice::from_ref;
     use minisign::{KeyAlgorithm, KeyPair, sign};
     use minisign_verify::PublicKey;
     use super::*;
@@ -621,15 +644,15 @@ mod rotation_tests {
         };
         let (old, new) = (public(&old), public(&new));
         // Before, during and after a rotation, against a dual-signed release.
-        assert!(accepts(&[&first, &second], &[old.clone()]));
+        assert!(accepts(&[&first, &second], from_ref(&old)));
         assert!(accepts(&[&first, &second], &[old.clone(), new.clone()]));
-        assert!(accepts(&[&first, &second], &[new.clone()]));
+        assert!(accepts(&[&first, &second], from_ref(&new)));
         // One file missing: what is left decides.
         assert!(accepts(&[&first], &[old.clone(), new.clone()]));
         assert!(accepts(&[&second], &[old.clone(), new.clone()]));
-        assert!(accepts(&[&second], &[new.clone()]));
-        assert!(!accepts(&[&first], &[new.clone()]));
-        assert!(!accepts(&[&second], &[old.clone()]));
+        assert!(accepts(&[&second], from_ref(&new)));
+        assert!(!accepts(&[&first], from_ref(&new)));
+        assert!(!accepts(&[&second], from_ref(&old)));
         assert!(!accepts(&[], &[old, new]));
     }
 
@@ -640,5 +663,17 @@ mod rotation_tests {
         assert!(!supersedes("0.4.0", "0.4.0"));
         assert!(!supersedes("0.3.9", "0.4.0"));
         assert!(!supersedes("not a version", "0.4.0"));
+
+        let dir = std::env::temp_dir().join(format!("strop-stage-{}", std::process::id()));
+        for (version, kept) in [("0.4.1", true), ("0.4.0", false), ("0.3.9", false)] {
+            let artifact = dir.join(format!("stage-{version}")).join("strop.exe");
+            std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+            std::fs::write(&artifact, "an update").unwrap();
+            let ready = storage::Ready { version: version.into(), sha256: String::new(),
+                artifact: "strop.exe".into() };
+            let stage = newer_stage(Some((artifact.clone(), ready, String::new())), "0.4.0");
+            assert_eq!((stage.is_some(), artifact.exists()), (kept, kept), "{version}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

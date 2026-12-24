@@ -109,6 +109,8 @@ versions may still break things).
   newer Strop you installed by hand in the meantime.
 - A server that stops answering no longer ends update checks until Strop is
   restarted.
+- **macOS:** a return to the previous version that was cut short no longer
+  blocks every later update.
 - **Windows: updates install again.** Versions 0.3.0 to 0.3.2 fail while
   staging every update. The copy you have can't fix itself: download this
   version by hand once.

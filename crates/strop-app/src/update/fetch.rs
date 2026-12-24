@@ -33,19 +33,21 @@ const SLOWEST: u64 = 8 * 1024;
 
 /// ureq waits forever unless told otherwise, and checks are single-flight:
 /// one silent server would end update checks until Strop is restarted.
-fn agent(limit: u64, stall: Duration) -> ureq::Agent {
+fn patience(limit: u64, stall: Duration)
+    -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope>
+{
     ureq::Agent::config_builder().max_redirects(0)
         .timeout_resolve(Some(stall))
         .timeout_connect(Some(stall))
         .timeout_recv_response(Some(stall))
         .timeout_per_read(Some(stall))
         .timeout_global(Some(stall * 4 + Duration::from_secs(limit / SLOWEST)))
-        .build().into()
 }
 
 impl Fetcher for NetworkFetcher {
     fn get(&self, url: &str, limit: u64) -> Result<Response, String> {
-        let response = agent(limit, STALL).get(url).call().map_err(|e| format!("update fetch failed: {e}"))?;
+        let agent: ureq::Agent = patience(limit, STALL).build().into();
+        let response = agent.get(url).call().map_err(|e| format!("update fetch failed: {e}"))?;
         let status = response.status().as_u16();
         let headers = response.headers().iter().filter_map(|(name, value)| {
             value.to_str().ok().map(|v| (name.as_str().to_ascii_lowercase(), v.to_owned()))
@@ -119,33 +121,50 @@ mod tests {
         if let Some(location) = location { headers.insert("location".into(), location.into()); }
         Response { status, headers, body: body.to_vec() }
     }
+    /// Ask a server that sends `opening`, then a byte every `pace`, `drip`
+    /// times over, and then nothing.
+    fn ask(opening: &'static [u8], drip: usize, pace: Duration) -> Result<usize, String> {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (asked, over) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.write_all(opening);
+            for _ in 0..drip {
+                std::thread::sleep(pace);
+                if socket.write_all(b"x").is_err() { return; }
+            }
+            let _ = over.recv();
+        });
+        // Not through whatever proxy this machine is set up with.
+        let agent: ureq::Agent = patience(100, Duration::from_millis(500)).proxy(None).build().into();
+        let outcome = agent.get(&url).call().map_err(|e| e.to_string())
+            .and_then(|r| r.into_body().read_to_vec().map_err(|e| e.to_string()));
+        drop(asked);
+        outcome.map(|body| body.len())
+    }
+
+    /// A silent server used to hold the single check slot until Strop was
+    /// restarted. Each limit is named, so that none can cover for another.
     #[test]
     fn a_server_that_goes_quiet_is_given_up_on() {
-        use std::io::Write;
-        use std::sync::mpsc;
-        // Quiet from the start, and quiet halfway through the body: either
-        // one used to hold the single check slot until Strop was restarted.
-        for opening in [&b""[..], b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf"] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/", listener.local_addr().unwrap());
-            let (done, finished) = mpsc::channel();
-            let (release, held) = mpsc::channel::<()>();
-            let server = std::thread::spawn(move || {
-                let (mut socket, _) = listener.accept().unwrap();
-                socket.write_all(opening).unwrap();
-                let _ = held.recv();
-            });
-            std::thread::spawn(move || {
-                let outcome = agent(100, Duration::from_millis(200)).get(&url).call()
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.into_body().read_to_vec().map_err(|e| e.to_string()));
-                let _ = done.send(outcome.is_err());
-            });
-            assert_eq!(finished.recv_timeout(Duration::from_secs(20)), Ok(true),
-                "still waiting on a server that said {opening:?}");
-            drop(release);
-            server.join().unwrap();
-        }
+        const BODY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        let pace = Duration::from_millis(70);
+        std::thread::scope(|s| {
+            let silent = s.spawn(|| ask(b"", 0, pace));
+            let halfway = s.spawn(|| ask(BODY, 4, pace));
+            let endless = s.spawn(|| ask(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n", 999, pace));
+            let slow = s.spawn(|| ask(BODY, 10, pace));
+            let silent = silent.join().unwrap().unwrap_err();
+            assert!(!silent.contains("global"), "{silent}");
+            let halfway = halfway.join().unwrap().unwrap_err();
+            assert!(halfway.contains("per read"), "{halfway}");
+            let endless = endless.join().unwrap().unwrap_err();
+            assert!(endless.contains("global"), "{endless}");
+            // Longer than the patience for silence, but never silent.
+            assert_eq!(slow.join().unwrap(), Ok(10));
+        });
     }
 
     #[test]
