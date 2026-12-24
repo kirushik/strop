@@ -157,7 +157,7 @@ fn target_triple() -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-    use minisign::{KeyPair, sign};
+    use minisign::{KeyAlgorithm, KeyPair, sign};
     use serde_json::{Value, json};
     use super::*;
 
@@ -250,16 +250,78 @@ mod tests {
     #[test]
     fn any_trusted_key_and_signature_pair_is_enough() {
         let message = b"signed manifest bytes";
-        let first = KeyPair::generate_unencrypted_keypair().unwrap();
-        let second = KeyPair::generate_unencrypted_keypair().unwrap();
+        // Named, not defaulted: the release key is Ed25519, while the
+        // signer now defaults to a post-quantum scheme.
+        let first = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let second = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
         let signature = sign(None, &second.sk, Cursor::new(message), None, None)
             .unwrap().into_string().into_bytes();
         let keys = [&first.pk, &second.pk].into_iter().map(|pk|
             PublicKey::from_base64(&pk.to_base64()).unwrap()).collect::<Vec<_>>();
         assert!(verify_signed(message, &[b"garbage".to_vec(), signature.clone()], &keys).is_ok());
+        // A readable signature from a stranger must not end the search.
+        let stranger = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let strange = sign(None, &stranger.sk, Cursor::new(message), None, None)
+            .unwrap().into_string().into_bytes();
+        assert!(verify_signed(message, &[strange.clone(), signature.clone()], &keys).is_ok());
+        assert!(verify_signed(message, &[signature.clone(), strange.clone()], &keys).is_ok());
+        assert!(verify_signed(message, &[strange], &keys).is_err());
         assert!(verify_signed(b"tampered", &[signature], &keys).is_err());
         assert!(verify_signed(message, &[], &keys).is_err());
         assert!(verify_signed(message, &[], &[]).is_err());
+    }
+
+    // Strop 0.3.2's manifest and signature, byte for byte as published.
+    // Literals, not files: a Windows checkout may rewrite line endings
+    // in a file, and one changed byte is a broken signature.
+    const PUBLISHED: &str = r#"{
+  "product": "strop",
+  "updater_protocol": 1,
+  "version": "0.3.2",
+  "pub_date": "2026-10-28T18:14:31Z",
+  "notes_url": "https://github.com/kirushik/strop/releases/tag/v0.3.2",
+  "targets": {
+    "github-win/x86_64-pc-windows-msvc/exe": {
+      "url": "https://github.com/kirushik/strop/releases/download/v0.3.2/strop-0.3.2-x86_64-pc-windows-msvc.exe",
+      "sha256": "c65f8cb78796a6bfc62f0b82f10d648b0d09dc7b4a79d3894d8d44084b335600",
+      "size": 25851904
+    },
+    "github-mac/aarch64-apple-darwin/app-tar": {
+      "url": "https://github.com/kirushik/strop/releases/download/v0.3.2/strop-0.3.2-aarch64-apple-darwin-app.tar.gz",
+      "sha256": "f6764ba6052466d0163e076d9ae4d15f65c08add4fe35fb6d5364868d9304690",
+      "size": 9607258
+    }
+  }
+}
+"#;
+    const PUBLISHED_SIG: &str = r#"untrusted comment: signature from minisign secret key
+RUS50q4SIBzZ0M44G/szrcM4SPMHA+ypFciKcsfE2KGCfAKb3/4UT2AThPhPZy9lsZBMow6Y+s1No+holzt+Q/xNq5P1DqQ7oQs=
+trusted comment: timestamp:1793219694	file:latest.approved.json	hashed
+8DkjxLu44qwKj0eAdcJv4uux5Gw2Ui6otQGtChD0E5WNAv5MiT6EATJcvhYSltDHaQZfx2wgsuT/Db1Hrrx9AQ==
+"#;
+
+    #[test]
+    fn a_published_release_verifies_against_the_baked_key() {
+        let (bytes, sig) = (PUBLISHED.as_bytes(), PUBLISHED_SIG.as_bytes().to_vec());
+        assert!(verify_signed(bytes, std::slice::from_ref(&sig), &baked_keys()).is_ok());
+        let tampered = PUBLISHED.replace("25851904", "25851905");
+        assert_ne!(tampered, PUBLISHED);
+        assert!(verify_signed(tampered.as_bytes(), &[sig], &baked_keys()).is_err());
+    }
+
+    #[test]
+    fn a_signature_of_an_unknown_kind_neither_helps_nor_hurts() {
+        // latest.json.minisig2 may one day carry a post-quantum signature.
+        // A client that can't read it must still take the one it can, and
+        // must never count the other as proof.
+        let bytes = PUBLISHED.as_bytes();
+        let pair = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
+        let unknown = sign(None, &pair.sk, Cursor::new(bytes), None, None)
+            .unwrap().into_string().into_bytes();
+        let known = PUBLISHED_SIG.as_bytes().to_vec();
+        assert!(verify_signed(bytes, &[known.clone(), unknown.clone()], &baked_keys()).is_ok());
+        assert!(verify_signed(bytes, &[unknown.clone(), known], &baked_keys()).is_ok());
+        assert!(verify_signed(bytes, &[unknown], &baked_keys()).is_err());
     }
 
     #[test]
