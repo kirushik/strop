@@ -7,6 +7,16 @@ versions may still break things).
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-24
+
+The careful release. Most of it is about words that must not go missing: two
+computers can write in one document and keep both sides, a save never lands
+on something it has not read, and Markdown leaves as it arrived. Under the
+page, Strop now stands on the published GPUI.
+
+**On Windows, download this version by hand.** The updater in 0.3.0 to 0.3.2
+fails on every update, so the copy you have can't fetch it.
+
 ### Fixed
 - **A document changed elsewhere is merged, not overwritten.** If a sync
   service or another computer writes to a document that is open here, the
@@ -142,6 +152,8 @@ versions may still break things).
 - On Linux the window buttons stand where the desktop puts them, and one the
   desktop does not use is not shown: a stock GNOME shows the close button
   alone.
+- **Updates carry a second signature**, made with a post-quantum key. 0.4
+  accepts either one; a later version will accept only the new.
 - Strop follows the system's "reduce motion" setting. `reduce_motion` in the
   settings file, true or false, still has the last word.
 

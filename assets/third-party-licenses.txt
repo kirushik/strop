@@ -1567,7 +1567,7 @@ insights.
 
 ================================================================================
 GNU General Public License v3.0 or later (GPL-3.0-or-later)
-Used by: strop-app 0.3.2 strop-core 0.3.2 xtask 0.1.0
+Used by: strop-app 0.4.0 strop-core 0.4.0 xtask 0.1.0
 
 GNU GENERAL PUBLIC LICENSE
 Version 3, 29 June 2007

@@ -5948,7 +5948,7 @@ dependencies = [
 
 [[package]]
 name = "strop-app"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "ashpd 0.13.13",
  "directories",
@@ -5980,7 +5980,7 @@ dependencies = [
 
 [[package]]
 name = "strop-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "image",
