@@ -13,7 +13,7 @@ die() {
   exit 1
 }
 published_die() {
-  echo "release-sign: $*; the release is already published and cannot be rolled back. Next step: fix the published assets if they are byte-identical to the approved release, or re-cut a higher version; do not delete the published release." >&2
+  echo "release-sign: $*; the release is already published and cannot be rolled back. Its files cannot be changed or replaced either. Next step: look at the release page, and if it is really broken cut a higher version; do not delete the published release." >&2
   exit 1
 }
 need() { command -v "$1" >/dev/null 2>&1 || die "required tool '$1' is missing"; }
@@ -61,8 +61,11 @@ trap 'rm -rf "$work"' EXIT
 # read, and latest.json.minisig2 the post-quantum successor, wanted as soon
 # as minisign.pub has one. Neither key is left to minisign's own default,
 # which since 2.0 prefers the post-quantum key whenever both exist.
-git show "$tag:minisign.pub" > "$work/minisign.pub" 2>/dev/null \
-  || die "cannot read minisign.pub at $tag — fetch the tag first (git fetch --tags)"
+tag_commit=$(git rev-parse --verify --quiet "$tag^{commit}") \
+  || die "no tag $tag here — fetch it first (git fetch --tags)"
+# Trimmed, because the updater trims these lines too.
+git show "$tag_commit:minisign.pub" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' > "$work/minisign.pub" \
+  || die "cannot read minisign.pub at $tag"
 pick_key() { # NAME PATTERN: the key block of that kind, as a file of its own
   local -a found
   mapfile -t found < <(grep -E "$2" "$work/minisign.pub")
@@ -73,16 +76,20 @@ pick_key() { # NAME PATTERN: the key block of that kind, as a file of its own
 pick_key ed25519 '^RW'
 pick_key slh-dsa '^U0[w-z]'
 key_dir=${MINISIGN_CONFIG_DIR:-$HOME/.minisign}
+# What the binaries trust always wins; the variable only stands in for a key
+# that minisign.pub no longer has.
+if [[ -f $work/ed25519.pub ]]; then
+  MINISIGN_PUBKEY=$work/ed25519.pub
+fi
 MINISIGN_PUBKEY=${MINISIGN_PUBKEY:-$work/ed25519.pub}
 MINISIGN_KEY=${MINISIGN_KEY:-$key_dir/minisign.key}
 [[ -f $MINISIGN_PUBKEY ]] \
   || die "no Ed25519 public key: 0.3.x clients need one; set MINISIGN_PUBKEY if minisign.pub has retired it"
 [[ -f $MINISIGN_KEY ]] || die "secret key $MINISIGN_KEY is missing (set MINISIGN_KEY)"
 signatures=(latest.json.minisig)
-if [[ -f $work/slh-dsa.pub || -n ${MINISIGN_SECOND_PUBKEY:-} ]]; then
-  MINISIGN_SECOND_PUBKEY=${MINISIGN_SECOND_PUBKEY:-$work/slh-dsa.pub}
+if [[ -f $work/slh-dsa.pub ]]; then
+  MINISIGN_SECOND_PUBKEY=$work/slh-dsa.pub
   MINISIGN_SECOND_KEY=${MINISIGN_SECOND_KEY:-$key_dir/minisign2.key}
-  [[ -f $MINISIGN_SECOND_PUBKEY ]] || die "public key file $MINISIGN_SECOND_PUBKEY is missing"
   [[ -f $MINISIGN_SECOND_KEY ]] \
     || die "minisign.pub has a post-quantum key, but its secret key $MINISIGN_SECOND_KEY is missing (set MINISIGN_SECOND_KEY)"
   [[ $(minisign -v) =~ ^minisign\ ([2-9]|[1-9][0-9]+)\. ]] \
@@ -183,9 +190,12 @@ cmp -s "$work/latest.ci.json" "$work/latest.approved.json" \
   || die "manifest differs from downloaded bytes"
 
 # Stage 7 attests assets/*, which includes every payload and latest.json.
+# The commit is checked too: a tag deleted and cut again leaves the old one
+# in this clone, and with it an old minisign.pub.
 for asset in "${expected[@]}"; do
-  gh attestation verify "$work/assets/$asset" --repo "$repo" >/dev/null \
-    || die "provenance verification failed for $asset"
+  gh attestation verify "$work/assets/$asset" --repo "$repo" \
+    --source-digest "$tag_commit" >/dev/null \
+    || die "provenance verification failed for $asset, or it was not built from $tag_commit, which is $tag in this clone (git fetch --tags --force updates it)"
 done
 
 for signature in "${signatures[@]}"; do
@@ -208,7 +218,7 @@ for asset in "${expected[@]}"; do
   printf '%-54s %11s  %.12s  yes\n' "$asset" \
     "$(stat -c %s "$work/assets/$asset")" "$hash"
 done
-echo "Tag commit: $(git rev-list -n 1 "$tag")"
+echo "Tag commit: $tag_commit"
 if (( sign_only )); then
   read -r -p "Type SIGN $tag to sign the manifest (draft stays unpublished): " confirmation
   [[ $confirmation == "SIGN $tag" ]] || die "confirmation was not exact"
@@ -278,14 +288,15 @@ public_base="https://github.com/$repo/releases/latest/download"
 public_signatures_ok() {
   local signature
   for signature in "${signatures[@]}"; do
-    curl -fLsS "$public_base/$signature" -o "$work/public.$signature" \
+    curl -m 20 -fLsS "$public_base/$signature" -o "$work/public.$signature" \
       && verified "$work/public.latest.json" "$work/public.$signature" "$signature" \
       || return 1
   done
 }
 canary_ok=false
-for _attempt in {1..12}; do
-  if curl -fLsS "$public_base/latest.json" -o "$work/public.latest.json" \
+canary_until=$((SECONDS + 60))
+while (( SECONDS < canary_until )); do
+  if curl -m 20 -fLsS "$public_base/latest.json" -o "$work/public.latest.json" \
       && [[ $(jq -er '.version' "$work/public.latest.json" 2>/dev/null || true) == "$version" ]] \
       && public_signatures_ok; then
     canary_ok=true
@@ -293,13 +304,13 @@ for _attempt in {1..12}; do
   fi
   sleep 5
 done
-$canary_ok || published_die "the public latest manifest/signature canary did not serve and authenticate $version within 60 seconds"
+$canary_ok || published_die "the public latest manifest/signature canary did not serve and authenticate $version within a minute"
 
 canary_asset=$(jq -er '.targets | to_entries[0].value.url | split("/")[-1]' \
   "$work/public.latest.json") || published_die "the public manifest has no payload"
 canary_hash=$(jq -er '.targets | to_entries[0].value.sha256' \
   "$work/public.latest.json") || published_die "the public manifest payload has no hash"
-curl -fLsS "$public_base/$canary_asset" -o "$work/public.payload" \
+curl -m 600 -fLsS "$public_base/$canary_asset" -o "$work/public.payload" \
   || published_die "the public latest payload $canary_asset could not be downloaded"
 [[ $(sha256sum "$work/public.payload" | awk '{print $1}') == "$canary_hash" ]] \
   || published_die "the public latest payload $canary_asset failed its manifest hash"

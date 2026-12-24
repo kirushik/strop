@@ -355,9 +355,10 @@ clients older than the whole dual-signing window are manual-reinstall
 (stated, like the other residuals).
 
 *Amended 2026-12-24 (Kirill), the first rotation, to a post-quantum key.*
-The successor is an SLH-DSA key (minisign 2), a second block in
-`minisign.pub`. `latest.json.minisig` stays Ed25519 for as long as 0.3.x is
-served, because 0.3.x reads nothing else; `latest.json.minisig2` carries the
+The successor is an SLH-DSA key (minisign 2), to be committed as a second
+block in `minisign.pub` before v0.4.0 is tagged. `latest.json.minisig` stays
+Ed25519 for as long as 0.3.x is served, because 0.3.x can verify nothing
+else; `latest.json.minisig2` carries the
 successor. `release-sign.sh` takes both public keys from the tag's own
 `minisign.pub` and refuses to upload anything until every signature verifies.
 
