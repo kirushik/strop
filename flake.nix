@@ -1,11 +1,13 @@
 {
-  # The development shell: the pinned compiler, the system libraries gpui
-  # builds and dlopens against, and the tools the rig, the supply-chain
-  # job and the packaging checks call. It builds nothing itself — Strop is
-  # still `cargo build`, so a Nix user and a rustup user compile the same
+  # Two things. The development shell: the pinned compiler, the system
+  # libraries gpui builds and dlopens against, and the tools the rig, the
+  # supply-chain job and the packaging checks call. And Strop itself, for
+  # NixOS: `nix run github:kirushik/strop/stable`, a branch that is moved
+  # to each release once it is published. Both read the compiler from
+  # rust-toolchain.toml, so a Nix user and a rustup user compile the same
   # tree with the same compiler. Linux only: the macOS and Windows builds
   # are CI's (docs/releasing.md), and nothing here would help them.
-  description = "Strop development shell";
+  description = "Strop, a writing app whose AI diagnoses and never writes";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -16,15 +18,147 @@
   };
 
   outputs =
-    { nixpkgs, rust-overlay, ... }:
+    { self, nixpkgs, rust-overlay, ... }:
     let
       systems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      # gpui dlopens these at run time rather than linking them, so being
+      # in buildInputs is not enough: the loader has to be told where they
+      # are, by LD_LIBRARY_PATH in the shell and by the binary's own
+      # RUNPATH in the package.
+      runtimeLibsFor =
+        pkgs: with pkgs; [
+          vulkan-loader
+          libGL
+          wayland
+          libxkbcommon
+          libx11
+          libxcursor
+          libxi
+          libxrandr
+          libxcb
+        ];
+      # The Zed Linux build requirements, as ci.yml's apt list.
+      buildLibsFor =
+        pkgs:
+        runtimeLibsFor pkgs
+        ++ (with pkgs; [
+          alsa-lib
+          fontconfig
+          freetype
+          libgbm
+          libxext
+          openssl
+          zlib
+        ]);
     in
     {
+      packages = forAllSystems (
+        pkgs:
+        let
+          inherit (pkgs) lib;
+          rustBin = rust-overlay.lib.mkRustBin { } pkgs;
+          pin = (lib.importTOML ./rust-toolchain.toml).toolchain;
+          rust = rustBin.fromRustupToolchain (
+            pin
+            // {
+              profile = "minimal";
+              components = [ ];
+            }
+          );
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rust;
+            rustc = rust;
+          };
+        in
+        {
+          default = rustPlatform.buildRustPackage {
+            pname = "strop";
+            version = (lib.importTOML ./Cargo.toml).workspace.package.version;
+
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./COPYING
+                ./NOTICE
+                ./assets
+                ./crates
+                ./minisign.pub
+                ./packaging/linux
+                ./script/stage-runtime-assets.sh
+                ./xtask
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+
+            nativeBuildInputs = with pkgs; [
+              pkg-config
+              makeWrapper
+            ];
+            buildInputs = buildLibsFor pkgs;
+
+            # What the other channels ship: the dist profile, and a stamp
+            # that keeps the updater from ever touching the store.
+            buildType = "dist";
+            cargoBuildFlags = [
+              "-p"
+              "strop-app"
+            ];
+            env.STROP_DIST_CHANNEL = "nix";
+            # build.rs asks git, and there is no repository in here.
+            env.STROP_GIT_HASH = self.shortRev or self.dirtyShortRev or "unknown";
+            # The tests are ci.yml's, on the same commit.
+            doCheck = false;
+
+            postBuild = ''
+              cargo run --offline -p xtask -- icons
+            '';
+
+            # The layout of release.yml's Flathub tarball: paths::asset_file
+            # looks in ../share/strop/assets from the binary.
+            postInstall = ''
+              bash script/stage-runtime-assets.sh $out/share/strop/assets
+              install -Dm644 -t $out/share/applications packaging/linux/cc.pimenov.strop.desktop
+              install -Dm644 -t $out/share/metainfo packaging/linux/cc.pimenov.strop.metainfo.xml
+              install -Dm644 -t $out/share/mime/packages packaging/linux/cc.pimenov.strop.mime.xml
+              install -Dm644 -t $out/share/doc/strop COPYING NOTICE
+              mkdir -p $out/share/icons
+              cp -r packaging/generated/hicolor $out/share/icons/
+            '';
+
+            # RUNPATH rather than LD_LIBRARY_PATH, which every program Strop
+            # opens (a browser, a file manager) would inherit. Those come
+            # from the writer's own PATH first; ours are the fallback.
+            postFixup = ''
+              patchelf --add-rpath ${lib.makeLibraryPath (runtimeLibsFor pkgs)} $out/bin/strop
+              wrapProgram $out/bin/strop --suffix PATH : ${
+                lib.makeBinPath [
+                  pkgs.xdg-utils
+                  pkgs.glib
+                ]
+              }
+            '';
+
+            nativeInstallCheckInputs = [ pkgs.versionCheckHook ];
+            doInstallCheck = true;
+
+            meta = {
+              description = "Writing app whose AI diagnoses and never writes";
+              homepage = "https://github.com/kirushik/strop";
+              license = lib.licenses.gpl3Plus;
+              mainProgram = "strop";
+              platforms = systems;
+            };
+          };
+        }
+      );
+
       devShells = forAllSystems (
         pkgs:
         let
@@ -70,20 +204,6 @@
             }
           );
 
-          # gpui dlopens these at run time rather than linking them, so being
-          # in buildInputs is not enough for `cargo run` or the tests: the
-          # loader has to find them on LD_LIBRARY_PATH.
-          runtimeLibs = with pkgs; [
-            vulkan-loader
-            libGL
-            wayland
-            libxkbcommon
-            libx11
-            libxcursor
-            libxi
-            libxrandr
-            libxcb
-          ];
         in
         {
           default = pkgs.mkShell {
@@ -94,18 +214,7 @@
               pkg-config
             ];
 
-            # The Zed Linux build requirements, as ci.yml's apt list.
-            buildInputs =
-              runtimeLibs
-              ++ (with pkgs; [
-                alsa-lib
-                fontconfig
-                freetype
-                libgbm
-                libxext
-                openssl
-                zlib
-              ]);
+            buildInputs = buildLibsFor pkgs;
 
             packages = with pkgs; [
               # Supply chain — ci.yml's `deny` job.
@@ -135,7 +244,7 @@
               }))
             ];
 
-            LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
+            LD_LIBRARY_PATH = lib.makeLibraryPath (runtimeLibsFor pkgs);
 
             # `nix develop` replaces the variables the shell's own build
             # sets and passes every other one through from the calling

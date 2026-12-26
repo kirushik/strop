@@ -143,6 +143,13 @@ fails on every update, so the copy you have can't fetch it.
   window menu.
 - The editor menu opens under its button, not to the right of it.
 
+### Added
+- **A Nix package**, for NixOS: the flake now builds Strop itself, with its
+  fonts, icon and `.strop` file type in place. Follow
+  `github:kirushik/strop/stable`, which always holds the latest release. Like
+  the other Linux packages it never updates itself; About says when a new
+  version is out.
+
 ### Changed
 - **Strop is built on the published GPUI 0.3**, no longer on a fork of Zed. The
   one visible trace is in line breaks, which follow Unicode's rules now: a
