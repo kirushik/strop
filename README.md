@@ -45,7 +45,7 @@ Installed builds keep themselves current, carefully: each release's manifest is 
 
 ## Where it's at
 
-Strop is early, and built in the open. **[v0.3.0](https://github.com/kirushik/strop/releases/tag/v0.3.0)** is the third cut — the release that leaves the workshop: installers, file associations, an updater that answers to the project's own signing key, and an About box that owes nobody anything; see the [changelog](CHANGELOG.md). **Linux (Wayland)** is the primary runtime-tested platform; macOS and Windows build and pass launch smokes in CI, with outside testers filling the runtime gap. Building from source remains fully supported: see **[DEVELOPMENT.md](DEVELOPMENT.md)**.
+Strop is early, and built in the open. **[v0.4.0](https://github.com/kirushik/strop/releases/tag/v0.4.0)** is the fourth cut — the careful release: a document changed on two computers keeps both sides, a save cut short by a crash is kept, and Markdown leaves as it arrived; see the [changelog](CHANGELOG.md). **Linux (Wayland)** is the primary runtime-tested platform; macOS and Windows build and pass launch smokes in CI, with outside testers filling the runtime gap. Building from source remains fully supported: see **[DEVELOPMENT.md](DEVELOPMENT.md)**.
 
 ## License
 

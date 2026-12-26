@@ -2,7 +2,7 @@
 
 Strop's Flathub build **repackages the flathub-channel tarball** from the
 tagged GitHub release (docs/releasing.md §7) — no Rust builds in the
-sandbox, no cargo-vendor fights with the git-pinned gpui fork. The
+sandbox, no vendoring of the whole crate graph. The
 tarball is produced and attested by tagged CI (`release.yml`, linux job),
 already laid out as the `/app` prefix, and stamped
 `STROP_DIST_CHANNEL=flathub`, so About names the channel honestly and the
@@ -55,10 +55,11 @@ publishing vX.Y.Z, flathub-external-data-checker opens a PR on
 the update (ritual §12.5). Optionally run `script/flathub-pin.sh X.Y.Z`
 to keep the in-repo copy in sync.
 
-## First submission (one-time, after v0.3.1 publishes)
+## First submission (one-time, still to do as of 0.4.0)
 
-1. `script/flathub-pin.sh 0.3.1` — verifies the published asset's
-   provenance attestation and pins url + sha256 in the manifest here.
+1. `script/flathub-pin.sh X.Y.Z`, with the latest release — verifies the
+   published asset's provenance attestation and pins url + sha256 in the
+   manifest here.
 2. Fork `flathub/flathub`, create a branch **off the `new-pr` branch**,
    add `cc.pimenov.strop.yml` + `flathub.json` (flat, no subdirectory),
    open a PR against `new-pr`.
