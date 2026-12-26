@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
   <id>cc.pimenov.strop</id>
-  <!-- Permissive license on the metadata itself (Flathub requires one from
-       the permissive set); the program stays GPL. -->
+  <!-- Permissive license on the metadata itself (AppStream asks for one
+       from the permissive set); the program stays GPL. -->
   <metadata_license>FSFAP</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Strop</name>

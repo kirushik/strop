@@ -120,8 +120,8 @@
               cargo run --offline -p xtask -- icons
             '';
 
-            # The layout of release.yml's Flathub tarball: paths::asset_file
-            # looks in ../share/strop/assets from the binary.
+            # paths::asset_file looks in ../share/strop/assets from the
+            # binary.
             postInstall = ''
               bash script/stage-runtime-assets.sh $out/share/strop/assets
               install -Dm644 -t $out/share/applications packaging/linux/cc.pimenov.strop.desktop

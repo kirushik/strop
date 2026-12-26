@@ -162,12 +162,11 @@ downloaded package configures none). What they buy instead of updates:
 proper desktop integration (association, icons, MIME) and a clean
 uninstall — the two things the tarball can't give. Their users get the
 same passive About line as tarball users ("0.3.2 is out"), linking the new
-package; that's the whole story, stated honestly. The upgrade path for
-apt/dnf users who want *real* auto-updates is Flathub (§7) — or, if demand
-ever materializes, an apt/dnf **repo hosted on GitHub Pages** (a known
-pattern, still infra-free) — declined for now because repo metadata wants
-its own GPG signing key, and we are not adding a third key custody duty
-for an audience Flathub already serves.
+package; that's the whole story, stated honestly. If demand for *real*
+auto-updates ever materializes, the path is an apt/dnf **repo hosted on
+GitHub Pages** (a known pattern, still infra-free) — declined for now
+because repo metadata wants its own GPG signing key, and we are not adding
+another key custody duty until somebody asks.
 Glibc floor: ubuntu-22.04 (2.35) while the runner lives (deprecation starts
 2026-09); `cargo-zigbuild --target x86_64-unknown-linux-gnu.2.28` is the
 runner-proof successor **[UNVERIFIED for our gpui/wgpu/ashpd link chain —
@@ -478,8 +477,8 @@ The contract that keeps the inverse honest:
 ### Channel gating & config
 
 Build-time `option_env!("STROP_DIST_CHANNEL")` bakes `github-win` /
-`github-mac` / `github-win-portable` / `github-linux` / `flathub` / `deb` /
-… into the binary. Self-update activates **only** for `github-win` /
+`github-mac` / `github-win-portable` / `github-linux` / `deb` / `rpm` /
+`nix` into the binary. Self-update activates **only** for `github-win` /
 `github-mac`. Linux and portable builds never self-modify — package
 managers own the former; the latter gets a passive "0.3.2 is out" line in
 About. Unset channel (a local `cargo build`) = updater fully inert.
@@ -577,26 +576,22 @@ with a clear message, a migration `match`. What 0.3.0 adds:
 5. Migration itself is atomic (temp file + rename), which the save path
    already guarantees.
 
-## §7 R7 — Linux channels: Flathub-first; OBS is a hobby, not a duty
+## §7 R7 — Linux channels: our own packages and Nix; no Flathub
 
 The ex-SUSE heart will not love this section. Findings, then the sting:
 
-- **Flathub is the primary channel.** It's the one Linux channel with true
-  install-once-stays-fresh for GUI-store users, and its maintenance cost is
-  near zero: the external-data-checker bot PRs each new GitHub release into
-  the manifest (tag → bot PR → merge → published). Two tricks make it cheap
-  for us specifically: (a) **repackage our release tarball** instead of
-  building Rust in the sandbox — Zed's community manifest does exactly this,
-  Flathub permits it for upstream-verified apps, and it sidesteps the whole
-  flatpak-cargo-generator-vs-git-fork-dependency fight; (b) because Strop
-  already speaks ashpd/portals, we can ship **portal-only — no
-  `--filesystem=home`** — a *cleaner sandbox than Zed itself* (they need
-  `--filesystem=home` + a sandbox-escape wrapper). Sharp edge to design
-  around: the document portal grants access by handle, so **recent files
-  must persist document-portal paths, not host paths**, in the Flatpak
-  build — this touches the recents/visits code and wants its own small
-  round. GPU: `--device=dri` on the 25.08 runtime; NVIDIA-proprietary is the
-  known fragile row (same risk Zed carries).
+- **Flathub: dropped** (Kirill, 2026-12-26), and no Flatpak of our own
+  until somebody asks for one. This section used to put Flathub first, with
+  a manifest that repackaged our release tarball. Its
+  [requirements](https://docs.flathub.org/docs/for-app-authors/requirements)
+  now rule that out twice: a manifest may not contain AI-assisted content,
+  disclosed or not, and ours did; and an app whose source is available has
+  to be built from it, with exceptions for "well-known vendors". Writing
+  the manifest again by hand is not worth it for a channel nobody has asked
+  for. If somebody does ask, a `.flatpak` file on our own releases is the
+  short way; the last manifest is in the git history, at v0.4.0. The code
+  that opens and saves documents correctly inside a Flatpak sandbox stays:
+  it protects people's text if anybody else packages Strop.
 - **AUR**: publish a source PKGBUILD (Arch allows our git-pinned fork
   directly); a `-bin` variant is optional polish. Low effort, self-selecting
   audience.
@@ -612,8 +607,8 @@ The ex-SUSE heart will not love this section. Findings, then the sting:
   forced on users (anti-P1), `removable-media` isn't auto-connected (a
   writer's USB stick doesn't open), and the portal-cgroup misdetection we
   personally debugged is a live, unfixed failure mode of snap confinement.
-- **OBS**: honest assessment — it duplicates Flathub's reach at a
-  multiple of its maintenance cost: `.spec` + `debian/` in parallel, a
+- **OBS**: honest assessment — real repositories for apt and dnf users, at
+  a multiple of our packages' maintenance cost: `.spec` + `debian/` in parallel, a
   cargo-vendor service whose `--locked`-fidelity against our git-pinned
   fork is exactly the kind of thing that breaks quietly **[UNVERIFIED —
   needs an experimental run]**, and an ABI matrix (wayland/vulkan/
@@ -621,7 +616,7 @@ The ex-SUSE heart will not love this section. Findings, then the sting:
   happens, it happens as nostalgia on a rainy weekend, not as release
   infrastructure. **DECIDED (Kirill, 2026-07-18): skipped for now** — with
   the amendment that if it's ever revived, it repackages the **prebuilt
-  release binary** (mirroring the Flathub trick), which deletes the
+  release binary**, which deletes the
   cargo-vendor objection entirely and leaves only the spec/dsc + ABI-matrix
   cost. Recorded so the future rainy weekend starts from the right plan.
 - **Debian/Fedora official: don't attempt** (git-forked gpui is
@@ -681,7 +676,7 @@ one. The pipeline (below) doesn't care whose SVG it eats.
 Pipeline (pure Rust, an xtask): master SVG → `resvg` rasterize → `ico` +
 `icns` crates + hicolor PNG set + scalable SVG; `.ico` embedded in the exe
 via `embed-resource`; icns into the bundle; hicolor + `.desktop` +
-metainfo into deb/rpm/Flatpak.
+metainfo into deb/rpm.
 
 ## §10 R10 — Platform citizenship (mostly Phase D)
 
@@ -731,9 +726,7 @@ recovery table / rollback. Channel gating + `[update]` config. The §4 test
 battery — fault injection and the concurrent-launch race included.
 
 **Phase C — Meet the package managers** *(0.3.x fast-follows, independent)*
-Flathub (manifest repo, portal-only, x-checker bot, verified badge) —
-including the portal-persistent recents fix. AUR PKGBUILD. `flake.nix`
-(shipped in 0.4.0).
+`flake.nix` (shipped in 0.4.0). AUR PKGBUILD. Flathub was dropped (§7).
 OBS iff Kirill overrules §7. AppImage iff users ask.
 
 **Phase D — Citizenship & chrome** *(backlog, with the other design-heavy
@@ -786,16 +779,8 @@ final assets.
    branch NixOS installs follow, to the release —
    `git push origin 'vX.Y.Z^{commit}:refs/heads/stable'`, always a
    fast-forward, never forced, and never before publishing; bring the
-   README's "Where it's at" up to date; merge the Flathub
-   bot's PR when it arrives (until the app is ON Flathub, the first
-   submission is manual — `script/flathub-pin.sh` + the checklist in
-   `packaging/flatpak/README.md`); `script/flathub-pin.sh X.Y.Z` keeps the
-   in-repo manifest copy honest; AUR bump if no community maintainer beat
-   us. Built 2026-07-23: the linux job ships a `flathub`-channel tarball
-   (bin/ + share/ = the `/app` prefix), preflight refuses a tag whose
-   version is absent from the metainfo `<releases>`, and the manifest's
-   x-checker-data watches `releases/latest` — which never sees drafts, so
-   the bot cannot get ahead of this ritual.
+   README's "Where it's at" up to date; AUR bump if no community
+   maintainer beat us.
 6. Fleet behavior: from 0.3.0 on, next-launch updates within ~a day of
    publish. (There is no fleet before 0.3.0 — it is the first
    self-updating release.)

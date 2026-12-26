@@ -23,8 +23,8 @@ fn portal_path_parts(path: &Path, runtime_dir: &Path) -> Option<(String, PathBuf
 /// Whether this process runs inside a Flatpak sandbox. Flatpak stamps
 /// `/.flatpak-info` into every instance it starts, and confinement is a
 /// RUNTIME fact, not a build-time one — the very same binary is
-/// unconfined when the deb ships it and confined when the Flathub
-/// manifest repackages it. So it is read from the instance, never baked —
+/// unconfined when the deb ships it and confined when somebody
+/// repackages it as a Flatpak. So it is read from the instance, never baked —
 /// but read ONCE: confinement cannot change under a running process, and
 /// this sits behind `recents()`, which the palette re-reads while drawing.
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

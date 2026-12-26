@@ -113,7 +113,6 @@ pub fn channel_text(channel: Channel) -> &'static str {
         Channel::GithubMac => "github-mac",
         Channel::GithubWinPortable => "github-win-portable",
         Channel::GithubLinux => "github-linux",
-        Channel::Flathub => "flathub",
         Channel::Deb => "deb",
         Channel::Rpm => "rpm",
         Channel::Nix => "nix",
@@ -138,7 +137,7 @@ pub fn update_text(state: &UpdateState, channel: Channel, now: SystemTime) -> Op
         UpdateState::Idle { last_check: Some(at) } => Some(age_text(*at, now)),
         UpdateState::Checking => Some("checking…".into()),
         UpdateState::Available { version } => match channel {
-            Channel::Deb | Channel::Rpm | Channel::Flathub => Some(format!(
+            Channel::Deb | Channel::Rpm => Some(format!(
                 "Strop {version} is available — it arrives through your package manager.")),
             _ => Some(format!("{version} is out")),
         },
@@ -613,7 +612,7 @@ mod tests {
     #[test]
     fn package_manager_available_state_names_the_delivery_path() {
         let state = UpdateState::Available { version: "0.3.2".into() };
-        for channel in [Channel::Deb, Channel::Rpm, Channel::Flathub] {
+        for channel in [Channel::Deb, Channel::Rpm] {
             assert_eq!(update_text(&state, channel, SystemTime::UNIX_EPOCH).as_deref(),
                 Some("Strop 0.3.2 is available — it arrives through your package manager."));
         }
