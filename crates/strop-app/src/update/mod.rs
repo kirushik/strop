@@ -521,14 +521,7 @@ fn recover_if_needed() -> Result<(), String> {
         let parent = bundle.parent().ok_or_else(|| "bundle has no parent".to_owned())?;
         let staged = parent.join("Strop.app.staged");
         let previous = parent.join("Strop.app.previous");
-        // The exchange may have happened without its journal record: then the
-        // bundle in place already is the update, and the one it replaced
-        // still waits beside it to be kept as the previous version.
-        let phase = match (&stage, journal.phase) {
-            (Some((artifact, _, _)), recovery::Phase::Copied)
-                if storage::verify_content_manifest(artifact, bundle).is_ok() => recovery::Phase::Swapped,
-            (_, phase) => phase,
-        };
+        let phase = recovery::phase_on_disk(journal.phase, &journal.to, env!("CARGO_PKG_VERSION"));
         let action = recovery::classify(phase, recovery::Observed {
             current: bundle.exists(), staged: staged.exists(), previous: previous.exists(),
         });
