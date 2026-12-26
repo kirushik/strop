@@ -510,7 +510,8 @@ unverified and unsigned.
 - Configuration via `~/.config/strop/config.toml`.
 - GPL-3.0-or-later. Supply-chain gating (cargo-deny) and three-OS CI.
 
-[Unreleased]: https://github.com/kirushik/strop/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/kirushik/strop/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/kirushik/strop/releases/tag/v0.4.0
 [0.3.2]: https://github.com/kirushik/strop/releases/tag/v0.3.2
 [0.3.1]: https://github.com/kirushik/strop/releases/tag/v0.3.1
 [0.3.0]: https://github.com/kirushik/strop/releases/tag/v0.3.0
