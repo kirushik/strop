@@ -206,7 +206,7 @@ mod tests {
         // with an empty targets table. This exact gap once turned "0.3.2
         // exists" into "couldn't check for updates" on all of them.
         for channel in [Channel::GithubLinux, Channel::GithubWinPortable,
-            Channel::Deb, Channel::Rpm, Channel::Flathub, Channel::Nix]
+            Channel::Deb, Channel::Rpm, Channel::Nix]
         {
             assert!(matches!(
                 parse_and_validate(&serde_json::to_vec(&valid()).unwrap(), channel, None),

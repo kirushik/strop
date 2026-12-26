@@ -192,11 +192,8 @@ split, so every bump is a wall and the gate stopped being obeyed.
 
 ## 6. Still open
 
-- **A Flatpak gate in CI.** The manifest was verified by rendering the
-  *Welcome* document inside the sandbox — a document that is **born**, not
-  opened, which is precisely the path that worked. The gate that would have
-  caught this opens a real fixture inside the sandbox and asserts non-zero
-  `doc_chars`. It belongs on `flatpak-2026-07`, which has not merged.
+- ~~**A Flatpak gate in CI.**~~ Moot since 2026-12-26: we no longer build a
+  Flatpak (`releasing.md` §7).
 - **Two builds, one name.** Both packages report "0.3.0" and the About box
   distinguishes them only by a channel word most writers will never look at.
   Worth deciding whether the packaging channel belongs somewhere more visible

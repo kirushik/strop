@@ -7,6 +7,12 @@ versions may still break things).
 
 ## [Unreleased]
 
+### Removed
+
+- Releases no longer carry the `-flathub.tar.gz` download. It was meant for a
+  Flathub listing that will not happen; the other Linux downloads and NixOS
+  are unaffected.
+
 ## [0.4.0] — 2026-12-26
 
 The careful release. Most of it is about words that must not go missing: two
