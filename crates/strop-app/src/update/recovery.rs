@@ -13,6 +13,14 @@ pub struct Observed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action { DiscardStaged, ResumeSwap, SavePrevious, RespawnCurrent, Finish, RestorePrevious, Fail }
 
+/// The macOS exchange may have happened without its journal record. The
+/// running binary settles it: it lives in the bundle in place, so if it is
+/// the version the journal was moving to, that bundle is the update. The
+/// download cannot be asked: a later one may have replaced it by now.
+pub fn phase_on_disk(recorded: Phase, to: &str, running: &str) -> Phase {
+    if recorded == Phase::Copied && to == running { Phase::Swapped } else { recorded }
+}
+
 pub fn classify(phase: Phase, seen: Observed) -> Action {
     use Action::*;
     use Phase::*;
@@ -105,6 +113,20 @@ mod tests {
         for (phase, observed, expected) in cases {
             assert_eq!(classify(phase, observed), expected,
                 "wrong recovery action for {phase:?} with {observed:?}");
+        }
+    }
+
+    #[test]
+    fn an_exchange_without_its_record_still_saves_the_previous_version() {
+        let seen = Observed { current: true, staged: true, previous: true };
+        let action = |recorded, running| classify(phase_on_disk(recorded, "0.4.1", running), seen);
+        assert_eq!(action(Phase::Copied, "0.4.1"), Action::SavePrevious);
+        assert_eq!(action(Phase::Copied, "0.4.0"), Action::ResumeSwap);
+        // Only that one step is ever in doubt.
+        for phase in [Phase::Prepared, Phase::Swapped, Phase::PreviousSaved, Phase::Respawned,
+            Phase::Done, Phase::RollbackPrepared, Phase::RolledBack]
+        {
+            assert_eq!(phase_on_disk(phase, "0.4.1", "0.4.1"), phase);
         }
     }
 

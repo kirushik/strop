@@ -63,6 +63,12 @@ trap 'rm -rf "$work"' EXIT
 # which since 2.0 prefers the post-quantum key whenever both exist.
 tag_commit=$(git rev-parse --verify --quiet "$tag^{commit}") \
   || die "no tag $tag here — fetch it first (git fetch --tags)"
+# A tag cut again since this clone fetched it would otherwise pass every
+# check below, for as long as the draft still holds the old build.
+github_commit=$(gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha) \
+  || die "could not read $tag on GitHub"
+[[ $github_commit == "$tag_commit" ]] \
+  || die "$tag is $tag_commit here but $github_commit on GitHub (git fetch --tags --force updates it)"
 # Trimmed, because the updater trims these lines too.
 git show "$tag_commit:minisign.pub" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' > "$work/minisign.pub" \
   || die "cannot read minisign.pub at $tag"
