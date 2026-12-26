@@ -39,12 +39,13 @@ Grab the [latest release](https://github.com/kirushik/strop/releases/latest):
 - **Windows** — a per-user installer (no admin rights) or a portable zip. The binaries are not yet Authenticode-signed, so SmartScreen asks once — *More info → Run anyway*; every artifact carries a verifiable [build-provenance attestation](https://github.com/kirushik/strop/attestations) instead.
 - **macOS** (Apple silicon) — a DMG, signed and notarized.
 - **Linux** — `.deb` and `.rpm` packages; the launcher entry, icons, and the `.strop` file association wire up on install.
+- **NixOS** — the `stable` branch always holds the latest release. `nix run github:kirushik/strop/stable` tries it out; to install it, set `inputs.strop.url = "github:kirushik/strop/stable"` in your flake and add `inputs.strop.packages.<system>.default` to your packages. `nix flake update strop` and a rebuild bring a new version. It is built from source on your machine, so the first time takes a while.
 
 Installed builds keep themselves current, carefully: each release's manifest is signed with the project's [minisign key](minisign.pub) and verified by the binary itself before a byte is trusted. Updates stage quietly in the background and apply on the next launch — no prompts, no interruptions — and "About Strop" always says what you're running and what just changed. Package-manager builds never self-update.
 
 ## Where it's at
 
-Strop is early, and built in the open. **[v0.3.0](https://github.com/kirushik/strop/releases/tag/v0.3.0)** is the third cut — the release that leaves the workshop: installers, file associations, an updater that answers to the project's own signing key, and an About box that owes nobody anything; see the [changelog](CHANGELOG.md). **Linux (Wayland)** is the primary runtime-tested platform; macOS and Windows build and pass launch smokes in CI, with outside testers filling the runtime gap. Building from source remains fully supported: see **[DEVELOPMENT.md](DEVELOPMENT.md)**.
+Strop is early, and built in the open. **[v0.4.0](https://github.com/kirushik/strop/releases/tag/v0.4.0)** is the fourth cut — the careful release: a document changed on two computers keeps both sides, a save cut short by a crash is kept, and Markdown leaves as it arrived; see the [changelog](CHANGELOG.md). **Linux (Wayland)** is the primary runtime-tested platform; macOS and Windows build and pass launch smokes in CI, with outside testers filling the runtime gap. Building from source remains fully supported: see **[DEVELOPMENT.md](DEVELOPMENT.md)**.
 
 ## License
 

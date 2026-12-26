@@ -39,6 +39,7 @@ pub enum Channel {
     Flathub,
     Deb,
     Rpm,
+    Nix,
     Dev,
 }
 
@@ -51,6 +52,7 @@ pub fn channel() -> Channel {
         Some("flathub") => Channel::Flathub,
         Some("deb") => Channel::Deb,
         Some("rpm") => Channel::Rpm,
+        Some("nix") => Channel::Nix,
         _ => Channel::Dev,
     }
 }
@@ -66,7 +68,7 @@ impl Channel {
     /// passive "0.3.2 is out" line, nothing more.
     pub fn passive_notify(self) -> bool {
         matches!(self, Channel::GithubWinPortable | Channel::GithubLinux |
-            Channel::Deb | Channel::Rpm | Channel::Flathub)
+            Channel::Deb | Channel::Rpm | Channel::Flathub | Channel::Nix)
     }
 }
 
@@ -197,10 +199,11 @@ mod channel_tests {
     use super::Channel;
 
     #[test]
-    fn passive_notify_is_exactly_the_five_display_only_channels() {
+    fn passive_notify_is_exactly_the_six_display_only_channels() {
         for channel in [Channel::GithubWinPortable, Channel::GithubLinux,
-            Channel::Deb, Channel::Rpm, Channel::Flathub]
+            Channel::Deb, Channel::Rpm, Channel::Flathub, Channel::Nix]
         {
+            assert!(!channel.self_updates(), "{channel:?}");
             assert!(channel.passive_notify(), "{channel:?}");
         }
         for channel in [Channel::GithubWin, Channel::GithubMac, Channel::Dev] {

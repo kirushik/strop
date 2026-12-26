@@ -1,0 +1,265 @@
+{
+  "text": "Corpus 0.4\nПервая строка\n\nBefore\u2028after\nTail\nWritten elsewhere",
+  "spans": {
+    "spans": [
+      {
+        "attr": "Strong",
+        "range": {
+          "end": 17,
+          "start": 11
+        }
+      },
+      {
+        "attr": "Emphasis",
+        "range": {
+          "end": 38,
+          "start": 33
+        }
+      }
+    ]
+  },
+  "block_kinds": [
+    {
+      "Heading": 1
+    },
+    "Paragraph",
+    {
+      "Image": {
+        "alt": "",
+        "caption": "",
+        "src": "asset:87ed4bba13d6031cefa850ceeb2746d70c6f0384a6bb5b6b0844eef09983fc15.png"
+      }
+    },
+    "Blockquote",
+    "Paragraph",
+    {
+      "ListItem": {
+        "depth": 1,
+        "ordered": false
+      }
+    }
+  ],
+  "note_anchors": {
+    "next_id": 1,
+    "notes": [
+      {
+        "body": "which desk was this?",
+        "created_unix": 1798000010,
+        "id": 1,
+        "kind": "Note",
+        "level": "",
+        "orphaned": false,
+        "pass_id": 0,
+        "range": {
+          "end": 61,
+          "start": 52
+        },
+        "status": "Open",
+        "title": "",
+        "unverified": false
+      }
+    ]
+  },
+  "checkpoints": [
+    {
+      "name": "both desks",
+      "timestamp_ms": 1798000100000,
+      "manual": true
+    }
+  ],
+  "materialized_state": {
+    "block_kinds": [
+      {
+        "Heading": 1
+      },
+      "Paragraph",
+      {
+        "Image": {
+          "alt": "",
+          "caption": "",
+          "src": "asset:87ed4bba13d6031cefa850ceeb2746d70c6f0384a6bb5b6b0844eef09983fc15.png"
+        }
+      },
+      "Blockquote",
+      "Paragraph",
+      {
+        "ListItem": {
+          "depth": 1,
+          "ordered": false
+        }
+      }
+    ],
+    "spans": {
+      "spans": [
+        {
+          "attr": "Strong",
+          "range": {
+            "end": 17,
+            "start": 11
+          }
+        },
+        {
+          "attr": "Emphasis",
+          "range": {
+            "end": 38,
+            "start": 33
+          }
+        }
+      ]
+    },
+    "text": "Corpus 0.4\nПервая строка\n\nBefore\u2028after\nTail\nWritten elsewhere"
+  },
+  "journal": {
+    "events": [
+      {
+        "at": 10,
+        "kind": "seam",
+        "t": 1798000001000
+      }
+    ],
+    "runs": [
+      {
+        "del_chars": 0,
+        "del_words": 0,
+        "ins": "Corpus 0.4",
+        "pos": 0,
+        "t0": 1798000000000,
+        "t1": 1798000000900
+      }
+    ]
+  },
+  "graveyard": {
+    "entries": [
+      {
+        "blank_sep": false,
+        "cut_unix": 1798000020,
+        "id": 1,
+        "kinds": [
+          "Paragraph"
+        ],
+        "origin_pos": 39,
+        "origin_quote": "from the tail",
+        "region": "Manuscript",
+        "spans": {
+          "spans": []
+        },
+        "text": "cut 0",
+        "whole_blocks": false,
+        "words": 2
+      },
+      {
+        "blank_sep": false,
+        "cut_unix": 1798000021,
+        "id": 2,
+        "kinds": [
+          "Paragraph"
+        ],
+        "mid_word": [
+          true,
+          false
+        ],
+        "origin_pos": 39,
+        "origin_quote": "from the tail",
+        "region": "Manuscript",
+        "spans": {
+          "spans": []
+        },
+        "text": "cut 1",
+        "whole_blocks": false,
+        "words": 2
+      },
+      {
+        "blank_sep": false,
+        "cut_unix": 1798000022,
+        "id": 3,
+        "kinds": [
+          "Paragraph"
+        ],
+        "mid_word": [
+          false,
+          true
+        ],
+        "origin_pos": 39,
+        "origin_quote": "from the tail",
+        "region": "Manuscript",
+        "spans": {
+          "spans": []
+        },
+        "text": "cut 2",
+        "whole_blocks": false,
+        "words": 2
+      },
+      {
+        "blank_sep": false,
+        "cut_unix": 1798000023,
+        "id": 4,
+        "kinds": [
+          "Paragraph"
+        ],
+        "mid_word": [
+          true,
+          true
+        ],
+        "origin_pos": 39,
+        "origin_quote": "from the tail",
+        "region": "Manuscript",
+        "spans": {
+          "spans": []
+        },
+        "text": "cut 3",
+        "whole_blocks": false,
+        "words": 2
+      },
+      {
+        "blank_sep": true,
+        "cut_unix": 1798000030,
+        "id": 5,
+        "kinds": [
+          {
+            "Image": {
+              "alt": "",
+              "caption": "",
+              "src": "asset:de93d7c8a9da72db654e45e244faabf556d97d3906f11d75f9ea3960ae8247ea.webp"
+            }
+          }
+        ],
+        "origin_pos": 26,
+        "origin_quote": "beside the quote",
+        "region": "Scraps",
+        "spans": {
+          "spans": []
+        },
+        "text": "",
+        "whole_blocks": true,
+        "words": 0
+      }
+    ],
+    "next_id": 5
+  },
+  "asset_refs": [
+    {
+      "id": "asset:87ed4bba13d6031cefa850ceeb2746d70c6f0384a6bb5b6b0844eef09983fc15.png",
+      "present": true,
+      "bytes_blake3": "87ed4bba13d6031cefa850ceeb2746d70c6f0384a6bb5b6b0844eef09983fc15"
+    },
+    {
+      "id": "asset:de93d7c8a9da72db654e45e244faabf556d97d3906f11d75f9ea3960ae8247ea.webp",
+      "present": true,
+      "bytes_blake3": "de93d7c8a9da72db654e45e244faabf556d97d3906f11d75f9ea3960ae8247ea"
+    }
+  ],
+  "provenance": {
+    "next_id": 1,
+    "records": [
+      {
+        "id": 1,
+        "origin_quote": "Tail",
+        "parked_unix": 1798000040,
+        "range": {
+          "end": 43,
+          "start": 39
+        }
+      }
+    ]
+  }
+}

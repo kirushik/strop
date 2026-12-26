@@ -116,6 +116,7 @@ pub fn channel_text(channel: Channel) -> &'static str {
         Channel::Flathub => "flathub",
         Channel::Deb => "deb",
         Channel::Rpm => "rpm",
+        Channel::Nix => "nix",
         Channel::Dev => "development build",
     }
 }

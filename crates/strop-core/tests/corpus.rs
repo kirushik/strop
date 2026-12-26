@@ -471,3 +471,127 @@ fn write_v0_3_1_fixture_deterministically() {
     .unwrap();
     fs::write(path, pristine).unwrap();
 }
+
+/// What 0.4 changed in the file: a cut remembers which of its ends ran
+/// through a word, undo no longer travels with the document, and a merge
+/// leaves two computers' edits in one history.
+#[test]
+#[ignore = "fixture writer: run deliberately before tagging a release"]
+fn write_v0_4_0_fixture_deterministically() {
+    let dir = corpus_dir();
+    let path = dir.join("v0.4.0.strop");
+    let _ = fs::remove_file(&path);
+    let (store, _) = Store::open(&path).unwrap();
+    store.debug_set_peer_id(0x5354_524f_5004);
+    let bare = store.put_asset(b"strop-corpus-0.4-uncaptioned".to_vec(), "png");
+    let grave_asset = store.put_asset(b"strop-corpus-0.4-grave-asset".to_vec(), "webp");
+    let start = "Corpus 0.4\nПервая строка\n\nBefore\u{2028}after\nTail";
+    store.seed(start);
+    // The other computer.
+    store.debug_set_peer_id(0x5354_524f_6004);
+    store.apply(&[TextOp {
+        pos: start.chars().count(),
+        delete: 0,
+        insert: "\nWritten elsewhere".into(),
+    }]);
+    let text = store.text();
+    let mut spans = SpanSet::default();
+    spans.add(char_range(&text, "Первая"), InlineAttr::Strong);
+    spans.add(char_range(&text, "after"), InlineAttr::Emphasis);
+    let blocks = BlockMap::from_kinds(vec![
+        BlockKind::Heading(1),
+        BlockKind::Paragraph,
+        BlockKind::Image { src: bare, alt: String::new() },
+        BlockKind::Blockquote,
+        BlockKind::Paragraph,
+        BlockKind::ListItem { ordered: false, depth: 1 },
+    ]);
+    let mut notes = Annotations::default();
+    notes.add(char_range(&text, "elsewhere"), "which desk was this?".into(), 1_798_000_010);
+    let journal = Journal::from_parts(
+        vec![EditRun {
+            t0: 1_798_000_000_000,
+            t1: 1_798_000_000_900,
+            pos: 0,
+            del_chars: 0,
+            del_words: Some(0),
+            ins: "Corpus 0.4".into(),
+        }],
+        vec![JournalEvent::Seam { t: 1_798_000_001_000, at: Some(10) }],
+    );
+    let mut graveyard = Graveyard::default();
+    let tail = char_range(&text, "Tail");
+    for (n, mid_word) in [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter().enumerate()
+    {
+        graveyard.file(
+            format!("cut {n}"),
+            "from the tail".into(),
+            tail.start,
+            1_798_000_020 + n as i64,
+            SpanSet::default(),
+            vec![BlockKind::Paragraph],
+            GraveRegion::Manuscript,
+            false,
+            false,
+            mid_word,
+        );
+    }
+    graveyard.file(
+        String::new(),
+        "beside the quote".into(),
+        char_range(&text, "Before").start,
+        1_798_000_030,
+        SpanSet::default(),
+        vec![BlockKind::Image { src: grave_asset, alt: String::new() }],
+        GraveRegion::Scraps,
+        true,
+        true,
+        (false, false),
+    );
+    let mut provenance = Provenance::default();
+    provenance.add(tail, "Tail".into(), 1_798_000_040);
+    store
+        .save_with_state(
+            &spans,
+            &blocks,
+            &History::default(),
+            &notes,
+            &journal,
+            &graveyard,
+            &provenance,
+        )
+        .unwrap();
+    store.add_checkpoint_at(
+        "both desks",
+        1_798_000_100_000,
+        CheckpointState { text, spans, blocks },
+    );
+    store.save().unwrap();
+    drop(store);
+    freeze_projections(&path);
+}
+
+/// Write what `path` means as it stands, and after the edit the test makes.
+fn freeze_projections(path: &Path) {
+    let pristine = fs::read(path).unwrap();
+
+    let (store, loaded) = Store::open(path).unwrap();
+    let before = support::project(&store, loaded.unwrap());
+    fs::write(
+        path.with_extension("expected.json"),
+        escape_line_separators(serde_json::to_string_pretty(&before).unwrap()),
+    )
+    .unwrap();
+    fixed_edit(&store);
+    store.save().unwrap();
+    drop(store);
+    let (store, loaded) = Store::open(path).unwrap();
+    let after = support::project(&store, loaded.unwrap());
+    fs::write(
+        path.with_extension("post-edit.expected.json"),
+        escape_line_separators(serde_json::to_string_pretty(&after).unwrap()),
+    )
+    .unwrap();
+    fs::write(path, pristine).unwrap();
+}

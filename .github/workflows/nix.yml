@@ -1,0 +1,59 @@
+# The flake's package (flake.nix `packages`): what `nix run
+# github:kirushik/strop/stable` builds on somebody's NixOS.
+#
+# On its own, outside ci.yml and the merge gate: it compiles the whole gpui
+# tree with the dist profile and no cache, so it runs only when something it
+# depends on and the other jobs cannot see has moved: the flake, the
+# compiler, a dependency, or the files it installs. Docs and ordinary code
+# don't start it.
+name: Nix package
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/nix.yml
+      - flake.nix
+      - flake.lock
+      - rust-toolchain.toml
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - crates/strop-app/build.rs
+      - assets/**
+      - minisign.pub
+      - COPYING
+      - NOTICE
+      - packaging/linux/**
+      - script/stage-runtime-assets.sh
+      - xtask/**
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Nix — the package builds and runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32
+      - run: nix build --no-update-lock-file --print-build-logs
+      - name: everything the desktop needs is in it
+        run: |
+          ./result/bin/strop --version
+          for f in applications/cc.pimenov.strop.desktop \
+                   metainfo/cc.pimenov.strop.metainfo.xml \
+                   mime/packages/cc.pimenov.strop.mime.xml \
+                   icons/hicolor/scalable/apps/cc.pimenov.strop.svg \
+                   strop/assets/fonts/coldread/URWBookman-Light.otf \
+                   strop/assets/hyphenation/ru.standard.bincode; do
+            test -s "result/share/$f" || { echo "::error::missing share/$f"; exit 1; }
+          done

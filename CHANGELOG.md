@@ -7,6 +7,16 @@ versions may still break things).
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-26
+
+The careful release. Most of it is about words that must not go missing: two
+computers can write in one document and keep both sides, a save never lands
+on something it has not read, and Markdown leaves as it arrived. Under the
+page, Strop now stands on the published GPUI.
+
+**On Windows, download this version by hand.** The updater in 0.3.0 to 0.3.2
+fails on every update, so the copy you have can't fetch it.
+
 ### Fixed
 - **A document changed elsewhere is merged, not overwritten.** If a sync
   service or another computer writes to a document that is open here, the
@@ -133,6 +143,13 @@ versions may still break things).
   window menu.
 - The editor menu opens under its button, not to the right of it.
 
+### Added
+- **A Nix package**, for NixOS: the flake now builds Strop itself, with its
+  fonts, icon and `.strop` file type in place. Follow
+  `github:kirushik/strop/stable`, which always holds the latest release. Like
+  the other Linux packages it never updates itself; About says when a new
+  version is out.
+
 ### Changed
 - **Strop is built on the published GPUI 0.3**, no longer on a fork of Zed. The
   one visible trace is in line breaks, which follow Unicode's rules now: a
@@ -142,6 +159,8 @@ versions may still break things).
 - On Linux the window buttons stand where the desktop puts them, and one the
   desktop does not use is not shown: a stock GNOME shows the close button
   alone.
+- **Updates carry a second signature**, made with a post-quantum key. 0.4
+  accepts either one; a later version will accept only the new.
 - Strop follows the system's "reduce motion" setting. `reduce_motion` in the
   settings file, true or false, still has the last word.
 
@@ -491,7 +510,8 @@ unverified and unsigned.
 - Configuration via `~/.config/strop/config.toml`.
 - GPL-3.0-or-later. Supply-chain gating (cargo-deny) and three-OS CI.
 
-[Unreleased]: https://github.com/kirushik/strop/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/kirushik/strop/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/kirushik/strop/releases/tag/v0.4.0
 [0.3.2]: https://github.com/kirushik/strop/releases/tag/v0.3.2
 [0.3.1]: https://github.com/kirushik/strop/releases/tag/v0.3.1
 [0.3.0]: https://github.com/kirushik/strop/releases/tag/v0.3.0

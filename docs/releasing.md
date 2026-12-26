@@ -355,8 +355,8 @@ clients older than the whole dual-signing window are manual-reinstall
 (stated, like the other residuals).
 
 *Amended 2026-12-24 (Kirill), the first rotation, to a post-quantum key.*
-The successor is an SLH-DSA key (minisign 2), to be committed as a second
-block in `minisign.pub` before v0.4.0 is tagged. `latest.json.minisig` stays
+The successor is an SLH-DSA key (minisign 2), the second block in
+`minisign.pub` since v0.4.0. `latest.json.minisig` stays
 Ed25519 for as long as 0.3.x is served, because 0.3.x can verify nothing
 else; `latest.json.minisig2` carries the
 successor. `release-sign.sh` takes both public keys from the tag's own
@@ -600,10 +600,13 @@ The ex-SUSE heart will not love this section. Findings, then the sting:
 - **AUR**: publish a source PKGBUILD (Arch allows our git-pinned fork
   directly); a `-bin` variant is optional polish. Low effort, self-selecting
   audience.
-- **Nix**: in-repo `flake.nix` with `cargoLock` + `allowBuiltinFetchGit`
-  (fine for a flake, forbidden in nixpkgs); let the community carry it into
-  nixpkgs — noting the known `importCargoLock` trap when fork and upstream
-  share a crate name+version (#183344) for whoever does.
+- **Nix**: shipped in 0.4.0. The in-repo `flake.nix` builds Strop from
+  source, stamped `nix`: passive in About, like deb and rpm. Installs follow
+  the `stable` branch, which the ritual moves to each published release
+  (§12.5), because a flake pinned to a tag would never see the next one.
+  `nix.yml` builds the package whenever something it depends on changes. Let
+  the community carry it into nixpkgs; since gpui comes from crates.io, no
+  git dependency stands in the way any more.
 - **Snap: skip.** Structural, not aesthetic: the mesa-2404 content-snap can
   skew against host drivers (a Vulkan crash axis we'd own), updates are
   forced on users (anti-P1), `removable-media` isn't auto-connected (a
@@ -729,7 +732,8 @@ battery — fault injection and the concurrent-launch race included.
 
 **Phase C — Meet the package managers** *(0.3.x fast-follows, independent)*
 Flathub (manifest repo, portal-only, x-checker bot, verified badge) —
-including the portal-persistent recents fix. AUR PKGBUILD. `flake.nix`.
+including the portal-persistent recents fix. AUR PKGBUILD. `flake.nix`
+(shipped in 0.4.0).
 OBS iff Kirill overrules §7. AppImage iff users ask.
 
 **Phase D — Citizenship & chrome** *(backlog, with the other design-heavy
@@ -778,7 +782,11 @@ final assets.
    move forward; §4's monotonicity makes yanking-by-deletion useless
    anyway). Note in the release log; the key fingerprint and signing-tool
    version ride every log entry.
-5. Post-publish, the *separate* non-integrity checklist: merge the Flathub
+5. Post-publish, the *separate* non-integrity checklist: move `stable`, the
+   branch NixOS installs follow, to the release —
+   `git push origin 'vX.Y.Z^{commit}:refs/heads/stable'`, always a
+   fast-forward, never forced, and never before publishing; bring the
+   README's "Where it's at" up to date; merge the Flathub
    bot's PR when it arrives (until the app is ON Flathub, the first
    submission is manual — `script/flathub-pin.sh` + the checklist in
    `packaging/flatpak/README.md`); `script/flathub-pin.sh X.Y.Z` keeps the
