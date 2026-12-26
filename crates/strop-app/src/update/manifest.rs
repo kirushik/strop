@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn any_trusted_key_and_signature_pair_is_enough() {
         let message = b"signed manifest bytes";
-        // Named, not defaulted: the release key is Ed25519, while the
+        // Named, not defaulted: the key 0.3.x trusts is Ed25519, while the
         // signer now defaults to a post-quantum scheme.
         let first = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
         let second = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
@@ -310,10 +310,10 @@ trusted comment: timestamp:1793219694	file:latest.approved.json	hashed
     }
 
     #[test]
-    fn a_signature_of_an_unknown_kind_neither_helps_nor_hurts() {
-        // latest.json.minisig2 may one day carry a post-quantum signature.
-        // A client that can't read it must still take the one it can, and
-        // must never count the other as proof.
+    fn an_untrusted_post_quantum_signature_neither_helps_nor_hurts() {
+        // latest.json.minisig2 sits beside the Ed25519 signature. It must
+        // never cost us the one we trust, and never count as proof itself
+        // until its own key is trusted.
         let bytes = PUBLISHED.as_bytes();
         let pair = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
         let unknown = sign(None, &pair.sk, Cursor::new(bytes), None, None)
@@ -321,7 +321,10 @@ trusted comment: timestamp:1793219694	file:latest.approved.json	hashed
         let known = PUBLISHED_SIG.as_bytes().to_vec();
         assert!(verify_signed(bytes, &[known.clone(), unknown.clone()], &baked_keys()).is_ok());
         assert!(verify_signed(bytes, &[unknown.clone(), known], &baked_keys()).is_ok());
-        assert!(verify_signed(bytes, &[unknown], &baked_keys()).is_err());
+        assert!(verify_signed(bytes, std::slice::from_ref(&unknown), &baked_keys()).is_err());
+        let successor = [PublicKey::from_base64(&pair.pk.to_base64()).unwrap()];
+        assert!(verify_signed(bytes, std::slice::from_ref(&unknown), &successor).is_ok());
+        assert!(verify_signed(b"tampered", &[unknown], &successor).is_err());
     }
 
     #[test]

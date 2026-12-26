@@ -354,6 +354,25 @@ key list in new binaries only grows until a retired key ages out, and
 clients older than the whole dual-signing window are manual-reinstall
 (stated, like the other residuals).
 
+*Amended 2026-12-24 (Kirill), the first rotation, to a post-quantum key.*
+The successor is an SLH-DSA key (minisign 2), to be committed as a second
+block in `minisign.pub` before v0.4.0 is tagged. `latest.json.minisig` stays
+Ed25519 for as long as 0.3.x is served, because 0.3.x can verify nothing
+else; `latest.json.minisig2` carries the
+successor. `release-sign.sh` takes both public keys from the tag's own
+`minisign.pub` and refuses to upload anything until every signature verifies.
+
+| Release | Signed with | Trusts |
+|---|---|---|
+| 0.3.x | Ed25519 | Ed25519 |
+| 0.4.x | both | either |
+| 0.5.0 on | both, until 0.3.x is given up | the successor only |
+
+While a build trusts both, forging the weaker key is enough, so the
+protection begins with 0.5.0, not 0.4.0. The step between them is there
+because the verifier's SLH-DSA code was two weeks old at the time: if it or
+the new key fails, 0.4.x can still update.
+
 **Stated residual risks** (accepted, not hidden — Sol F7 adjudicated): (a)
 *key compromise is unrecoverable in-band* — a stolen key can sign an
 arbitrarily high version and dual-key rotation cannot revoke it for clients

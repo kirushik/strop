@@ -127,7 +127,7 @@ pub fn startup_apply_if_staged() {
         return;
     }
     let staged = storage::find_ready().ok().flatten();
-    let Some((artifact, ready, notes_url)) = staged else {
+    let Some((artifact, ready, notes_url)) = newer_stage(staged, env!("CARGO_PKG_VERSION")) else {
         if let Some(reason) = state.failed_reason {
             set_status(UpdateState::Failed { attempted: state.failed_attempted,
                 kept: env!("CARGO_PKG_VERSION").to_owned(), reason });
@@ -140,6 +140,26 @@ pub fn startup_apply_if_staged() {
     }
     if let Err(reason) = apply(&artifact, &ready, &notes_url) {
         fail(reason, Some(ready.version.clone()), Some(&artifact));
+    }
+}
+
+type Stage = (std::path::PathBuf, storage::Ready, String);
+
+/// A stage waits for the next launch, and the writer may install a newer
+/// Strop by hand meanwhile. Only a stage newer than the running build is
+/// worth applying; anything else would take Strop backwards, so it goes.
+fn newer_stage(staged: Option<Stage>, running: &str) -> Option<Stage> {
+    staged.filter(|(artifact, ready, _)| {
+        let newer = supersedes(&ready.version, running);
+        if !newer { let _ = storage::remove_stage_for(artifact); }
+        newer
+    })
+}
+
+fn supersedes(staged: &str, running: &str) -> bool {
+    match (semver::Version::parse(staged), semver::Version::parse(running)) {
+        (Ok(staged), Ok(running)) => staged > running,
+        _ => false,
     }
 }
 
@@ -195,6 +215,26 @@ mod channel_tests {
     }
 }
 
+/// The current manifest, once a trusted key vouches for it. Each signature
+/// file stands alone (§4 "The key"): `.minisig` carries the key 0.3.x
+/// trusts, `.minisig2` its post-quantum successor, and either may be missing,
+/// late or of a kind this build can't read. The first that verifies ends the search.
+fn signed_manifest(fetcher: &dyn fetch::Fetcher, keys: &[minisign_verify::PublicKey])
+    -> Result<Vec<u8>, String>
+{
+    let bytes = fetch::fetch_following(fetcher, fetch::LATEST_URL, MANIFEST_LIMIT)?;
+    let mut refusals = Vec::new();
+    for suffix in [".minisig", ".minisig2"] {
+        match fetch::fetch_following(fetcher, &format!("{}{suffix}", fetch::LATEST_URL), MANIFEST_LIMIT)
+            .and_then(|signature| manifest::verify_signed(&bytes, &[signature], keys))
+        {
+            Ok(()) => return Ok(bytes),
+            Err(reason) => refusals.push(format!("{suffix}: {reason}")),
+        }
+    }
+    Err(refusals.join("; "))
+}
+
 /// Single-flight: one check/download cycle at a time, process-wide. The
 /// background loop and every "Check now" click share this gate — repeated
 /// clicks while checking must never stack concurrent 256 MiB downloads.
@@ -209,14 +249,7 @@ fn check_cycle(fetcher: &dyn fetch::Fetcher) {
     let _done = Done;
     set_status(UpdateState::Checking);
     let result = (|| {
-        let bytes = fetch::fetch_following(fetcher, fetch::LATEST_URL, MANIFEST_LIMIT)?;
-        let mut signatures = Vec::new();
-        signatures.push(fetch::fetch_following(fetcher, &format!("{}.minisig", fetch::LATEST_URL), MANIFEST_LIMIT)?);
-        if let Ok(second) = fetch::fetch_following(fetcher, &format!("{}.minisig2", fetch::LATEST_URL), MANIFEST_LIMIT) {
-            signatures.push(second);
-        }
-        let keys = manifest::baked_keys();
-        manifest::verify_signed(&bytes, &signatures, &keys)?;
+        let bytes = signed_manifest(fetcher, &manifest::baked_keys())?;
         let mut state = storage::load_state();
         let highest = state.highest_seen.as_deref().and_then(|s| semver::Version::parse(s).ok());
         let Some((manifest, target, version)) =
@@ -417,12 +450,16 @@ fn rewrite_display_version(version: &str) {
 
 fn recover_if_needed() -> Result<(), String> {
     let Some(journal) = storage::load_journal::<Journal>()? else { return Ok(()); };
+    // Another running Strop may have staged a later version since: that one
+    // is not this journal's to judge or consume.
+    #[cfg(any(windows, target_os = "macos"))]
+    let stage = storage::find_ready()?.filter(|(_, ready, _)| ready.version == journal.to);
     #[cfg(windows)]
     {
         let current = std::env::current_exe().map_err(|e| e.to_string())?;
         let previous = current.with_file_name("strop-prev.exe");
         let action = recovery::classify(journal.phase, recovery::Observed {
-            current: current.exists(), staged: storage::find_ready()?.is_some(),
+            current: current.exists(), staged: stage.is_some(),
             previous: previous.exists(),
         });
         match action {
@@ -432,7 +469,7 @@ fn recover_if_needed() -> Result<(), String> {
                 // Prepared spans three crash positions; whether the swap
                 // already happened is decided by content, not guesswork —
                 // the staged artifact IS the executable we would become.
-                let Some((artifact, ready, _)) = storage::find_ready()? else {
+                let Some((artifact, ready, _)) = stage else {
                     return Err("recovery expected a staged update".into());
                 };
                 let swapped = storage::verify_ready(&current, &ready).is_ok();
@@ -463,7 +500,7 @@ fn recover_if_needed() -> Result<(), String> {
                 let mut state = storage::load_state();
                 state.applied_from = Some(journal.from); state.applied_to = Some(journal.to);
                 state.applied_notes_url = Some(journal.notes_url); storage::save_state(&state)?;
-                if let Some((artifact, _, _)) = storage::find_ready()? {
+                if let Some((artifact, _, _)) = stage {
                     storage::remove_stage_for(&artifact)?;
                 }
                 storage::clear_journal()?;
@@ -481,12 +518,17 @@ fn recover_if_needed() -> Result<(), String> {
         let parent = bundle.parent().ok_or_else(|| "bundle has no parent".to_owned())?;
         let staged = parent.join("Strop.app.staged");
         let previous = parent.join("Strop.app.previous");
-        let action = recovery::classify(journal.phase, recovery::Observed {
+        let phase = recovery::phase_on_disk(journal.phase, &journal.to, env!("CARGO_PKG_VERSION"));
+        let action = recovery::classify(phase, recovery::Observed {
             current: bundle.exists(), staged: staged.exists(), previous: previous.exists(),
         });
         match action {
             recovery::Action::DiscardStaged => { if staged.exists() { std::fs::remove_dir_all(staged).map_err(|e| e.to_string())?; } }
             recovery::Action::SavePrevious => { if previous.exists() { std::fs::remove_dir_all(&previous).map_err(|e| e.to_string())?; } std::fs::rename(staged, previous).map_err(|e| e.to_string())?; }
+            // A rollback cut short leaves a whole bundle in place either way,
+            // the exchange being atomic: there is nothing left to restore,
+            // and refusing here would refuse every later update too.
+            recovery::Action::RestorePrevious if bundle.exists() => {}
             recovery::Action::RestorePrevious => { return Err("current application bundle is missing".into()); }
             recovery::Action::Fail => return Err("update recovery found no valid application bundle".into()),
             _ => {}
@@ -501,7 +543,7 @@ fn recover_if_needed() -> Result<(), String> {
             state.applied_to = Some(journal.to.clone());
             state.applied_notes_url = Some(journal.notes_url.clone());
             storage::save_state(&state)?;
-            if let Some((artifact, _, _)) = storage::find_ready()? {
+            if let Some((artifact, _, _)) = stage {
                 storage::remove_stage_for(&artifact)?;
             }
         }
@@ -551,4 +593,80 @@ fn rollback() {
     let result: Result<(), String> = Err("no previous Strop application is available".into());
     if let Err(reason) = result { eprintln!("strop: rollback failed: {reason}"); std::process::exit(1); }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use std::io::Cursor;
+    use std::slice::from_ref;
+    use minisign::{KeyAlgorithm, KeyPair, sign};
+    use minisign_verify::PublicKey;
+    use super::*;
+
+    const MANIFEST: &[u8] = b"a manifest";
+
+    /// GitHub as the updater sees it: these files exist, the rest are 404.
+    struct Release(Vec<(&'static str, Vec<u8>)>);
+    impl fetch::Fetcher for Release {
+        fn get(&self, url: &str, _limit: u64) -> Result<fetch::Response, String> {
+            let found = self.0.iter().find(|(suffix, _)|
+                url.strip_prefix(fetch::LATEST_URL) == Some(*suffix));
+            Ok(fetch::Response { status: if found.is_some() { 200 } else { 404 },
+                headers: Default::default(),
+                body: found.map(|(_, body)| body.clone()).unwrap_or_default() })
+        }
+    }
+
+    fn signature(pair: &KeyPair) -> Vec<u8> {
+        sign(None, &pair.sk, Cursor::new(MANIFEST), None, None).unwrap().into_string().into_bytes()
+    }
+    fn public(pair: &KeyPair) -> PublicKey {
+        PublicKey::from_base64(&pair.pk.to_base64()).unwrap()
+    }
+
+    #[test]
+    fn either_signature_file_is_enough_when_its_key_is_trusted() {
+        let old = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let new = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::SlhDsa).unwrap();
+        let first = (".minisig", signature(&old));
+        let second = (".minisig2", signature(&new));
+        let accepts = |files: &[&(&'static str, Vec<u8>)], keys: &[PublicKey]| {
+            let mut release = vec![("", MANIFEST.to_vec())];
+            release.extend(files.iter().map(|f| (*f).clone()));
+            signed_manifest(&Release(release), keys).as_deref() == Ok(MANIFEST)
+        };
+        let (old, new) = (public(&old), public(&new));
+        // Before, during and after a rotation, against a dual-signed release.
+        assert!(accepts(&[&first, &second], from_ref(&old)));
+        assert!(accepts(&[&first, &second], &[old.clone(), new.clone()]));
+        assert!(accepts(&[&first, &second], from_ref(&new)));
+        // One file missing: what is left decides.
+        assert!(accepts(&[&first], &[old.clone(), new.clone()]));
+        assert!(accepts(&[&second], &[old.clone(), new.clone()]));
+        assert!(accepts(&[&second], from_ref(&new)));
+        assert!(!accepts(&[&first], from_ref(&new)));
+        assert!(!accepts(&[&second], from_ref(&old)));
+        assert!(!accepts(&[], &[old, new]));
+    }
+
+    #[test]
+    fn a_staged_update_never_takes_strop_backwards() {
+        assert!(supersedes("0.4.1", "0.4.0"));
+        assert!(supersedes("0.10.0", "0.9.0"));
+        assert!(!supersedes("0.4.0", "0.4.0"));
+        assert!(!supersedes("0.3.9", "0.4.0"));
+        assert!(!supersedes("not a version", "0.4.0"));
+
+        let dir = std::env::temp_dir().join(format!("strop-stage-{}", std::process::id()));
+        for (version, kept) in [("0.4.1", true), ("0.4.0", false), ("0.3.9", false)] {
+            let artifact = dir.join(format!("stage-{version}")).join("strop.exe");
+            std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+            std::fs::write(&artifact, "an update").unwrap();
+            let ready = storage::Ready { version: version.into(), sha256: String::new(),
+                artifact: "strop.exe".into() };
+            let stage = newer_stage(Some((artifact.clone(), ready, String::new())), "0.4.0");
+            assert_eq!((stage.is_some(), artifact.exists()), (kept, kept), "{version}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

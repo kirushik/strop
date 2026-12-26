@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::time::Duration;
 
 pub const LATEST_URL: &str =
     "https://github.com/kirushik/strop/releases/latest/download/latest.json";
@@ -24,9 +25,28 @@ pub trait Fetcher: Send + Sync {
 
 pub struct NetworkFetcher;
 
+/// How long a server may say nothing before the check gives up on it.
+const STALL: Duration = Duration::from_secs(60);
+/// The slowest line worth waiting for, in bytes a second. Together with the
+/// byte budget it bounds a transfer that trickles without ever stalling.
+const SLOWEST: u64 = 8 * 1024;
+
+/// ureq waits forever unless told otherwise, and checks are single-flight:
+/// one silent server would end update checks until Strop is restarted.
+fn patience(limit: u64, stall: Duration)
+    -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope>
+{
+    ureq::Agent::config_builder().max_redirects(0)
+        .timeout_resolve(Some(stall))
+        .timeout_connect(Some(stall))
+        .timeout_recv_response(Some(stall))
+        .timeout_per_read(Some(stall))
+        .timeout_global(Some(stall * 4 + Duration::from_secs(limit / SLOWEST)))
+}
+
 impl Fetcher for NetworkFetcher {
     fn get(&self, url: &str, limit: u64) -> Result<Response, String> {
-        let agent: ureq::Agent = ureq::Agent::config_builder().max_redirects(0).build().into();
+        let agent: ureq::Agent = patience(limit, STALL).build().into();
         let response = agent.get(url).call().map_err(|e| format!("update fetch failed: {e}"))?;
         let status = response.status().as_u16();
         let headers = response.headers().iter().filter_map(|(name, value)| {
@@ -101,6 +121,52 @@ mod tests {
         if let Some(location) = location { headers.insert("location".into(), location.into()); }
         Response { status, headers, body: body.to_vec() }
     }
+    /// Ask a server that sends `opening`, then a byte every `pace`, `drip`
+    /// times over, and then nothing.
+    fn ask(opening: &'static [u8], drip: usize, pace: Duration) -> Result<usize, String> {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (asked, over) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.write_all(opening);
+            for _ in 0..drip {
+                std::thread::sleep(pace);
+                if socket.write_all(b"x").is_err() { return; }
+            }
+            let _ = over.recv();
+        });
+        // Not through whatever proxy this machine is set up with.
+        let agent: ureq::Agent = patience(100, Duration::from_millis(500)).proxy(None).build().into();
+        let outcome = agent.get(&url).call().map_err(|e| e.to_string())
+            .and_then(|r| r.into_body().read_to_vec().map_err(|e| e.to_string()));
+        drop(asked);
+        outcome.map(|body| body.len())
+    }
+
+    /// A silent server used to hold the single check slot until Strop was
+    /// restarted. Each limit is named, so that none can cover for another.
+    #[test]
+    fn a_server_that_goes_quiet_is_given_up_on() {
+        const BODY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        let pace = Duration::from_millis(70);
+        std::thread::scope(|s| {
+            let silent = s.spawn(|| ask(b"", 0, pace));
+            let halfway = s.spawn(|| ask(BODY, 4, pace));
+            let endless = s.spawn(|| ask(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n", 999, pace));
+            let slow = s.spawn(|| ask(BODY, 10, pace));
+            let silent = silent.join().unwrap().unwrap_err();
+            assert!(!silent.contains("global"), "{silent}");
+            let halfway = halfway.join().unwrap().unwrap_err();
+            assert!(halfway.contains("per read"), "{halfway}");
+            let endless = endless.join().unwrap().unwrap_err();
+            assert!(endless.contains("global"), "{endless}");
+            // Longer than the patience for silence, but never silent.
+            assert_eq!(slow.join().unwrap(), Ok(10));
+        });
+    }
+
     #[test]
     fn url_allowlist_is_exact() {
         for host in HOSTS { assert!(validate_url(&format!("https://{host}/x")).is_ok()); }

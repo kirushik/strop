@@ -46,7 +46,7 @@ quick-xml = "0.42"
 # shorter list than fs4 covered. Android and DragonFly are outside it. A
 # new target therefore fails by returning a lock it never took, not by
 # failing to build; check std's cfg gates before adding one.
-minisign-verify = "0.2"
+minisign-verify = "0.3"
 semver = { workspace = true }
 ureq = { workspace = true }
 
@@ -80,6 +80,8 @@ proptest = "1"
 
 [build-dependencies]
 embed-resource = "3"
+# build.rs refuses a minisign.pub the updater could not read in full.
+minisign-verify = "0.3"
 
 [package.metadata.deb]
 name = "strop"
