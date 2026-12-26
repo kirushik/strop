@@ -7,7 +7,7 @@ versions may still break things).
 
 ## [Unreleased]
 
-## [0.4.0] — 2026-12-24
+## [0.4.0] — 2026-12-26
 
 The careful release. Most of it is about words that must not go missing: two
 computers can write in one document and keep both sides, a save never lands
